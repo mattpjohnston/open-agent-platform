@@ -241,10 +241,11 @@ fn read_pi_settings_session_dir_override(
     };
     match session_dir {
         Value::Null | Value::Bool(false) => Ok(SessionDirSetting::Clear),
+        Value::Number(n) if n.as_f64() == Some(0.0) => Ok(SessionDirSetting::Clear),
         Value::String(dir) if dir.is_empty() => Ok(SessionDirSetting::Clear),
         Value::String(dir) => normalize_pi_path_from_with_home(dir, workspace_path, home_dir)
             .map(SessionDirSetting::Set),
-        _ => Ok(SessionDirSetting::Unset),
+        _ => Err("invalid non-string sessionDir in pi settings"),
     }
 }
 
@@ -257,32 +258,8 @@ fn hex_val(byte: u8) -> Option<u8> {
     }
 }
 
-fn decode_file_url_to_path(raw: &str) -> Result<PathBuf, &'static str> {
-    let stripped = raw
-        .strip_prefix("file://")
-        .ok_or("invalid file:// sessionDir URL")?;
-    // Match WHATWG URL preprocessing used by Node's fileURLToPath: strip trailing ASCII C0/space
-    // and remove ASCII tab/LF/CR before splitting query/fragment and converting literal `\`.
-    let cleaned: String = stripped
-        .trim_end_matches(|c: char| c <= '\u{20}')
-        .chars()
-        .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
-        .collect();
-    let before_qf = cleaned.split(['?', '#']).next().unwrap_or("");
-    let normalized = before_qf.replace('\\', "/");
-    let encoded_path = if normalized.is_empty() || normalized.eq_ignore_ascii_case("localhost") {
-        "/"
-    } else if normalized.starts_with('/') {
-        normalized.as_str()
-    } else if normalized
-        .get(..10)
-        .is_some_and(|p| p.eq_ignore_ascii_case("localhost/"))
-    {
-        &normalized[9..]
-    } else {
-        return Err("unsupported non-local file:// sessionDir URL");
-    };
-    let bytes = encoded_path.as_bytes();
+fn percent_decode_url_component(raw: &str, reject_slash: bool) -> Result<String, &'static str> {
+    let bytes = raw.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
@@ -298,7 +275,7 @@ fn decode_file_url_to_path(raw: &str) -> Result<PathBuf, &'static str> {
             if b == 0 {
                 return Err("NUL byte in file:// sessionDir URL");
             }
-            if b == b'/' {
+            if reject_slash && b == b'/' {
                 return Err("encoded slash in file:// sessionDir URL");
             }
             decoded.push(b);
@@ -311,8 +288,63 @@ fn decode_file_url_to_path(raw: &str) -> Result<PathBuf, &'static str> {
             i += 1;
         }
     }
-    let path_str = String::from_utf8(decoded).map_err(|_| "invalid UTF-8 in file:// URL")?;
-    Ok(PathBuf::from(path_str))
+    String::from_utf8(decoded).map_err(|_| "invalid UTF-8 in file:// URL")
+}
+
+fn is_single_dot_url_segment(seg: &str) -> bool {
+    seg == "." || seg.eq_ignore_ascii_case("%2e")
+}
+
+fn is_double_dot_url_segment(seg: &str) -> bool {
+    seg == ".."
+        || seg.eq_ignore_ascii_case(".%2e")
+        || seg.eq_ignore_ascii_case("%2e.")
+        || seg.eq_ignore_ascii_case("%2e%2e")
+}
+
+fn decode_file_url_to_path(raw: &str) -> Result<PathBuf, &'static str> {
+    let stripped = raw
+        .strip_prefix("file://")
+        .ok_or("invalid file:// sessionDir URL")?;
+    // Match WHATWG URL preprocessing used by Node's fileURLToPath: strip trailing ASCII C0/space,
+    // remove ASCII tab/LF/CR, strip query/fragment, and convert literal `\` before splitting.
+    let cleaned: String = stripped
+        .trim_end_matches(|c: char| c <= '\u{20}')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect();
+    let before_qf = cleaned.split(['?', '#']).next().unwrap_or("");
+    let normalized = before_qf.replace('\\', "/");
+    let (host_raw, path_raw) = normalized.split_once('/').unwrap_or((&normalized, ""));
+    if !host_raw.is_empty() {
+        let decoded_host = percent_decode_url_component(host_raw, false)?;
+        if !decoded_host.eq_ignore_ascii_case("localhost") {
+            return Err("unsupported non-local file:// sessionDir URL");
+        }
+    }
+    // Resolve WHATWG dot-segments BEFORE percent-decoding while preserving empty segments so
+    // `file:///tmp/work//../chat` pops the empty segment (yielding `/tmp/work/chat`) and
+    // `file:///tmp/%2F/../valid` discards `%2F` before checking surviving segments.
+    let mut raw_segments: Vec<&str> = Vec::new();
+    if !path_raw.is_empty() {
+        for seg in path_raw.split('/') {
+            if is_double_dot_url_segment(seg) {
+                raw_segments.pop();
+            } else if !is_single_dot_url_segment(seg) {
+                raw_segments.push(seg);
+            }
+        }
+    }
+    let mut out = String::new();
+    for seg in raw_segments {
+        let decoded = percent_decode_url_component(seg, true)?;
+        out.push('/');
+        out.push_str(&decoded);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    Ok(PathBuf::from(out))
 }
 
 fn strip_pi_tilde_prefix(raw: &str) -> Option<&str> {
@@ -1651,10 +1683,52 @@ mod tests {
         assert!(decode_file_url_to_path("FILE://localhost/tmp/custom").is_err());
         assert!(decode_file_url_to_path("file:///tmp/my%2Fsessions").is_err());
         assert!(decode_file_url_to_path("file:///tmp/my%2fsessions").is_err());
+        assert_eq!(
+            decode_file_url_to_path("file:///tmp/work//../chat"),
+            Ok(PathBuf::from("/tmp/work/chat"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file:///tmp/work//%2e%2e/chat"),
+            Ok(PathBuf::from("/tmp/work/chat"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file:///tmp/work/./../chat"),
+            Ok(PathBuf::from("/tmp/chat"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file:///tmp/%2F/../valid"),
+            Ok(PathBuf::from("/tmp/valid"))
+        );
+        assert!(decode_file_url_to_path("file:///tmp/%2F/./valid").is_err());
+        assert_eq!(
+            decode_file_url_to_path("file://%6cocalhost/tmp/url"),
+            Ok(PathBuf::from("/tmp/url"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file://%6cocalhost"),
+            Ok(PathBuf::from("/"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file://LOC%41LHOST/tmp/url"),
+            Ok(PathBuf::from("/tmp/url"))
+        );
+        assert!(decode_file_url_to_path("file://local%20host/tmp/a").is_err());
+        assert!(decode_file_url_to_path("file://127.0.0.1/tmp/a").is_err());
+        assert_eq!(
+            decode_file_url_to_path("file:///tmp/a/.%2e/b"),
+            Ok(PathBuf::from("/tmp/b"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file:///tmp/%2e./b"),
+            Ok(PathBuf::from("/b"))
+        );
         assert!(decode_file_url_to_path("file://abcdefghi日/tmp/test").is_err());
         assert!(decode_file_url_to_path("file://example.com/tmp/custom").is_err());
         assert!(decode_file_url_to_path("file:///tmp/bad%00path").is_err());
+    }
 
+    #[test]
+    fn normalize_pi_path_preserves_whitespace_and_handles_tilde_and_scheme() {
         let ws = Path::new("/tmp/ws");
         let home = Path::new("/tmp/home");
         assert_eq!(

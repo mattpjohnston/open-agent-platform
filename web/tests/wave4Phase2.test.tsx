@@ -3801,11 +3801,11 @@ describe("Wave 4 Round-6 regressions", () => {
     ]);
   });
 
-  it("never silently misassigns commits across the 7x9 paste and char-by-char typing matrix", () => {
+  it("never silently misassigns commits across the expanded shared-initial paste and typing matrix", () => {
     const sets: ReadonlyArray<ReadonlyArray<readonly [string, string]>> = [
       [
-        ["A", "feat: alpha"],
-        ["B", "fix: beta"],
+        ["A", "Add alpha"],
+        ["B", "Fix beta"],
       ],
       [
         ["A", "feat: alpha"],
@@ -3814,7 +3814,7 @@ describe("Wave 4 Round-6 regressions", () => {
       [
         ["A", "feat: alpha"],
         ["B", "fix: beta"],
-        ["C", "chore: gamma\n\nSigned-off-by: Carol"],
+        ["C", "Support retries\n\nSigned-off-by: Carol"],
       ],
       [
         ["A", "feat: alpha"],
@@ -3832,8 +3832,13 @@ describe("Wave 4 Round-6 regressions", () => {
       ],
       [
         ["A", "feat: alpha\n\nalpha body"],
-        ["B", "fix: beta\n\nbeta body"],
+        ["B", "Refactor parser\n\nbeta body"],
         ["C", "chore: gamma\n\ngamma body"],
+      ],
+      [
+        ["A", "Add alpha"],
+        ["B", "Fix beta"],
+        ["C", "chore: gamma\n\nbody"],
       ],
     ];
     const ops = [
@@ -3841,11 +3846,13 @@ describe("Wave 4 Round-6 regressions", () => {
       "amend_subj",
       "replace_subj",
       "add_trailer",
-      "add_body",
       "drop_body",
       "amend_body",
       "replace_all",
-      "add_trailer_and_amend",
+      "add_fixes",
+      "add_fixes_lower",
+      "add_closes",
+      "add_reviewed",
     ] as const;
     const applyEdit = (msg: string, op: (typeof ops)[number]): string => {
       const lines = msg.split("\n");
@@ -3859,8 +3866,6 @@ describe("Wave 4 Round-6 regressions", () => {
           return ["refactor: new", ...lines.slice(1)].join("\n");
         case "add_trailer":
           return `${msg}\n\nSigned-off-by: Bob`;
-        case "add_body":
-          return `${msg}\n\nextra detail`;
         case "drop_body":
           return lines[0]!;
         case "amend_body":
@@ -3869,8 +3874,14 @@ describe("Wave 4 Round-6 regressions", () => {
             : `${msg}\n\nadded body`;
         case "replace_all":
           return "fix: lint";
-        case "add_trailer_and_amend":
-          return `${[`${lines[0]} v2`, ...lines.slice(1)].join("\n")}\n\nReviewed-by: Chris`;
+        case "add_fixes":
+          return `${msg}\n\nFixes #10`;
+        case "add_fixes_lower":
+          return `${msg}\n\nfixes crash`;
+        case "add_closes":
+          return `${msg}\n\ncloses #11`;
+        case "add_reviewed":
+          return `${msg}\n\nReviewed-by: Chris`;
       }
     };
     const applyInput = (
@@ -3984,5 +3995,290 @@ describe("Wave 4 Round-6 regressions", () => {
       }
     }
     expect(wrongSamples).toEqual([]);
+  });
+
+  it("closes Wave 4 Round-11 shared-first-letter paste, Unicode/internal whitespace duplicate, and NB3 findings", async () => {
+    const mk = (sha: string, message: string, author_name = "Test"): GitCommitSummary => ({
+      sha,
+      short_sha: sha.slice(0, 7),
+      subject: message.split("\n")[0]!,
+      message,
+      message_redacted: false,
+      author_name,
+      authored_at_iso: "",
+    });
+    const cAdd = mk("1111111111111111111111111111111111111111", "Add alpha");
+    const cFix = mk("2222222222222222222222222222222222222222", "Fix beta");
+    const cA = mk("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "feat: alpha");
+    const cB = mk("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "fix: beta");
+    const cBBody = mk("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "fix: beta\n\nbeta body");
+    const cGammaBody = mk("cccccccccccccccccccccccccccccccccccccccc", "chore: gamma\n\nbody");
+    const cGamma = mk("cccccccccccccccccccccccccccccccccccccccc", "chore: gamma");
+    const cSupport = mk(
+      "cccccccccccccccccccccccccccccccccccccccc",
+      "Support retries\n\nSigned-off-by: Carol <c@example.com>",
+    );
+    const cRefactor = mk(
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "Refactor parser\n\nbeta body",
+    );
+
+    const [commits, setCommits] = createSignal<GitCommitSummary[]>([cAdd, cFix]);
+    const [wsId, setWsId] = createSignal("ws_r12_1");
+    const submitted: Array<
+      readonly {
+        message: string;
+        commits: readonly string[];
+        preserve_original_message?: boolean;
+      }[]
+    > = [];
+    render(() => (
+      <RestackModal
+        open={true}
+        workspaceId={wsId()}
+        workspaceName="r12"
+        defaultBaseRef="main"
+        onClose={() => undefined}
+        onListCommits={async (id) => ({
+          workspace_id: id,
+          base_ref: "main",
+          base_sha: "0000000000000000000000000000000000000000",
+          head_sha: commits()[commits().length - 1]!.sha,
+          branch: "feat/r12",
+          linear: true,
+          clean: true,
+          commits: commits(),
+        })}
+        onRestack={async (params) => {
+          submitted.push(
+            params.groups.map((g) => ({
+              message: g.message,
+              commits: g.commits,
+              ...(g.preserve_original_message ? { preserve_original_message: true } : {}),
+            })),
+          );
+          const head = params.expected_head ?? cA.sha;
+          return {
+            workspace_id: params.workspace_id,
+            base_sha: "0000000000000000000000000000000000000000",
+            original_head: head,
+            new_head: head,
+            tree_sha: head,
+            new_commits: [head],
+          };
+        }}
+      />
+    ));
+
+    const expectReconcileBlocked = () => {
+      expect(screen.getByTestId("restack-reconcile-warning")).toBeTruthy();
+      expect(
+        (screen.getByRole("button", { name: "Restack & verify tree" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(true);
+    };
+
+    // 1. Opus B1: Fixes #10 + Fix beta v2 blocks.
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByLabelText("Group 2 commit message")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: "Add alpha\n\nFixes #10\n\nFix beta v2" },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    expectReconcileBlocked();
+
+    // 2. Opus B1: closes #11 under B + reworded chore: gamma body blocks.
+    setCommits([cAdd, cFix, cGammaBody]);
+    setWsId("ws_r12_2");
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByLabelText("Group 3 commit message")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: "Add alpha\n\nFix beta\n\ncloses #11\n\nchore: gamma\n\nbody v2" },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[2]!);
+    flush();
+    expectReconcileBlocked();
+
+    // 3. Opus B1: fixes crash under A + dropped fix: beta body blocks.
+    setCommits([cA, cBBody]);
+    setWsId("ws_r12_3");
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByLabelText("Group 2 commit message")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: "feat: alpha\n\nfixes crash\n\nfix: beta" },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    expectReconcileBlocked();
+
+    // 4. Astra 1: Bob + Support retries amended blocks in one paste; two-step keeps Bob on AB.
+    setCommits([cA, cB, cSupport]);
+    setWsId("ws_r12_4");
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByLabelText("Group 3 commit message")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: {
+        value:
+          "feat: alpha\n\nfix: beta\n\nSigned-off-by: Bob <b@example.com>\n\nSupport retries amended\n\nSigned-off-by: Carol <c@example.com>",
+      },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[2]!);
+    flush();
+    expectReconcileBlocked();
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset 1 per commit" }));
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: {
+        value:
+          "feat: alpha\n\nfix: beta\n\nSigned-off-by: Bob <b@example.com>\n\nSupport retries\n\nSigned-off-by: Carol <c@example.com>",
+      },
+    });
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: {
+        value:
+          "feat: alpha\n\nfix: beta\n\nSigned-off-by: Bob <b@example.com>\n\nSupport retries amended\n\nSigned-off-by: Carol <c@example.com>",
+      },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[2]!);
+    flush();
+    expect(screen.queryByTestId("restack-reconcile-warning")).toBeNull();
+    expect((screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement).value).toBe(
+      "feat: alpha\n\nfix: beta\n\nSigned-off-by: Bob <b@example.com>",
+    );
+    expect((screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement).value).toBe(
+      "Support retries amended\n\nSigned-off-by: Carol <c@example.com>",
+    );
+
+    // 5. Astra 1: Reviewed-by: Chris + Refactor parser blocks in one paste; two-step succeeds.
+    setCommits([cA, cRefactor]);
+    setWsId("ws_r12_5");
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByLabelText("Group 2 commit message")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: "feat: alpha\n\nReviewed-by: Chris\n\nRefactor parser" },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    expectReconcileBlocked();
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset 1 per commit" }));
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: "feat: alpha\n\nReviewed-by: Chris\n\nRefactor parser\n\nbeta body" },
+    });
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: "feat: alpha\n\nReviewed-by: Chris\n\nRefactor parser" },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    expect(screen.queryByTestId("restack-reconcile-warning")).toBeNull();
+    const beforeSubmit5 = submitted.length;
+    fireEvent.click(screen.getByRole("button", { name: "Restack & verify tree" }));
+    await vi.waitFor(() => {
+      flush();
+      expect(submitted).toHaveLength(beforeSubmit5 + 1);
+    });
+    expect(submitted[beforeSubmit5]).toEqual([
+      { message: "feat: alpha\n\nReviewed-by: Chris", commits: [cA.sha] },
+      { message: "Refactor parser", commits: [cRefactor.sha] },
+    ]);
+
+    // 6. Astra 2 + Opus NB2: Unicode spaces on duplicate B block submission.
+    for (let i = 0; i < 3; i += 1) {
+      const ws = ["\u00a0", "\u2003", "\u202f"][i]!;
+      setCommits([cA, cB]);
+      setWsId(`ws_r12_unicode_${i}`);
+      await vi.waitFor(() => {
+        flush();
+        expect(screen.getByLabelText("Group 2 commit message")).toBeTruthy();
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+      flush();
+      fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+        target: { value: `feat: alpha\n\npa\n\nfix: beta\n\npb\n\nfix: beta${ws}` },
+      });
+      flush();
+      fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+      flush();
+      expectReconcileBlocked();
+    }
+
+    // 7. Astra 2: multi-line B with internal trailing space/tab blocks submission.
+    for (let i = 0; i < 2; i += 1) {
+      const ws = [" ", "\t"][i]!;
+      setCommits([cA, cBBody]);
+      setWsId(`ws_r12_internal_${i}`);
+      await vi.waitFor(() => {
+        flush();
+        expect(screen.getByLabelText("Group 2 commit message")).toBeTruthy();
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+      flush();
+      fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+        target: {
+          value: `feat: alpha\n\npa\n\nfix: beta${ws}\n\nbeta body\n\npb\n\nfix: beta\n\nbeta body`,
+        },
+      });
+      flush();
+      fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+      flush();
+      expectReconcileBlocked();
+    }
+
+    // 8. Opus NB3: copy of B's subject inside C, then edit B + C together -> split A blocks.
+    setCommits([cA, cB, cGamma]);
+    setWsId("ws_r12_nb3");
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByLabelText("Group 3 commit message")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: "feat: alpha\n\nfix: beta\n\nchore: gamma\n\nfix: beta" },
+    });
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: "feat: alpha\n\nfix: beta v2\n\nchore: gamma amended\n\nfix: beta" },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[0]!);
+    flush();
+    expectReconcileBlocked();
   });
 });

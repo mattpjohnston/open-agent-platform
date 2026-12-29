@@ -464,19 +464,15 @@ function baselineCommitText(
   return normalizeLineEndings(commitEdits?.[sha] ?? meta?.message ?? meta?.subject ?? "").trim();
 }
 
-function trimHorizontalLineEdges(text: string, idx: number, len: number): boolean {
-  let l = idx - 1;
-  while (l >= 0 && (text[l] === " " || text[l] === "\t")) {
-    l -= 1;
-  }
-  if (l >= 0 && text[l] !== "\n") {
-    return false;
-  }
-  let r = idx + len;
-  while (r < text.length && (text[r] === " " || text[r] === "\t")) {
-    r += 1;
-  }
-  return r === text.length || text[r] === "\n";
+function isInlineWhitespace(ch: string | undefined): boolean {
+  return ch !== undefined && ch !== "\n" && /\s/.test(ch);
+}
+
+function normalizeLineEdges(text: string): string {
+  return text
+    .split("\n")
+    .map((line) => line.trim())
+    .join("\n");
 }
 
 function startsWithCleanSegment(text: string, needle: string): boolean {
@@ -484,7 +480,7 @@ function startsWithCleanSegment(text: string, needle: string): boolean {
     return false;
   }
   let r = needle.length;
-  while (r < text.length && (text[r] === " " || text[r] === "\t")) {
+  while (r < text.length && isInlineWhitespace(text[r])) {
     r += 1;
   }
   return r === text.length || text[r] === "\n";
@@ -506,7 +502,7 @@ function findUnambiguousInteriorBoundary(
       break;
     }
     let r = idx + marker.length;
-    while (r < text.length && (text[r] === " " || text[r] === "\t")) {
+    while (r < text.length && isInlineWhitespace(text[r])) {
       r += 1;
     }
     if (r === text.length || text[r] === "\n") {
@@ -521,17 +517,21 @@ function findUnambiguousInteriorBoundary(
 }
 
 function countSegmentOccurrences(text: string, needle: string): number {
-  if (needle.length === 0) {
+  const normNeedle = normalizeLineEdges(needle);
+  if (normNeedle.length === 0) {
     return 0;
   }
+  const normText = normalizeLineEdges(text);
   let count = 0;
   let pos = 0;
-  while (pos <= text.length - needle.length) {
-    const idx = text.indexOf(needle, pos);
+  while (pos <= normText.length - normNeedle.length) {
+    const idx = normText.indexOf(normNeedle, pos);
     if (idx === -1) {
       break;
     }
-    if (trimHorizontalLineEdges(text, idx, needle.length)) {
+    const before = normText[idx - 1];
+    const after = normText[idx + normNeedle.length];
+    if ((before === undefined || before === "\n") && (after === undefined || after === "\n")) {
       count += 1;
     }
     pos = idx + 1;
@@ -544,20 +544,18 @@ function firstLineOf(text: string): string {
   return nl === -1 ? text : text.slice(0, nl);
 }
 
-function activeSegmentTextCount(
+function activeOccurrenceCount(
   active: readonly RestackMessageSegment[],
   lo: number,
   hi: number,
-  text: string,
+  needle: string,
 ): number {
-  if (text.length === 0) {
+  if (needle.length === 0) {
     return 0;
   }
   let count = 0;
   for (let i = lo; i <= hi; i += 1) {
-    if (active[i]!.text === text) {
-      count += 1;
-    }
+    count += countSegmentOccurrences(active[i]!.text, needle);
   }
   return count;
 }
@@ -609,7 +607,7 @@ function locateSegmentSpans(
         : [seg.text, seg.rawText];
     let matchedEnd = -1;
     let lead = cursor;
-    while (lead < prev.length && (prev[lead] === " " || prev[lead] === "\t")) {
+    while (lead < prev.length && isInlineWhitespace(prev[lead])) {
       lead += 1;
     }
     const startPositions = lead === cursor ? [cursor] : [cursor, lead];
@@ -619,7 +617,7 @@ function locateSegmentSpans(
           continue;
         }
         let end = startPos + candidate.length;
-        while (end < prev.length && (prev[end] === " " || prev[end] === "\t")) {
+        while (end < prev.length && isInlineWhitespace(prev[end])) {
           end += 1;
         }
         if (i === active.length - 1) {
@@ -633,8 +631,7 @@ function locateSegmentSpans(
         } else {
           while (
             end < prev.length &&
-            (prev[end] === " " ||
-              prev[end] === "\t" ||
+            (isInlineWhitespace(prev[end]) ||
               (prev[end] === "\n" && prev.startsWith("\n\n", end + 1)))
           ) {
             end += 1;
@@ -698,9 +695,11 @@ function trySingleSegmentEdit(
     return null;
   }
 
+  const target = active[idx]!;
+  const newSegText = next.slice(spans[idx]!.start, editEndNew + (spans[idx]!.end - editEndOld));
   const inserted = next.slice(editStart, editEndNew);
   if (inserted.includes("\n\n")) {
-    if (idx > 0 && editStart === spans[idx]!.start) {
+    if (idx > 0 && firstLineOf(newSegText.trim()) !== firstLineOf(target.text)) {
       return null;
     }
     for (const seg of active) {
@@ -713,9 +712,6 @@ function trySingleSegmentEdit(
       }
     }
   }
-
-  const target = active[idx]!;
-  const newSegText = next.slice(spans[idx]!.start, editEndNew + (spans[idx]!.end - editEndOld));
   const prefixBlocks: RestackManualBlock[] = [];
   const suffixBlocks: RestackManualBlock[] = [];
   for (let i = 0; i < idx; i += 1) {
@@ -782,6 +778,7 @@ function reconcileAgainstSegments(
   groupHadRedacted: boolean,
   bySha: ReadonlyMap<string, GitCommitSummary>,
   commitEdits?: Readonly<Record<string, string>>,
+  allowInteriorSplit = true,
 ): RestackEditReconciliation {
   let lo = 0;
   let hi = active.length - 1;
@@ -794,9 +791,14 @@ function reconcileAgainstSegments(
   // onto the following commit.
   while (hi > lo) {
     const target = active[hi]!;
+    const targetFirstLine = firstLineOf(target.text);
     if (
-      activeSegmentTextCount(active, lo, hi, target.text) > 1 ||
-      countSegmentOccurrences(rem, target.text) > 1
+      activeOccurrenceCount(active, lo, hi, target.text) > 1 ||
+      countSegmentOccurrences(rem, target.text) > 1 ||
+      (targetFirstLine.length > 0 &&
+        targetFirstLine !== target.text &&
+        countSegmentOccurrences(rem, targetFirstLine) >
+          activeFirstLineCount(active, lo, hi, targetFirstLine))
     ) {
       break;
     }
@@ -814,7 +816,7 @@ function reconcileAgainstSegments(
   while (lo < hi) {
     const seg = active[lo]!;
     if (
-      activeSegmentTextCount(active, lo, hi, seg.text) > 1 ||
+      activeOccurrenceCount(active, lo, hi, seg.text) > 1 ||
       countSegmentOccurrences(rem, seg.text) > 1
     ) {
       break;
@@ -826,7 +828,7 @@ function reconcileAgainstSegments(
     const nextNeedle = active[lo + 1]!.text;
     const nextFirstLine = firstLineOf(nextNeedle);
     if (
-      activeSegmentTextCount(active, lo, hi, nextNeedle) > 1 ||
+      activeOccurrenceCount(active, lo, hi, nextNeedle) > 1 ||
       countSegmentOccurrences(rem, nextNeedle) > 1
     ) {
       break;
@@ -839,6 +841,9 @@ function reconcileAgainstSegments(
       rem = after;
       lo += 1;
       continue;
+    }
+    if (!allowInteriorSplit) {
+      break;
     }
     const boundary = findUnambiguousInteriorBoundary(after, nextNeedle);
     if (boundary === "ambiguous") {
@@ -1002,6 +1007,7 @@ export function reconcileEditedGroupManualBlocks(
         groupHadRedacted,
         bySha,
         commitEdits,
+        false,
       );
     }
   }
