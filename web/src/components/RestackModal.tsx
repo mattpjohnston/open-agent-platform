@@ -79,7 +79,8 @@ export function RestackModal(props: RestackModalProps) {
   let resetGen = 0;
   let submitGen = 0;
   let focusGen = 0;
-  let swallowRepeatedEnterEl: HTMLTextAreaElement | null = null;
+  let pendingFocusRecovery = false;
+  let suppressRepeatedEnter = false;
 
   const loadCommits = (wsId: WorkspaceId, refName: string, preserveReceipt = false): void => {
     const requestedRef = refName.trim();
@@ -137,13 +138,12 @@ export function RestackModal(props: RestackModalProps) {
       }
       if (open) {
         if (wsId !== lastOpenWsId) {
-          const hadDialogFocus =
-            wasAlreadyOpen && Boolean(dialogEl?.contains(document.activeElement));
+          const hadDialogFocus = wasAlreadyOpen && dialogHasOrAwaitsFocus();
           lastOpenWsId = wsId;
           loadGen += 1;
           submitGen += 1;
           focusGen += 1;
-          swallowRepeatedEnterEl = null;
+          pendingFocusRecovery = false;
           setSubmitting(false);
           setListing(null);
           setCommitEdits({});
@@ -168,7 +168,8 @@ export function RestackModal(props: RestackModalProps) {
         loadGen += 1;
         submitGen += 1;
         focusGen += 1;
-        swallowRepeatedEnterEl = null;
+        pendingFocusRecovery = false;
+        suppressRepeatedEnter = false;
         setLoading(false);
         setSubmitting(false);
         setReceipt(null);
@@ -208,9 +209,36 @@ export function RestackModal(props: RestackModalProps) {
           (ev.shiftKey ? items[items.length - 1] : items[0])?.focus();
         }
       };
+      const onWindowEnterKeyDown = (ev: KeyboardEvent): void => {
+        if (ev.key !== "Enter") {
+          return;
+        }
+        if (!ev.repeat) {
+          suppressRepeatedEnter = false;
+          return;
+        }
+        if (
+          suppressRepeatedEnter &&
+          dialogEl &&
+          ev.target instanceof Node &&
+          dialogEl.contains(ev.target) &&
+          (ev.target instanceof HTMLTextAreaElement || ev.target === closeBtnEl)
+        ) {
+          ev.preventDefault();
+        }
+      };
+      const onWindowEnterKeyUp = (ev: KeyboardEvent): void => {
+        if (ev.key === "Enter") {
+          suppressRepeatedEnter = false;
+        }
+      };
       window.addEventListener("keydown", onWindowKeyDown);
+      window.addEventListener("keydown", onWindowEnterKeyDown, true);
+      window.addEventListener("keyup", onWindowEnterKeyUp, true);
       return () => {
         window.removeEventListener("keydown", onWindowKeyDown);
+        window.removeEventListener("keydown", onWindowEnterKeyDown, true);
+        window.removeEventListener("keyup", onWindowEnterKeyUp, true);
       };
     },
   );
@@ -565,17 +593,25 @@ export function RestackModal(props: RestackModalProps) {
     return null;
   };
 
+  const dialogHasOrAwaitsFocus = (): boolean =>
+    pendingFocusRecovery || Boolean(dialogEl?.contains(document.activeElement));
+
   const restoreFocusIfLost = (
     hadDialogFocus: boolean,
     pickTarget: () => HTMLElement | null | undefined,
   ): void => {
     const gen = ++focusGen;
-    swallowRepeatedEnterEl = null;
     if (!hadDialogFocus) {
+      pendingFocusRecovery = false;
       return;
     }
+    pendingFocusRecovery = true;
     queueMicrotask(() => {
-      if (gen !== focusGen || !dialogEl || !dialogEl.isConnected) {
+      if (gen !== focusGen) {
+        return;
+      }
+      pendingFocusRecovery = false;
+      if (!dialogEl || !dialogEl.isConnected) {
         return;
       }
       if (!isFocusLostForRecovery(document.activeElement, dialogEl)) {
@@ -583,8 +619,11 @@ export function RestackModal(props: RestackModalProps) {
       }
       const next = pickTarget() ?? closeBtnEl;
       next?.focus();
-      if (next instanceof HTMLTextAreaElement && document.activeElement === next) {
-        swallowRepeatedEnterEl = next;
+      if (
+        (next instanceof HTMLTextAreaElement || next === closeBtnEl) &&
+        document.activeElement === next
+      ) {
+        suppressRepeatedEnter = true;
       }
     });
   };
@@ -594,7 +633,7 @@ export function RestackModal(props: RestackModalProps) {
     if (!target) {
       return;
     }
-    const hadFocus = Boolean(dialogEl?.contains(document.activeElement));
+    const hadFocus = dialogHasOrAwaitsFocus();
     const targetId = target.id;
     if (target.commits.length === 1) {
       const sha = target.commits[0]!;
@@ -658,7 +697,7 @@ export function RestackModal(props: RestackModalProps) {
 
   const squashAll = (): void => {
     focusGen += 1;
-    swallowRepeatedEnterEl = null;
+    pendingFocusRecovery = false;
     const currentGroups = groups();
     const shas = currentGroups.flatMap((g) => g.commits);
     if (shas.length === 0) {
@@ -685,7 +724,7 @@ export function RestackModal(props: RestackModalProps) {
     if (groupIndex <= 0) {
       return;
     }
-    const hadFocus = Boolean(dialogEl?.contains(document.activeElement));
+    const hadFocus = dialogHasOrAwaitsFocus();
     const mergedId = untrack(groups)[groupIndex - 1]?.id;
     const bySha = commitsBySha();
     const edits = commitEdits();
@@ -713,7 +752,7 @@ export function RestackModal(props: RestackModalProps) {
   };
 
   const splitCommitOut = (groupIndex: number, commitIndex: number): void => {
-    const hadFocus = Boolean(dialogEl?.contains(document.activeElement));
+    const hadFocus = dialogHasOrAwaitsFocus();
     const remainingId = untrack(groups)[groupIndex]?.id;
     const bySha = commitsBySha();
     const edits = commitEdits();
@@ -760,7 +799,7 @@ export function RestackModal(props: RestackModalProps) {
   };
 
   const moveCommit = (groupIndex: number, commitIndex: number, delta: -1 | 1): void => {
-    const hadFocus = Boolean(dialogEl?.contains(document.activeElement));
+    const hadFocus = dialogHasOrAwaitsFocus();
     const currentGroups = untrack(groups);
     const movedSha = currentGroups[groupIndex]?.commits[commitIndex];
     const fallbackCardId = currentGroups[groupIndex + delta]?.id ?? currentGroups[groupIndex]?.id;
@@ -1062,7 +1101,7 @@ export function RestackModal(props: RestackModalProps) {
                         disabled={draftControlsDisabled()}
                         onClick={() => {
                           focusGen += 1;
-                          swallowRepeatedEnterEl = null;
+                          pendingFocusRecovery = false;
                           setCommitEdits({});
                           setRedactedCommitEdits({});
                           setGroups(buildOnePerCommit(res().commits, ++resetGen));
@@ -1108,28 +1147,6 @@ export function RestackModal(props: RestackModalProps) {
                                     onInput={(ev) =>
                                       updateGroupMessage(gIdx(), ev.currentTarget.value)
                                     }
-                                    onKeyDown={(ev) => {
-                                      if (swallowRepeatedEnterEl === ev.currentTarget) {
-                                        if (ev.key === "Enter" && ev.repeat) {
-                                          ev.preventDefault();
-                                          return;
-                                        }
-                                        swallowRepeatedEnterEl = null;
-                                      }
-                                    }}
-                                    onKeyUp={(ev) => {
-                                      if (
-                                        swallowRepeatedEnterEl === ev.currentTarget &&
-                                        ev.key === "Enter"
-                                      ) {
-                                        swallowRepeatedEnterEl = null;
-                                      }
-                                    }}
-                                    onBlur={(ev) => {
-                                      if (swallowRepeatedEnterEl === ev.currentTarget) {
-                                        swallowRepeatedEnterEl = null;
-                                      }
-                                    }}
                                   />
                                 )}
                               </For>
