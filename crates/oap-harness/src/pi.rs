@@ -13,7 +13,7 @@ use oap_domain::{
     TrustMode, TurnCompletionStatus, TurnDeltaChannel, TurnId,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use tokio::time::Instant;
@@ -65,11 +65,32 @@ pub fn pi_rpc_args() -> Vec<String> {
     ]
 }
 
+/// Returns `true` when `raw` matches Pi 1.12.0's strict session ID syntax and cannot trigger
+/// Pi's `--session <path|id>` file-path branch (rejects `/`, `\`, `.jsonl` suffixes, whitespace,
+/// and leading/trailing punctuation).
+pub fn is_valid_pi_session_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() != raw.len() || trimmed.len() > 256 {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return false;
+    }
+    !trimmed.to_ascii_lowercase().ends_with(".jsonl")
+}
+
 /// Returns session-aware CLI arguments for `pi --mode rpc`.
 ///
 /// Enforces `--no-extensions --no-mcp` strictly in `TrustMode::VaultSandbox`; preserves stock user
 /// extensions and MCP configuration in `TrustMode::NativeLocal` (gated by digest-keyed trust
-/// grants). Passes `--session-id <id>` and `--model <model>` when configured.
+/// grants). Passes `--session <id>` (existing-session-only) and `--model <model>` when configured.
 pub fn pi_rpc_args_for_session(cfg: &HarnessSessionConfig) -> Vec<String> {
     let mut args = if cfg.trust_mode == TrustMode::VaultSandbox {
         pi_rpc_args()
@@ -85,7 +106,7 @@ pub fn pi_rpc_args_for_session(cfg: &HarnessSessionConfig) -> Vec<String> {
     if let Some(ref sid) = cfg.native_session_id
         && !sid.trim().is_empty()
     {
-        args.push("--session-id".to_owned());
+        args.push("--session".to_owned());
         args.push(sid.trim().to_owned());
     }
     args
@@ -432,13 +453,30 @@ impl Harness for PiHarness {
         &self,
         cfg: HarnessSessionConfig,
     ) -> Result<Box<dyn HarnessSession>, HarnessError> {
+        let requested_sid = cfg
+            .native_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(ref sid) = requested_sid
+            && !is_valid_pi_session_id(sid)
+        {
+            return Err(HarnessError::SessionNotFound(
+                "pi session ID is not valid for exact workspace resume",
+            ));
+        }
         let mut cmd = Command::new(&self.binary);
         cmd.args(pi_rpc_args_for_session(&cfg))
             .current_dir(&cfg.workspace_path)
             .env_remove("OAP_AUTH_TOKEN")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(if requested_sid.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .kill_on_drop(true);
         apply_canary_env(&mut cmd, cfg.canary_token.as_deref());
 
@@ -450,6 +488,7 @@ impl Harness for PiHarness {
             }
         })?;
 
+        let stderr_task = child.stderr.take().map(spawn_bounded_stderr_drain);
         let mut stdin = child
             .stdin
             .take()
@@ -460,15 +499,29 @@ impl Harness for PiHarness {
             .ok_or(HarnessError::Protocol("failed to capture pi stdout"))?;
 
         let mut reader = LfLineReader::new(BufReader::new(stdout));
-        let mut initial_session_id = cfg.native_session_id;
+        let mut initial_session_id = requested_sid.clone();
         // Pi 1.12.0 emits `agent_start` without `sessionId`; query `get_state` on startup so
         // `native_session_id()` is populated immediately for model-change and restart continuity.
         let get_state_line = encode_pi_get_state()?;
-        if stdin.write_all(get_state_line.as_bytes()).await.is_ok()
+        let write_ok = stdin.write_all(get_state_line.as_bytes()).await.is_ok()
             && stdin.write_all(b"\n").await.is_ok()
-            && stdin.flush().await.is_ok()
-            && let Some(sid) = probe_pi_session_id(&mut reader).await
-        {
+            && stdin.flush().await.is_ok();
+        let (probed_sid, stdout_diag) = if write_ok {
+            probe_pi_startup_state(&mut reader).await
+        } else {
+            (None, String::new())
+        };
+        if let Some(expected_sid) = requested_sid.as_deref() {
+            verify_pi_resume_startup(
+                &mut child,
+                stderr_task,
+                expected_sid,
+                probed_sid.as_deref(),
+                &stdout_diag,
+            )
+            .await?;
+            initial_session_id = Some(expected_sid.to_owned());
+        } else if let Some(sid) = probed_sid {
             initial_session_id = Some(sid);
         }
 
@@ -497,19 +550,103 @@ impl Harness for PiHarness {
     }
 }
 
-async fn probe_pi_session_id(
+const MAX_PI_STARTUP_DIAG_BYTES: usize = 4096;
+
+fn spawn_bounded_stderr_drain(
+    mut stderr: tokio::process::ChildStderr,
+) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        let mut collected = Vec::new();
+        let mut buf = [0u8; 512];
+        while let Ok(n) = stderr.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if collected.len() < MAX_PI_STARTUP_DIAG_BYTES {
+                let take = (MAX_PI_STARTUP_DIAG_BYTES - collected.len()).min(n);
+                collected.extend_from_slice(&buf[..take]);
+            }
+        }
+        String::from_utf8_lossy(&collected).into_owned()
+    })
+}
+
+async fn probe_pi_startup_state(
     reader: &mut LfLineReader<BufReader<tokio::process::ChildStdout>>,
-) -> Option<String> {
+) -> (Option<String>, String) {
     let deadline = Instant::now() + DEFAULT_PI_GET_STATE_TIMEOUT;
+    let mut diag = String::new();
     loop {
         match tokio::time::timeout_at(deadline, reader.next_line()).await {
             Ok(Ok(Some(line))) => {
                 if let Some(sid) = extract_pi_get_state_session_id(&line) {
-                    return Some(sid);
+                    return (Some(sid), diag);
+                }
+                if diag.len() < MAX_PI_STARTUP_DIAG_BYTES && !line.trim_start().starts_with('{') {
+                    let remaining = MAX_PI_STARTUP_DIAG_BYTES - diag.len();
+                    let snippet: String = line.chars().take(remaining).collect();
+                    diag.push_str(&snippet);
+                    diag.push('\n');
                 }
             }
-            Ok(Ok(None) | Err(_)) | Err(_) => return None,
+            Ok(Ok(None) | Err(_)) | Err(_) => return (None, diag),
         }
+    }
+}
+
+async fn verify_pi_resume_startup(
+    child: &mut Child,
+    stderr_task: Option<tokio::task::JoinHandle<String>>,
+    expected_sid: &str,
+    probed_sid: Option<&str>,
+    stdout_diag: &str,
+) -> Result<(), HarnessError> {
+    if let Some(actual_sid) = probed_sid {
+        if actual_sid == expected_sid {
+            return Ok(());
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(HarnessError::SessionNotFound(
+            "pi resolved a different session ID than requested",
+        ));
+    }
+    let exited = match child.try_wait() {
+        Ok(Some(_)) => true,
+        _ => tokio::time::timeout(Duration::from_millis(150), child.wait())
+            .await
+            .is_ok(),
+    };
+    if !exited {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    let stderr_diag = match stderr_task {
+        Some(handle) => tokio::time::timeout(Duration::from_millis(150), handle)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    let combined_lower = format!("{stdout_diag}\n{stderr_diag}").to_ascii_lowercase();
+    let missing_hint = [
+        "no session found",
+        "different project",
+        "aborted",
+        "enoent",
+        "not found",
+    ]
+    .iter()
+    .any(|needle| combined_lower.contains(needle));
+    if missing_hint || exited {
+        Err(HarnessError::SessionNotFound(
+            "pi session not found in workspace",
+        ))
+    } else {
+        Err(HarnessError::Protocol(
+            "pi did not confirm resumed session state before timeout",
+        ))
     }
 }
 

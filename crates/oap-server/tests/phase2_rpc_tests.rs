@@ -2560,3 +2560,251 @@ done
     drop(state);
     server.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_attach_rejects_paths_and_fails_closed_when_missing_in_workspace() {
+    let repo = init_temp_repo();
+    let tmp_dir = TempDir::new().unwrap();
+    let log_path = tmp_dir.path().join("pi_r6.log");
+    let script_path = tmp_dir.path().join("pi_r6.sh");
+    let script_body = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "{}"
+case "$*" in
+  *"--session "*)
+    printf '%s\n' "No session found matching requested id" >&2
+    exit 1
+    ;;
+  *)
+    while IFS= read -r line; do
+      case "$line" in
+        *'"get_state"'*) printf '%s\n' '{{"type":"response","command":"get_state","success":true,"data":{{"sessionId":"fresh_pi_r6"}}}}' ;;
+        *'"prompt"'*)
+          printf '%s\n' '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","delta":"ok"}}}}'
+          printf '%s\n' '{{"type":"agent_settled","stopReason":"stop"}}'
+          ;;
+      esac
+    done
+    ;;
+esac
+"#,
+        log_path.display()
+    );
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(&script_path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        writer
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(script_body.as_bytes())
+            .unwrap();
+    }
+    assert!(writer.wait().unwrap().success());
+
+    let mut registry = oap_harness::HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register(Arc::new(oap_harness::PiHarness::with_binary(
+        script_path.to_string_lossy(),
+    )));
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let state = server.state();
+    let mut ws = connect_ws(server.local_addr()).await;
+    let proj = register_project(&mut ws, "cmd_pi_r6_proj", repo.path()).await;
+
+    for (idx, bad_sid) in ["../foo.jsonl", "a/b"].iter().enumerate() {
+        let (code, _) = rpc_call(
+            &mut ws,
+            &format!("pi_bad_{idx}"),
+            RpcMethod::SessionAttach,
+            serde_json::to_value(SessionAttachParams {
+                command_id: CommandId::new(format!("cmd_pi_bad_{idx}")).unwrap(),
+                workspace_id: proj.default_workspace.id.clone(),
+                harness: HarnessKind::Pi,
+                harness_id: Some("pi".to_owned()),
+                native_session_id: (*bad_sid).to_owned(),
+                model: None,
+                title: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(code, RpcErrorCode::InvalidParams);
+    }
+
+    // Explicitly attached Pi thread fails closed with clear message and zero fresh spawns.
+    let attached: SessionAttachResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "pi_att_r6",
+            RpcMethod::SessionAttach,
+            serde_json::to_value(SessionAttachParams {
+                command_id: CommandId::new("cmd_pi_att_r6").unwrap(),
+                workspace_id: proj.default_workspace.id.clone(),
+                harness: HarnessKind::Pi,
+                harness_id: Some("pi".to_owned()),
+                native_session_id: "missing-pi-77".to_owned(),
+                model: None,
+                title: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let _: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "pi_att_send_r6",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_pi_att_send_r6").unwrap(),
+                thread_id: attached.thread.id.clone(),
+                prompt: "resume missing pi".to_owned(),
+                delivery_mode: None,
+                interaction_mode: None,
+                harness: None,
+                harness_id: None,
+                model: None,
+                review_comment_ids: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let tg: oap_protocol::ThreadGetResult = serde_json::from_value(
+                rpc_call(
+                    &mut ws,
+                    "pi_att_tg_r6",
+                    RpcMethod::ThreadGet,
+                    serde_json::to_value(oap_protocol::ThreadGetParams {
+                        thread_id: attached.thread.id.clone(),
+                        after_seq: None,
+                        before_seq: None,
+                        tail: Some(true),
+                        limit: Some(50),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            if let Some(DomainEvent::TurnCompleted {
+                status: oap_domain::TurnCompletionStatus::Failed,
+                summary,
+                ..
+            }) = tg
+                .events
+                .iter()
+                .find(|e| matches!(e.event, DomainEvent::TurnCompleted { .. }))
+                .map(|e| &e.event)
+            {
+                assert!(
+                    summary
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("Attached CLI session was not found"),
+                    "got {summary:?}"
+                );
+                assert_eq!(
+                    tg.thread.native_session_id.as_deref(),
+                    Some("missing-pi-77")
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("attached Pi thread must fail closed");
+    let log_after_att = fs::read_to_string(&log_path).unwrap_or_default();
+    assert_eq!(log_after_att.lines().count(), 1);
+    assert!(log_after_att.contains("--session missing-pi-77"));
+
+    // Ordinary Pi thread with stale persisted ID still recovers fresh.
+    let ordinary: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "pi_ord_r6",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_pi_ord_r6").unwrap(),
+                workspace_id: proj.default_workspace.id,
+                harness: Some(HarnessKind::Pi),
+                harness_id: Some("pi".to_owned()),
+                model: None,
+                title: Some("ordinary pi".to_owned()),
+                interaction_mode: None,
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    {
+        let mut store = state.store.lock().unwrap();
+        store
+            .set_thread_native_session_id(&ordinary.thread.id, "stale-ord-pi")
+            .unwrap();
+    }
+    let _: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "pi_ord_send_r6",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_pi_ord_send_r6").unwrap(),
+                thread_id: ordinary.thread.id,
+                prompt: "recover pi".to_owned(),
+                delivery_mode: None,
+                interaction_mode: None,
+                harness: None,
+                harness_id: None,
+                model: None,
+                review_comment_ids: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let log = fs::read_to_string(&log_path).unwrap_or_default();
+            if log.lines().count() >= 3 {
+                assert!(log.contains("--session stale-ord-pi"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("ordinary Pi thread should recover fresh");
+
+    drop(state);
+    server.shutdown().await;
+}

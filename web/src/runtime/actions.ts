@@ -1587,25 +1587,71 @@ export function createCockpitActions(deps: CockpitActionDeps) {
 
   const MAX_PENDING_COMMANDS = 32;
   const HARD_PENDING_COMMANDS_CAP = 256;
-  const createPendingCommandTracker = () => {
-    const entries = new Map<
-      string,
-      { commandId: CommandId; inFlight: boolean; uncertain: boolean }
-    >();
+  const createPendingCommandTracker = <T>() => {
+    interface Entry {
+      commandId: CommandId;
+      inFlightPromise: Promise<T> | null;
+      uncertain: boolean;
+    }
+    const entries = new Map<string, Entry>();
+    const settleError = (entry: Entry, fingerprint: string, err: unknown): void => {
+      if (entries.get(fingerprint)?.commandId !== entry.commandId) {
+        return;
+      }
+      entry.inFlightPromise = null;
+      if (err instanceof RpcError) {
+        if (err.code === "conflict" && err.message.toLowerCase().includes("in flight")) {
+          entry.uncertain = true;
+          return;
+        }
+        entries.delete(fingerprint);
+      } else if (err instanceof RpcTransportError && err.phase === "uncertain") {
+        entry.uncertain = true;
+      } else if (err instanceof RpcTransportError && err.phase !== "uncertain") {
+        if (!entry.uncertain) {
+          entries.delete(fingerprint);
+        }
+      } else {
+        // Unknown transport failure: keep command_id so retry stays idempotent.
+        entry.uncertain = true;
+      }
+    };
+    const track = (
+      entry: Entry,
+      fingerprint: string,
+      execute: (commandId: CommandId) => Promise<T>,
+    ): Promise<T> => {
+      const p = execute(entry.commandId).then(
+        (res) => {
+          if (entries.get(fingerprint)?.commandId === entry.commandId) {
+            entries.delete(fingerprint);
+          }
+          return res;
+        },
+        (err: unknown) => {
+          settleError(entry, fingerprint, err);
+          throw err;
+        },
+      );
+      entry.inFlightPromise = p;
+      return p;
+    };
     return {
-      commandIdFor(fingerprint: string): CommandId {
+      run(fingerprint: string, execute: (commandId: CommandId) => Promise<T>): Promise<T> {
         const existing = entries.get(fingerprint);
         if (existing) {
-          existing.inFlight = true;
           entries.delete(fingerprint);
           entries.set(fingerprint, existing);
-          return existing.commandId;
+          if (existing.inFlightPromise) {
+            return existing.inFlightPromise;
+          }
+          return track(existing, fingerprint, execute);
         }
         const commandId = generateCommandId();
         if (entries.size >= MAX_PENDING_COMMANDS) {
           let evictKey: string | undefined;
           for (const [k, v] of entries) {
-            if (!v.inFlight && !v.uncertain) {
+            if (v.inFlightPromise === null && !v.uncertain) {
               evictKey = k;
               break;
             }
@@ -1614,47 +1660,19 @@ export function createCockpitActions(deps: CockpitActionDeps) {
             entries.delete(evictKey);
           } else if (entries.size >= HARD_PENDING_COMMANDS_CAP) {
             for (const [k, v] of entries) {
-              if (!v.inFlight) {
+              if (v.inFlightPromise === null) {
                 evictKey = k;
                 break;
               }
             }
-            const dropKey = evictKey ?? entries.keys().next().value;
-            if (dropKey !== undefined) {
-              entries.delete(dropKey);
+            if (evictKey !== undefined) {
+              entries.delete(evictKey);
             }
           }
         }
-        entries.set(fingerprint, { commandId, inFlight: true, uncertain: false });
-        return commandId;
-      },
-      settleSuccess(fingerprint: string, commandId: CommandId): void {
-        if (entries.get(fingerprint)?.commandId === commandId) {
-          entries.delete(fingerprint);
-        }
-      },
-      settleError(fingerprint: string, commandId: CommandId, err: unknown): void {
-        const entry = entries.get(fingerprint);
-        if (!entry || entry.commandId !== commandId) {
-          return;
-        }
-        entry.inFlight = false;
-        if (err instanceof RpcError) {
-          if (err.code === "conflict" && err.message.toLowerCase().includes("in flight")) {
-            entry.uncertain = true;
-            return;
-          }
-          entries.delete(fingerprint);
-        } else if (err instanceof RpcTransportError && err.phase === "uncertain") {
-          entry.uncertain = true;
-        } else if (err instanceof RpcTransportError && err.phase !== "uncertain") {
-          if (!entry.uncertain) {
-            entries.delete(fingerprint);
-          }
-        } else {
-          // Unknown transport failure: keep command_id so retry stays idempotent.
-          entry.uncertain = true;
-        }
+        const entry: Entry = { commandId, inFlightPromise: null, uncertain: false };
+        entries.set(fingerprint, entry);
+        return track(entry, fingerprint, execute);
       },
     };
   };
@@ -1666,54 +1684,46 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     }
   };
 
-  const pendingImportCommand = createPendingCommandTracker();
-  const pendingAttachCommand = createPendingCommandTracker();
-  const pendingRestackCommand = createPendingCommandTracker();
+  const pendingImportCommand = createPendingCommandTracker<SessionImportResult>();
+  const pendingAttachCommand = createPendingCommandTracker<SessionAttachResult>();
+  const pendingRestackCommand = createPendingCommandTracker<GitRestackResult>();
 
   const importSession = (
     params: Omit<SessionImportParams, "command_id">,
   ): Promise<SessionImportResult> => {
     const fp = canonicalJson(params);
-    const commandId = pendingImportCommand.commandIdFor(fp);
-    return deps.connection
-      .rpc("session.import", {
-        command_id: commandId,
-        ...params,
-      })
-      .then((res) => {
-        pendingImportCommand.settleSuccess(fp, commandId);
-        upsertThreadIfFresh(res.thread);
-        return res;
-      })
-      .catch((err: unknown) => {
-        pendingImportCommand.settleError(fp, commandId, err);
-        throw err;
-      });
+    return pendingImportCommand.run(fp, (commandId) =>
+      deps.connection
+        .rpc("session.import", {
+          command_id: commandId,
+          ...params,
+        })
+        .then((res) => {
+          upsertThreadIfFresh(res.thread);
+          return res;
+        }),
+    );
   };
 
   const attachCliSession = (
     params: Omit<SessionAttachParams, "command_id">,
   ): Promise<SessionAttachResult> => {
     const fp = canonicalJson(params);
-    const commandId = pendingAttachCommand.commandIdFor(fp);
-    return deps.connection
-      .rpc("session.attach", {
-        command_id: commandId,
-        ...params,
-      })
-      .then((res) => {
-        pendingAttachCommand.settleSuccess(fp, commandId);
-        upsertThreadIfFresh(res.thread);
-        setNotice(res.thread.id, {
-          kind: "info",
-          text: `Attached CLI session ${res.thread.native_session_id ?? ""}.`.replace(" .", "."),
-        });
-        return res;
-      })
-      .catch((err: unknown) => {
-        pendingAttachCommand.settleError(fp, commandId, err);
-        throw err;
-      });
+    return pendingAttachCommand.run(fp, (commandId) =>
+      deps.connection
+        .rpc("session.attach", {
+          command_id: commandId,
+          ...params,
+        })
+        .then((res) => {
+          upsertThreadIfFresh(res.thread);
+          setNotice(res.thread.id, {
+            kind: "info",
+            text: `Attached CLI session ${res.thread.native_session_id ?? ""}.`.replace(" .", "."),
+          });
+          return res;
+        }),
+    );
   };
 
   const inspectGuidance = (params: GuidanceInspectParams): Promise<GuidanceInspectResult> =>
@@ -1734,30 +1744,26 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     params: Omit<GitRestackParams, "command_id">,
   ): Promise<GitRestackResult> => {
     const fp = canonicalJson(params);
-    const commandId = pendingRestackCommand.commandIdFor(fp);
-    return deps.connection
-      .rpc("git.restack", {
-        command_id: commandId,
-        ...params,
-      })
-      .then((res) => {
-        pendingRestackCommand.settleSuccess(fp, commandId);
-        const selectedTid = deps.getSelectedThreadId();
-        const selected = selectedTid ? deps.store.getThread(selectedTid) : undefined;
-        if (selectedTid && selected && selected.workspace_id === params.workspace_id) {
-          refreshDiff(selectedTid, deps.getDiffScope());
-          setNotice(selectedTid, {
-            source: "git",
-            kind: "info",
-            text: `Restacked to ${res.new_head.slice(0, 7)} (tree ${res.tree_sha.slice(0, 7)} verified).`,
-          });
-        }
-        return res;
-      })
-      .catch((err: unknown) => {
-        pendingRestackCommand.settleError(fp, commandId, err);
-        throw err;
-      });
+    return pendingRestackCommand.run(fp, (commandId) =>
+      deps.connection
+        .rpc("git.restack", {
+          command_id: commandId,
+          ...params,
+        })
+        .then((res) => {
+          const selectedTid = deps.getSelectedThreadId();
+          const selected = selectedTid ? deps.store.getThread(selectedTid) : undefined;
+          if (selectedTid && selected && selected.workspace_id === params.workspace_id) {
+            refreshDiff(selectedTid, deps.getDiffScope());
+            setNotice(selectedTid, {
+              source: "git",
+              kind: "info",
+              text: `Restacked to ${res.new_head.slice(0, 7)} (tree ${res.tree_sha.slice(0, 7)} verified).`,
+            });
+          }
+          return res;
+        }),
+    );
   };
 
   const listHarnesses = (): Promise<readonly HarnessDescriptor[]> =>

@@ -648,13 +648,20 @@ async fn handle_start_turn(
         Ok(triple) => triple,
         Err(code) => {
             drop(starting_guard);
-            complete_turn_with_error(
-                &state,
-                thread_id,
-                turn_id,
-                code,
-                "Harness failed to start session",
-            );
+            let msg = if is_attached_resume {
+                match code {
+                    RpcErrorCode::NotFound => {
+                        "Attached CLI session was not found in this workspace; attach an existing session or start a new thread"
+                    }
+                    RpcErrorCode::InvalidParams => {
+                        "Attached CLI session cannot be resumed by this harness; start a new thread or use a harness that supports resume"
+                    }
+                    _ => "Harness failed to start session",
+                }
+            } else {
+                "Harness failed to start session"
+            };
+            complete_turn_with_error(&state, thread_id, turn_id, code, msg);
             return false;
         }
     };

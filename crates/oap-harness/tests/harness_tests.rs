@@ -4344,3 +4344,75 @@ done
     }
     a_sess.close().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_resume_uses_existing_session_only_and_fails_closed() {
+    use oap_harness::{PiHarness, is_valid_pi_session_id, pi_rpc_args_for_session};
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = HarnessSessionConfig {
+        thread_id: ThreadId::new("thr_pi_r6").unwrap(),
+        workspace_path: tmp.path().to_path_buf(),
+        trust_mode: TrustMode::NativeLocal,
+        interaction_mode: InteractionMode::Build,
+        model: None,
+        native_session_id: Some("sess_abc-1.2".to_owned()),
+        canary_token: None,
+    };
+    let args = pi_rpc_args_for_session(&cfg);
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "--session" && w[1] == "sess_abc-1.2")
+    );
+    assert!(!args.iter().any(|a| a == "--session-id"));
+    assert!(is_valid_pi_session_id("sess_abc-1.2"));
+    assert!(!is_valid_pi_session_id("../foo.jsonl"));
+    assert!(!is_valid_pi_session_id("a/b"));
+    assert!(!is_valid_pi_session_id("foo.jsonl"));
+    assert!(!is_valid_pi_session_id("-flag"));
+
+    let script = tmp.path().join("fake-pi-r6.sh");
+    // 1. stderr "No session found" + exit 1 -> SessionNotFound
+    write_exec_script(
+        &script,
+        "#!/bin/sh\necho \"No session found matching 'missing-42'\" >&2\nexit 1\n",
+    );
+    let mut cfg_missing = cfg.clone();
+    cfg_missing.native_session_id = Some("missing-42".to_owned());
+    let err = PiHarness::with_binary(script.to_string_lossy())
+        .start(cfg_missing)
+        .await;
+    assert!(matches!(err, Err(HarnessError::SessionNotFound(_))));
+
+    // 2. stdout "Session found in different project" / "Aborted." + exit 0 -> SessionNotFound
+    write_exec_script(
+        &script,
+        "#!/bin/sh\necho \"Session found in different project: /other\"\necho \"Aborted.\"\nexit 0\n",
+    );
+    let err = PiHarness::with_binary(script.to_string_lossy())
+        .start(cfg.clone())
+        .await;
+    assert!(matches!(err, Err(HarnessError::SessionNotFound(_))));
+
+    // 3. Partial prefix match returns different sessionId -> SessionNotFound
+    write_exec_script(
+        &script,
+        "#!/bin/sh\nread -r _\nprintf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"sess_abc-1.2-extra\"}}'\nsleep 1\n",
+    );
+    let err = PiHarness::with_binary(script.to_string_lossy())
+        .start(cfg.clone())
+        .await;
+    assert!(matches!(err, Err(HarnessError::SessionNotFound(_))));
+
+    // 4. Exact matching sessionId succeeds.
+    write_exec_script(
+        &script,
+        "#!/bin/sh\nread -r _\nprintf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"sess_abc-1.2\"}}'\nsleep 1\n",
+    );
+    let sess = PiHarness::with_binary(script.to_string_lossy())
+        .start(cfg)
+        .await
+        .unwrap();
+    assert_eq!(sess.native_session_id().as_deref(), Some("sess_abc-1.2"));
+    sess.close().await.unwrap();
+}

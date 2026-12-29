@@ -2111,3 +2111,319 @@ describe("Wave 4 Round-5 regressions", () => {
     expect(screen.queryByTestId("session-inspector-summary")).toBeNull();
   });
 });
+
+describe("Wave 4 Round-6 regressions", () => {
+  it("keeps manual group text separate across Merge, Squash all, Move up, and Split, keeps empty edit invalid, and enforces 900 KiB restack cap", async () => {
+    const c1 = {
+      sha: "1111111111111111111111111111111111111111",
+      short_sha: "1111111",
+      subject: "feat: alpha",
+      message: "feat: alpha",
+      message_redacted: false,
+      author_name: "Alice",
+      authored_at_iso: "",
+    };
+    const c2 = {
+      sha: "2222222222222222222222222222222222222222",
+      short_sha: "2222222",
+      subject: "fix: beta",
+      message: "fix: beta",
+      message_redacted: false,
+      author_name: "Bob",
+      authored_at_iso: "",
+    };
+    const c3 = {
+      sha: "3333333333333333333333333333333333333333",
+      short_sha: "3333333",
+      subject: "chore: gamma",
+      message: "chore: gamma",
+      message_redacted: false,
+      author_name: "Carol",
+      authored_at_iso: "",
+    };
+    const editedC = "Edited C\n\nSigned-off-by: Carol <c@example.com>";
+    render(() => (
+      <RestackModal
+        open={true}
+        workspaceId="ws_r6"
+        workspaceName="r6"
+        defaultBaseRef="main"
+        onClose={() => undefined}
+        onListCommits={async () => ({
+          workspace_id: "ws_r6",
+          base_ref: "main",
+          base_sha: "0000000000000000000000000000000000000000",
+          head_sha: c3.sha,
+          branch: "feat/r6",
+          linear: true,
+          clean: true,
+          commits: [c1, c2, c3],
+        })}
+        onRestack={async () => {
+          throw new Error("unused");
+        }}
+      />
+    ));
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByLabelText("Group 3 commit message")).toBeTruthy();
+    });
+
+    // Helper: merge A+B, edit AB to Custom AB, edit C to editedC.
+    const setupEditedAbAndC = () => {
+      fireEvent.click(screen.getByRole("button", { name: "Reset 1 per commit" }));
+      flush();
+      fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[0]!);
+      flush();
+      fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+        target: { value: "Custom AB" },
+      });
+      fireEvent.input(screen.getByLabelText("Group 2 commit message"), {
+        target: { value: editedC },
+      });
+      flush();
+    };
+
+    // 1. Merge with previous -> Split C
+    setupEditedAbAndC();
+    fireEvent.click(screen.getByRole("button", { name: "Merge with previous" }));
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[2]!);
+    flush();
+    expect((screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement).value).toBe(
+      "Custom AB",
+    );
+    expect((screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement).value).toBe(
+      editedC,
+    );
+
+    // 2. Squash all -> Split C
+    setupEditedAbAndC();
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[2]!);
+    flush();
+    expect((screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement).value).toBe(
+      "Custom AB",
+    );
+    expect((screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement).value).toBe(
+      editedC,
+    );
+
+    // 3. Move C up -> Split C
+    setupEditedAbAndC();
+    fireEvent.click(screen.getByRole("button", { name: "Move commit 3333333 up" }));
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[2]!);
+    flush();
+    expect((screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement).value).toBe(
+      "Custom AB",
+    );
+    expect((screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement).value).toBe(
+      editedC,
+    );
+
+    // 4. Empty single-commit edit stays empty (not "Restacked 1111111") and blocks submit.
+    fireEvent.click(screen.getByRole("button", { name: "Reset 1 per commit" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), { target: { value: "" } });
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Move commit 1111111 down" }));
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[0]!);
+    flush();
+    expect((screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement).value).toBe("");
+    expect(
+      (screen.getByRole("button", { name: "Restack & verify tree" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    // 5. >900 KiB payload blocks submit with 900 KiB budget message.
+    fireEvent.input(screen.getByLabelText("Group 2 commit message"), {
+      target: { value: "a".repeat(920 * 1024) },
+    });
+    flush();
+    expect(screen.getByTestId("restack-blocked").textContent).toContain("900 KiB");
+    expect(
+      (screen.getByRole("button", { name: "Restack & verify tree" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it("coalesces overlapping identical attach requests across modal close/reopen and preserves command_id on uncertain retry", async () => {
+    const sent: Array<{ command_id: string }> = [];
+    const resolvers: Array<{ reject: (e: Error) => void; resolve: (v: unknown) => void }> = [];
+    const store = createCockpitStore();
+    const fakeConn = {
+      subscribe: () => undefined,
+      unsubscribe: () => undefined,
+      rpc: vi.fn((method: string, params: { command_id: string }) => {
+        if (method === "session.attach") {
+          sent.push({ command_id: params.command_id });
+          return new Promise((resolve, reject) => {
+            resolvers.push({ resolve, reject });
+          });
+        }
+        return Promise.resolve({});
+      }),
+    } as unknown as OapConnection;
+    const actions = createCockpitActions({
+      connection: fakeConn,
+      store,
+      drafts: {
+        getDraft: () => ({
+          text: "",
+          delivery: "steer" as const,
+          interactionMode: "build" as const,
+          attachedCommentIds: [],
+          updatedAt: 0,
+        }),
+        getRevision: () => 0,
+        setText: () => undefined,
+        setDelivery: () => undefined,
+        clearIfRevision: () => undefined,
+        pushHistory: () => undefined,
+      } as never,
+      getSelectedThreadId: () => null,
+      getDiffScope: () => "turn",
+      getDiffState: () => EMPTY_DIFF_STATE,
+      getPtyForWorkspace: () => undefined,
+      onDiffState: () => undefined,
+      onTranscriptLoading: () => undefined,
+      onBusyGitAction: () => undefined,
+      onPtySessionChanged: () => undefined,
+      onThreadSelected: () => undefined,
+    });
+
+    const [open, setOpen] = createSignal(true);
+    render(() => (
+      <SessionImportModal
+        open={open()}
+        workspaces={[SAMPLE_WORKSPACE]}
+        activeWorkspaceId={SAMPLE_WORKSPACE.id}
+        harnesses={SAMPLE_HARNESSES}
+        onClose={() => setOpen(false)}
+        onImport={async () => {
+          throw new Error("unused");
+        }}
+        onAttach={(params) => actions.attachCliSession(params)}
+        onOpenThread={() => undefined}
+      />
+    ));
+    flush();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Attach CLI session" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Native CLI session ID"), { target: { value: "abc" } });
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Attach session" }));
+    flush();
+    expect(sent).toHaveLength(1);
+
+    // Close modal while RPC is still in flight, reopen, and submit identical attach.
+    setOpen(false);
+    flush();
+    setOpen(true);
+    flush();
+    fireEvent.click(screen.getByRole("tab", { name: "Attach CLI session" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Native CLI session ID"), { target: { value: "abc" } });
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Attach session" }));
+    flush();
+    // Coalesced onto the single in-flight RPC.
+    expect(sent).toHaveLength(1);
+
+    // Uncertain failure clears in-flight promise but keeps command_id for retry.
+    resolvers[0]!.reject(new RpcTransportError("session.attach", "dropped", "uncertain"));
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByRole("button", { name: "Attach session" })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Attach session" }));
+    flush();
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.command_id).toBe(sent[0]!.command_id);
+    resolvers[1]!.resolve({ thread: SAMPLE_THREAD });
+    await vi.waitFor(() => {
+      flush();
+      expect(open()).toBe(false);
+    });
+  });
+
+  it("never evicts an in-flight entry even with 257 simultaneously active commands", async () => {
+    const commandIds: string[] = [];
+    const rejectors = new Map<string, (e: Error) => void>();
+    const store = createCockpitStore();
+    const fakeConn = {
+      subscribe: () => undefined,
+      unsubscribe: () => undefined,
+      rpc: vi.fn((method: string, params: { command_id?: string; native_session_id?: string }) => {
+        if (method === "session.attach") {
+          const sid = params.native_session_id ?? "";
+          commandIds.push(`${sid}:${params.command_id ?? ""}`);
+          return new Promise((_resolve, reject) => {
+            rejectors.set(`${sid}#${commandIds.length}`, reject);
+          });
+        }
+        return Promise.resolve({});
+      }),
+    } as unknown as OapConnection;
+    const actions = createCockpitActions({
+      connection: fakeConn,
+      store,
+      drafts: {
+        getDraft: () => ({
+          text: "",
+          delivery: "steer" as const,
+          interactionMode: "build" as const,
+          attachedCommentIds: [],
+          updatedAt: 0,
+        }),
+        getRevision: () => 0,
+        setText: () => undefined,
+        setDelivery: () => undefined,
+        clearIfRevision: () => undefined,
+        pushHistory: () => undefined,
+      } as never,
+      getSelectedThreadId: () => null,
+      getDiffScope: () => "turn",
+      getDiffState: () => EMPTY_DIFF_STATE,
+      getPtyForWorkspace: () => undefined,
+      onDiffState: () => undefined,
+      onTranscriptLoading: () => undefined,
+      onBusyGitAction: () => undefined,
+      onPtySessionChanged: () => undefined,
+      onThreadSelected: () => undefined,
+    });
+
+    const pending: Promise<unknown>[] = [];
+    for (let i = 0; i < 257; i += 1) {
+      pending.push(
+        actions
+          .attachCliSession({
+            workspace_id: "ws_1",
+            harness: "claude",
+            harness_id: "claude",
+            native_session_id: `active-${i}`,
+          })
+          .catch((e: unknown) => e),
+      );
+    }
+    rejectors.get("active-0#1")!(new RpcTransportError("session.attach", "dropped 0", "uncertain"));
+    await pending[0];
+    const retry0 = actions
+      .attachCliSession({
+        workspace_id: "ws_1",
+        harness: "claude",
+        harness_id: "claude",
+        native_session_id: "active-0",
+      })
+      .catch((e: unknown) => e);
+    rejectors.get("active-0#258")!(
+      new RpcTransportError("session.attach", "dropped again", "uncertain"),
+    );
+    await retry0;
+    const firstCmd = commandIds[0]!.split(":")[1];
+    const retryCmd = commandIds[257]!.split(":")[1];
+    expect(retryCmd).toBe(firstCmd);
+  });
+});

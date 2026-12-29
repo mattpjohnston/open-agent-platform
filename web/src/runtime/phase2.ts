@@ -3,6 +3,7 @@ import type { GitCommitSummary, SessionRecordItem } from "../generated/protocol"
 export const MAX_SESSION_IMPORT_BYTES = 512 * 1024;
 // Leave headroom below the 1 MiB WebSocket frame limit after JSON string escaping.
 export const MAX_IMPORT_JSON_FRAME_BYTES = 900 * 1024;
+export const MAX_RESTACK_JSON_PAYLOAD_BYTES = MAX_IMPORT_JSON_FRAME_BYTES;
 
 const utf8Encoder = new TextEncoder();
 
@@ -296,6 +297,12 @@ export function formatSessionRecordSummary(
   }
 }
 
+export interface RestackManualBlock {
+  readonly shas: readonly string[];
+  readonly text: string;
+  readonly hadRedactedPreview?: boolean;
+}
+
 export interface RestackDraftGroup {
   readonly id: string;
   readonly message: string;
@@ -303,6 +310,7 @@ export interface RestackDraftGroup {
   readonly originalSha?: string;
   readonly userEdited: boolean;
   readonly hadRedactedPreview?: boolean;
+  readonly manualBlocks?: readonly RestackManualBlock[];
 }
 
 export interface RestackDraftValidation {
@@ -310,12 +318,39 @@ export interface RestackDraftValidation {
   readonly reason: string | null;
 }
 
+export function pruneManualBlocks(
+  blocks: readonly RestackManualBlock[] | undefined,
+  commits: readonly string[],
+): RestackManualBlock[] {
+  if (!blocks || blocks.length === 0 || commits.length === 0) {
+    return [];
+  }
+  const allowed = new Set(commits);
+  const pruned: RestackManualBlock[] = [];
+  for (const block of blocks) {
+    const kept = block.shas.filter((sha) => allowed.has(sha));
+    if (kept.length > 0) {
+      pruned.push({
+        shas: kept,
+        text: block.text,
+        ...(block.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
+      });
+    }
+  }
+  return pruned;
+}
+
 export function buildAutoGroupState(
   commits: readonly string[],
   bySha: ReadonlyMap<string, GitCommitSummary>,
   commitEdits?: Readonly<Record<string, string>>,
-): Pick<RestackDraftGroup, "message" | "originalSha" | "hadRedactedPreview"> {
-  if (commits.length === 1) {
+  manualBlocks?: readonly RestackManualBlock[],
+): Pick<
+  RestackDraftGroup,
+  "message" | "originalSha" | "hadRedactedPreview" | "manualBlocks" | "userEdited"
+> {
+  const prunedBlocks = pruneManualBlocks(manualBlocks, commits);
+  if (commits.length === 1 && prunedBlocks.length === 0) {
     const sha = commits[0]!;
     const meta = bySha.get(sha);
     const editedMsg = commitEdits?.[sha];
@@ -323,20 +358,47 @@ export function buildAutoGroupState(
       message: editedMsg !== undefined ? editedMsg : (meta?.message ?? meta?.subject ?? ""),
       originalSha: editedMsg !== undefined ? undefined : sha,
       hadRedactedPreview: Boolean(meta?.message_redacted),
+      manualBlocks: [],
+      userEdited: false,
     };
   }
-  const message = commits
-    .map((sha) => {
-      const meta = bySha.get(sha);
-      const raw = commitEdits?.[sha] ?? meta?.message ?? meta?.subject ?? "";
-      return raw.trim();
-    })
-    .filter((m) => m.length > 0)
-    .join("\n\n");
+  const blockBySha = new Map<string, RestackManualBlock>();
+  for (const block of prunedBlocks) {
+    for (const sha of block.shas) {
+      if (!blockBySha.has(sha)) {
+        blockBySha.set(sha, block);
+      }
+    }
+  }
+  const emittedBlocks = new Set<RestackManualBlock>();
+  const parts: string[] = [];
+  for (const sha of commits) {
+    const block = blockBySha.get(sha);
+    if (block) {
+      if (!emittedBlocks.has(block)) {
+        emittedBlocks.add(block);
+        const text = block.text.trim();
+        if (text.length > 0) {
+          parts.push(text);
+        }
+      }
+      continue;
+    }
+    const meta = bySha.get(sha);
+    const raw = commitEdits?.[sha] ?? meta?.message ?? meta?.subject ?? "";
+    const text = raw.trim();
+    if (text.length > 0) {
+      parts.push(text);
+    }
+  }
   return {
-    message,
+    message: parts.join("\n\n"),
     originalSha: undefined,
-    hadRedactedPreview: commits.some((sha) => Boolean(bySha.get(sha)?.message_redacted)),
+    hadRedactedPreview:
+      commits.some((sha) => Boolean(bySha.get(sha)?.message_redacted)) ||
+      prunedBlocks.some((b) => Boolean(b.hadRedactedPreview)),
+    manualBlocks: prunedBlocks,
+    userEdited: prunedBlocks.length > 0,
   };
 }
 

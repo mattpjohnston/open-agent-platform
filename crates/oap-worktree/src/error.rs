@@ -28,7 +28,9 @@ pub enum WorktreeError {
     #[error("checkpoint reference not found")]
     CheckpointNotFound,
     /// Git is still resolving another operation or the index contains unresolved conflicts.
-    #[error("finish the current Git operation and resolve index conflicts before committing")]
+    #[error(
+        "finish the current Git operation, resolve index conflicts, or clear a stale .git/index.lock before continuing"
+    )]
     CommitInProgress,
     /// No staged changes were present when committing.
     #[error("nothing to commit in workspace")]

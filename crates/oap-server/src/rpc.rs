@@ -2953,7 +2953,7 @@ fn build_safe_thread_terminal_argv(
     let (program, resume_args): (&'static str, &[&str]) = match effective_id {
         Some("claude") => ("claude", &["--resume"]),
         Some("codex") => ("codex", &["resume"]),
-        Some("pi") => ("pi", &["--session-id"]),
+        Some("pi") => ("pi", &["--session"]),
         Some("opencode") => ("opencode", &["-s"]),
         Some("agy") => ("agy", &["--resume"]),
         _ => {
@@ -2975,6 +2975,12 @@ fn build_safe_thread_terminal_argv(
                 "persisted native_session_id is not safe for CLI invocation",
             )
         })?;
+        if effective_id == Some("pi") && !oap_harness::is_valid_pi_session_id(&safe_sid) {
+            return Err(RpcCallError::new(
+                RpcErrorCode::InvalidParams,
+                "pi native_session_id must be a valid session ID (alphanumeric, '-', '_', '.') and not a file path",
+            ));
+        }
         for flag in resume_args {
             args.push((*flag).to_owned());
         }
@@ -4804,6 +4810,12 @@ fn prepare_session_attach(
             "cannot attach external CLI session to mock or native harness",
         ));
     }
+    if req.harness == HarnessKind::Pi && !oap_harness::is_valid_pi_session_id(&validated_sid) {
+        return Err(RpcCallError::new(
+            RpcErrorCode::InvalidParams,
+            "pi native_session_id must be a valid session ID (alphanumeric, '-', '_', '.') and not a file path",
+        ));
+    }
 
     let normalized_harness_id = req
         .harness_id
@@ -4831,28 +4843,20 @@ fn prepare_session_attach(
     }
 
     let canaries = state.all_active_canaries();
-    let canary_hit = state
-        .secret_backstop
-        .scan_bytes_for_canary(validated_sid.as_bytes(), &canaries)
-        .is_some()
-        || req.title.as_deref().is_some_and(|t| {
-            state
-                .secret_backstop
-                .scan_bytes_for_canary(t.as_bytes(), &canaries)
-                .is_some()
-        })
-        || req.model.as_deref().is_some_and(|m| {
-            state
-                .secret_backstop
-                .scan_bytes_for_canary(m.as_bytes(), &canaries)
-                .is_some()
-        })
-        || normalized_harness_id.as_deref().is_some_and(|h| {
-            state
-                .secret_backstop
-                .scan_bytes_for_canary(h.as_bytes(), &canaries)
-                .is_some()
-        });
+    let canary_hit = [
+        Some(validated_sid.as_str()),
+        req.title.as_deref(),
+        req.model.as_deref(),
+        normalized_harness_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|field| {
+        state
+            .secret_backstop
+            .scan_bytes_for_canary(field.as_bytes(), &canaries)
+            .is_some()
+    });
     if canary_hit {
         return Err(RpcCallError::new(
             RpcErrorCode::Forbidden,

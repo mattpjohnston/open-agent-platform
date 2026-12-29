@@ -41,7 +41,7 @@ pub use import::{
 pub use mock::{MockHarness, MockHarnessConfig};
 pub use pi::{
     PiHarness, encode_pi_abort, encode_pi_follow_up, encode_pi_get_state, encode_pi_prompt,
-    encode_pi_steer, parse_pi_line, pi_rpc_args, pi_rpc_args_for_session,
+    encode_pi_steer, is_valid_pi_session_id, parse_pi_line, pi_rpc_args, pi_rpc_args_for_session,
 };
 pub use registry::{
     CustomAcpConfig, HarnessRegistry, default_custom_harnesses_path,

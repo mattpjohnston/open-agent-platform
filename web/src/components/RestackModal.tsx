@@ -8,8 +8,11 @@ import type {
   WorkspaceId,
 } from "../generated/protocol";
 import {
+  MAX_RESTACK_JSON_PAYLOAD_BYTES,
   buildAutoGroupState,
   isUntouchedSingleCommitGroup,
+  pruneManualBlocks,
+  utf8ByteLength,
   validateRestackDraft,
   type RestackDraftGroup,
 } from "../runtime/phase2";
@@ -194,6 +197,19 @@ export function RestackModal(props: RestackModalProps) {
 
   const validation = createMemo(() => validateRestackDraft(listing()?.commits ?? [], groups()));
 
+  const restackPayloadTooLarge = createMemo(() => {
+    const gs = groups();
+    if (gs.length === 0) {
+      return false;
+    }
+    const payload = gs.map((g) =>
+      isUntouchedSingleCommitGroup(g)
+        ? { message: "", commits: [...g.commits], preserve_original_message: true }
+        : { message: g.message.trim(), commits: [...g.commits] },
+    );
+    return utf8ByteLength(JSON.stringify(payload)) > MAX_RESTACK_JSON_PAYLOAD_BYTES;
+  });
+
   const effectiveLoadedBaseRef = createMemo(() => {
     const r = listing();
     if (!r) {
@@ -225,6 +241,9 @@ export function RestackModal(props: RestackModalProps) {
     if (res.commits.length === 0) {
       return "No commits found between base ref and HEAD.";
     }
+    if (restackPayloadTooLarge()) {
+      return "Restack commit messages exceed the 900 KiB RPC payload budget. Shorten commit messages before restacking.";
+    }
     return validation().reason;
   });
 
@@ -238,6 +257,7 @@ export function RestackModal(props: RestackModalProps) {
       listing()!.clean &&
       listing()!.linear &&
       validation().valid &&
+      !restackPayloadTooLarge() &&
       !loading() &&
       !submitting(),
     ),
@@ -255,14 +275,25 @@ export function RestackModal(props: RestackModalProps) {
       setCommitEdits((prev) => ({ ...prev, [sha]: message }));
       setGroups((prev) =>
         prev.map((g, idx) =>
-          idx === groupIndex ? { ...g, message, originalSha: undefined, userEdited: false } : g,
+          idx === groupIndex
+            ? { ...g, message, originalSha: undefined, manualBlocks: [], userEdited: false }
+            : g,
         ),
       );
       return;
     }
+    const manualBlocks = [
+      {
+        shas: [...target.commits],
+        text: message,
+        ...(target.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
+      },
+    ];
     setGroups((prev) =>
       prev.map((g, idx) =>
-        idx === groupIndex ? { ...g, message, originalSha: undefined, userEdited: true } : g,
+        idx === groupIndex
+          ? { ...g, message, originalSha: undefined, manualBlocks, userEdited: true }
+          : g,
       ),
     );
   };
@@ -273,33 +304,13 @@ export function RestackModal(props: RestackModalProps) {
     if (shas.length === 0) {
       return;
     }
-    const anyMultiEdited = currentGroups.some((g) => g.userEdited);
-    if (!anyMultiEdited) {
-      const auto = buildAutoGroupState(shas, commitsBySha(), commitEdits());
-      setGroups([
-        {
-          id: `grp_squash_${Date.now()}`,
-          message: auto.message,
-          commits: shas,
-          originalSha: auto.originalSha,
-          userEdited: false,
-          hadRedactedPreview: auto.hadRedactedPreview,
-        },
-      ]);
-      return;
-    }
-    const combined = currentGroups
-      .map((g) => g.message.trim())
-      .filter((m) => m.length > 0)
-      .join("\n\n");
+    const blocks = currentGroups.flatMap((g) => g.manualBlocks ?? []);
+    const auto = buildAutoGroupState(shas, commitsBySha(), commitEdits(), blocks);
     setGroups([
       {
         id: `grp_squash_${Date.now()}`,
-        message: combined,
         commits: shas,
-        originalSha: undefined,
-        userEdited: true,
-        hadRedactedPreview: currentGroups.some((g) => Boolean(g.hadRedactedPreview)),
+        ...auto,
       },
     ]);
   };
@@ -317,30 +328,14 @@ export function RestackModal(props: RestackModalProps) {
         return prev;
       }
       const mergedCommits = [...target.commits, ...current.commits];
+      const mergedBlocks = [...(target.manualBlocks ?? []), ...(current.manualBlocks ?? [])];
+      const auto = buildAutoGroupState(mergedCommits, bySha, edits, mergedBlocks);
       const next = [...prev];
-      if (!target.userEdited && !current.userEdited) {
-        const auto = buildAutoGroupState(mergedCommits, bySha, edits);
-        next[groupIndex - 1] = {
-          id: target.id,
-          message: auto.message,
-          commits: mergedCommits,
-          originalSha: auto.originalSha,
-          userEdited: false,
-          hadRedactedPreview: auto.hadRedactedPreview,
-        };
-      } else {
-        const combined = [target.message.trim(), current.message.trim()]
-          .filter((m) => m.length > 0)
-          .join("\n\n");
-        next[groupIndex - 1] = {
-          id: target.id,
-          message: combined,
-          commits: mergedCommits,
-          originalSha: undefined,
-          userEdited: true,
-          hadRedactedPreview: Boolean(target.hadRedactedPreview || current.hadRedactedPreview),
-        };
-      }
+      next[groupIndex - 1] = {
+        id: target.id,
+        commits: mergedCommits,
+        ...auto,
+      };
       next.splice(groupIndex, 1);
       return next;
     });
@@ -359,35 +354,27 @@ export function RestackModal(props: RestackModalProps) {
         return prev;
       }
       const remaining = grp.commits.filter((_, i) => i !== commitIndex);
+      const remBlocks = pruneManualBlocks(grp.manualBlocks, remaining);
+      const remAuto = buildAutoGroupState(remaining, bySha, edits, remBlocks);
+      const splitBlocks = (grp.manualBlocks ?? []).filter(
+        (b) => b.shas.length === 1 && b.shas[0] === sha,
+      );
+      const splitAuto = buildAutoGroupState([sha], bySha, edits, splitBlocks);
+      const splitMessage =
+        splitAuto.message === "" && edits[sha] === undefined && !bySha.has(sha)
+          ? `Restacked ${sha.slice(0, 7)}`
+          : splitAuto.message;
       const next = [...prev];
-      if (!grp.userEdited) {
-        const remAuto = buildAutoGroupState(remaining, bySha, edits);
-        next[groupIndex] = {
-          id: grp.id,
-          message: remAuto.message,
-          commits: remaining,
-          originalSha: remAuto.originalSha,
-          userEdited: false,
-          hadRedactedPreview: remAuto.hadRedactedPreview,
-        };
-      } else {
-        next[groupIndex] = {
-          id: grp.id,
-          message: grp.message,
-          commits: remaining,
-          originalSha: undefined,
-          userEdited: true,
-          hadRedactedPreview: grp.hadRedactedPreview,
-        };
-      }
-      const splitAuto = buildAutoGroupState([sha], bySha, edits);
+      next[groupIndex] = {
+        id: grp.id,
+        commits: remaining,
+        ...remAuto,
+      };
       next.splice(groupIndex + 1, 0, {
         id: `grp_split_${sha.slice(0, 7)}_${Date.now()}`,
-        message: splitAuto.message || `Restacked ${sha.slice(0, 7)}`,
         commits: [sha],
-        originalSha: splitAuto.originalSha,
-        userEdited: false,
-        hadRedactedPreview: splitAuto.hadRedactedPreview,
+        ...splitAuto,
+        message: splitMessage,
       });
       return next;
     });
@@ -411,22 +398,16 @@ export function RestackModal(props: RestackModalProps) {
         const swap = reordered[targetCommitIdx]!;
         reordered[targetCommitIdx] = sha;
         reordered[commitIndex] = swap;
-        if (!grp.userEdited) {
-          const auto = buildAutoGroupState(reordered, bySha, edits);
-          return prev.map((g, i) =>
-            i === groupIndex
-              ? {
-                  id: g.id,
-                  message: auto.message,
-                  commits: reordered,
-                  originalSha: auto.originalSha,
-                  userEdited: false,
-                  hadRedactedPreview: auto.hadRedactedPreview,
-                }
-              : g,
-          );
-        }
-        return prev.map((g, i) => (i === groupIndex ? { ...g, commits: reordered } : g));
+        const auto = buildAutoGroupState(reordered, bySha, edits, grp.manualBlocks);
+        return prev.map((g, i) =>
+          i === groupIndex
+            ? {
+                id: g.id,
+                commits: reordered,
+                ...auto,
+              }
+            : g,
+        );
       }
       const destGroupIdx = groupIndex + delta;
       const dest = prev[destGroupIdx];
@@ -435,59 +416,30 @@ export function RestackModal(props: RestackModalProps) {
       }
       const srcCommits = grp.commits.filter((_, i) => i !== commitIndex);
       const destCommits = delta < 0 ? [...dest.commits, sha] : [sha, ...dest.commits];
-      const meta = bySha.get(sha);
+      const movedBlocks =
+        srcCommits.length === 0
+          ? (grp.manualBlocks ?? [])
+          : (grp.manualBlocks ?? []).filter((b) => b.shas.length === 1 && b.shas[0] === sha);
+      const srcBlocks = pruneManualBlocks(grp.manualBlocks, srcCommits);
+      const destBlocks =
+        delta < 0
+          ? [...(dest.manualBlocks ?? []), ...movedBlocks]
+          : [...movedBlocks, ...(dest.manualBlocks ?? [])];
       const next = prev.map((g, i) => {
         if (i === groupIndex) {
-          if (!g.userEdited) {
-            const srcAuto = buildAutoGroupState(srcCommits, bySha, edits);
-            return {
-              id: g.id,
-              message: srcAuto.message,
-              commits: srcCommits,
-              originalSha: srcAuto.originalSha,
-              userEdited: false,
-              hadRedactedPreview: srcAuto.hadRedactedPreview,
-            };
-          }
+          const srcAuto = buildAutoGroupState(srcCommits, bySha, edits, srcBlocks);
           return {
             id: g.id,
-            message: g.message,
             commits: srcCommits,
-            originalSha: undefined,
-            userEdited: true,
-            hadRedactedPreview: g.hadRedactedPreview,
+            ...srcAuto,
           };
         }
         if (i === destGroupIdx) {
-          if (!g.userEdited && (!grp.userEdited || srcCommits.length > 0)) {
-            const destAuto = buildAutoGroupState(destCommits, bySha, edits);
-            return {
-              id: g.id,
-              message: destAuto.message,
-              commits: destCommits,
-              originalSha: destAuto.originalSha,
-              userEdited: false,
-              hadRedactedPreview: destAuto.hadRedactedPreview,
-            };
-          }
-          const movedText = (
-            srcCommits.length === 0
-              ? grp.message
-              : (edits[sha] ?? meta?.message ?? meta?.subject ?? "")
-          ).trim();
-          const destText = g.message.trim();
-          const orderedMsgs = delta < 0 ? [destText, movedText] : [movedText, destText];
-          const combined = orderedMsgs.filter((m) => m.length > 0).join("\n\n");
-          const movedRedacted = Boolean(
-            srcCommits.length === 0 ? grp.hadRedactedPreview : meta?.message_redacted,
-          );
+          const destAuto = buildAutoGroupState(destCommits, bySha, edits, destBlocks);
           return {
             id: g.id,
-            message: combined,
             commits: destCommits,
-            originalSha: undefined,
-            userEdited: true,
-            hadRedactedPreview: Boolean(g.hadRedactedPreview || movedRedacted),
+            ...destAuto,
           };
         }
         return g;

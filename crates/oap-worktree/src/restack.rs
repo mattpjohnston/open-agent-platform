@@ -850,7 +850,7 @@ fn build_restack_commits(
             }
             if meta.raw_author_line.is_some() && written.raw_author_line != meta.raw_author_line {
                 return Err(WorktreeError::InvalidRef(
-                    "preserved commit author header changed during commit-tree",
+                    "preserved commit author header changed during commit-tree; edit the commit message explicitly to restack",
                 ));
             }
         }
