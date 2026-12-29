@@ -221,8 +221,7 @@ export function RestackModal(props: RestackModalProps) {
           suppressRepeatedEnter &&
           dialogEl &&
           ev.target instanceof Node &&
-          dialogEl.contains(ev.target) &&
-          (ev.target instanceof HTMLTextAreaElement || ev.target === closeBtnEl)
+          dialogEl.contains(ev.target)
         ) {
           ev.preventDefault();
         }

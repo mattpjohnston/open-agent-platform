@@ -4959,6 +4959,64 @@ describe("Wave 4 Round-6 regressions", () => {
     flush();
     await Promise.resolve();
     expect(document.activeElement).toBe(screen.getByLabelText("Group 1 commit message"));
+
+    // Intervening in-dialog controls also cancel repeated Enter while suppression is armed.
+    await loadCommits("ws_r26_intervening_controls", [cA, cB, cSecret]);
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    const g1Edited = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    fireEvent.input(g1Edited, { target: { value: "Edited alphaword" } });
+    flush();
+    const splitForHeld = screen.getAllByRole("button", { name: "Split" })[2]!;
+    splitForHeld.focus();
+    fireEvent.click(splitForHeld);
+    flush();
+    await Promise.resolve();
+    const taAfterSplit = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    expect(document.activeElement).toBe(taAfterSplit);
+    expect(dispatchEnter(taAfterSplit, true)).toBe(true);
+    const confirmIntervening = screen.getByRole("button", { name: "Confirm message" });
+    confirmIntervening.focus();
+    expect(dispatchEnter(confirmIntervening, true)).toBe(true);
+    const resetIntervening = screen.getByRole("button", { name: "Reset 1 per commit" });
+    resetIntervening.focus();
+    expect(dispatchEnter(resetIntervening, true)).toBe(true);
+    const moveIntervening = screen.getByRole("button", {
+      name: `Move commit ${cA.short_sha} down`,
+    });
+    moveIntervening.focus();
+    expect(dispatchEnter(moveIntervening, true)).toBe(true);
+    const baseRefIntervening = screen.getByLabelText("Base ref");
+    baseRefIntervening.focus();
+    expect(dispatchEnter(baseRefIntervening, true)).toBe(true);
+    expect(screen.getByTestId("restack-reconcile-warning")).toBeTruthy();
+    expect(taAfterSplit.value).toBe("Edited alphaword");
+    expect(
+      screen
+        .getAllByRole("button", { name: /^Move commit .* down$/ })
+        .map((el) => el.getAttribute("data-move-sha")),
+    ).toEqual([cA.sha, cB.sha, cSecret.sha]);
+    window.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", bubbles: true }));
+    confirmIntervening.focus();
+    expect(dispatchEnter(confirmIntervening, false)).toBe(false);
+
+    // Completed recovery clears pendingFocusRecovery so a later blur + workspace switch does not steal body focus.
+    await loadCommits("ws_r26_pending_cleared", [cA, cB]);
+    const mergeToClear = screen.getByRole("button", { name: "Merge with previous" });
+    mergeToClear.focus();
+    fireEvent.click(mergeToClear);
+    flush();
+    await Promise.resolve();
+    const taAfterMergeClear = screen.getByLabelText(
+      "Group 1 commit message",
+    ) as HTMLTextAreaElement;
+    expect(document.activeElement).toBe(taAfterMergeClear);
+    taAfterMergeClear.blur();
+    expect(document.activeElement).toBe(document.body);
+    setWsId("ws_r26_pending_cleared_to");
+    flush();
+    await Promise.resolve();
+    expect(document.activeElement).toBe(document.body);
   });
 
   const runBlockedRestackAttacks = async (
