@@ -3695,6 +3695,12 @@ fn scan_restack_request_for_canaries(
             .scan_bytes_for_canary(exp.as_bytes(), &canaries)
             .is_some();
     }
+    if let Some(ref exp_branch) = req.expected_branch {
+        hit |= state
+            .secret_backstop
+            .scan_bytes_for_canary(exp_branch.as_bytes(), &canaries)
+            .is_some();
+    }
     for group in &req.groups {
         hit |= state
             .secret_backstop
@@ -4113,6 +4119,7 @@ async fn execute_reserved_git_restack(
     let opts = RestackOptions {
         base_ref: req.base_ref.clone(),
         expected_head: req.expected_head.clone(),
+        expected_branch: req.expected_branch.clone(),
         groups: req
             .groups
             .iter()

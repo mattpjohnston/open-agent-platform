@@ -2457,6 +2457,10 @@ base_ref: string,
  */
 expected_head?: string, 
 /**
+ * Optional expected checked-out branch name (`Some("")` requires detached `HEAD`).
+ */
+expected_branch?: string, 
+/**
  * Disjoint ordered partition covering every commit in `base_ref..HEAD`.
  */
 groups: Array<GitRestackGroupParam>, };

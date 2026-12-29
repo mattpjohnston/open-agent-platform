@@ -441,7 +441,7 @@ describe("Wave 4 Phase 2 UI components", () => {
       harness: "claude",
       native_session_id: "claude-sess-77",
     });
-    expect(opened).toEqual([]);
+    expect(opened).toEqual(["thr_att_1"]);
   });
 
   it("renders GuidanceInspectorModal metrics, .mcp.json policy, filter pills, and skipped entries", async () => {
@@ -821,9 +821,27 @@ describe("Wave 4 Round-2 regressions", () => {
     expect(msg2After).toBe(msg2);
     expect(document.activeElement).toBe(msg2);
 
-    // Editing group 1 with message_redacted: true shows warning.
+    // Editing group 1 with [REDACTED] shows warning while [REDACTED] remains, clears once removed.
     const msg1 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    fireEvent.input(msg1, { target: { value: "first\n\n[REDACTED] edited" } });
+    flush();
+    expect(screen.getByTestId("restack-redacted-warning")).toBeTruthy();
     fireEvent.input(msg1, { target: { value: "first cleaned" } });
+    flush();
+    expect(screen.queryByTestId("restack-redacted-warning")).toBeNull();
+
+    // Up/Down cross-group move preserves both messages & Signed-off-by trailers.
+    fireEvent.click(screen.getByRole("button", { name: "Reset 1 per commit" }));
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Move commit a111111 down" }));
+    flush();
+    const combinedText = (screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement)
+      .value;
+    expect(combinedText).toContain("first");
+    expect(combinedText).toContain("[REDACTED]");
+    expect(combinedText).toContain("second");
+    // Splitting redacted commit (a111111, index 0) back out keeps taint warning on remaining non-redacted group while [REDACTED] remains.
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[0]!);
     flush();
     expect(screen.getByTestId("restack-redacted-warning")).toBeTruthy();
 
@@ -855,6 +873,7 @@ describe("Wave 4 Round-2 regressions", () => {
     });
     expect(restackCalls[0]).toMatchObject({
       workspace_id: "ws_b",
+      expected_branch: "feat/r2",
       groups: [
         {
           message: "",
@@ -872,20 +891,23 @@ describe("Wave 4 Round-2 regressions", () => {
   it("resets SessionImportModal workspace on reopen and ignores late attach completion", async () => {
     const [open, setOpen] = createSignal(true);
     const [activeWs, setActiveWs] = createSignal("ws_a");
-    const onClose = vi.fn(() => setOpen(false));
-    const attachResolvers: Array<() => void> = [];
-    const attachCalls: Array<{ workspace_id: string; native_session_id: string }> = [];
-    const workspaces: Workspace[] = [
+    const [wsList, setWsList] = createSignal<Workspace[]>([
       { ...SAMPLE_WORKSPACE, id: "ws_a", name: "Alpha" },
       { ...SAMPLE_WORKSPACE, id: "ws_b", name: "Beta" },
-    ];
+    ]);
+    const [harnessList, setHarnessList] =
+      createSignal<readonly HarnessDescriptor[]>(SAMPLE_HARNESSES);
+    const onClose = vi.fn(() => setOpen(false));
+    const onOpenThread = vi.fn();
+    const attachResolvers: Array<() => void> = [];
+    const attachCalls: Array<{ workspace_id: string; native_session_id: string }> = [];
 
     render(() => (
       <SessionImportModal
         open={open()}
-        workspaces={workspaces}
+        workspaces={wsList()}
         activeWorkspaceId={activeWs()}
-        harnesses={SAMPLE_HARNESSES}
+        harnesses={harnessList()}
         onClose={onClose}
         onImport={async () => {
           throw new Error("unused");
@@ -899,7 +921,7 @@ describe("Wave 4 Round-2 regressions", () => {
             attachResolvers.push(() => resolve({ thread: SAMPLE_THREAD }));
           })
         }
-        onOpenThread={() => undefined}
+        onOpenThread={onOpenThread}
       />
     ));
     flush();
@@ -914,6 +936,11 @@ describe("Wave 4 Round-2 regressions", () => {
     flush();
     expect(attachCalls).toHaveLength(1);
     expect(attachCalls[0]).toEqual({ workspace_id: "ws_a", native_session_id: "sess-first" });
+    // Attach inputs are disabled while request is in flight.
+    expect((screen.getByLabelText("Native CLI session ID") as HTMLInputElement).disabled).toBe(
+      true,
+    );
+    expect((screen.getByLabelText("Target workspace") as HTMLSelectElement).disabled).toBe(true);
 
     // Close modal, switch workspace to ws_b, reopen and enter new draft before first attach resolves.
     setOpen(false);
@@ -922,18 +949,60 @@ describe("Wave 4 Round-2 regressions", () => {
     setOpen(true);
     flush();
     expect((screen.getByLabelText("Target workspace") as HTMLSelectElement).value).toBe("ws_b");
+    // Cloning workspaces and replacing harnesses MUST preserve displayed select value.
+    setWsList(wsList().map((w) => ({ ...w })));
+    setHarnessList(SAMPLE_HARNESSES.map((h) => ({ ...h })));
+    flush();
+    expect((screen.getByLabelText("Target workspace") as HTMLSelectElement).value).toBe("ws_b");
+
     fireEvent.input(screen.getByLabelText("Native CLI session ID"), {
       target: { value: "sess-second" },
     });
     flush();
 
-    // Late resolution of first attach MUST NOT clear new draft or close modal.
+    // Late resolution of first attach MUST NOT clear new draft, close modal, or hijack active thread.
     attachResolvers[0]!();
     await Promise.resolve();
     flush();
     expect(onClose).not.toHaveBeenCalled();
+    expect(onOpenThread).not.toHaveBeenCalled();
     expect((screen.getByLabelText("Native CLI session ID") as HTMLInputElement).value).toBe(
       "sess-second",
+    );
+
+    // Oversized file is rejected before calling file.text().
+    fireEvent.click(screen.getByRole("tab", { name: "Import JSONL" }));
+    flush();
+    const fileInput = screen.getByLabelText(
+      "Pick JSONL rollout file (optional)",
+    ) as HTMLInputElement;
+    const textSpy = vi.fn(async () => "should not read");
+    const bigFile = { size: MAX_SESSION_IMPORT_BYTES + 1, text: textSpy };
+    Object.defineProperty(fileInput, "files", { value: [bigFile], configurable: true });
+    fireEvent.change(fileInput);
+    flush();
+    expect(textSpy).not.toHaveBeenCalled();
+    expect(screen.getByTestId("session-import-error").textContent).toContain("exceeds");
+
+    // Late file.text() completion after user types manually MUST be ignored.
+    let resolveLateFile!: (s: string) => void;
+    const smallFile = {
+      size: 10,
+      text: () =>
+        new Promise<string>((r) => {
+          resolveLateFile = r;
+        }),
+    };
+    Object.defineProperty(fileInput, "files", { value: [smallFile], configurable: true });
+    fireEvent.change(fileInput);
+    fireEvent.input(screen.getByLabelText("Raw JSONL rollout"), {
+      target: { value: "manual-draft" },
+    });
+    resolveLateFile("stale-file-content");
+    await Promise.resolve();
+    flush();
+    expect((screen.getByLabelText("Raw JSONL rollout") as HTMLTextAreaElement).value).toBe(
+      "manual-draft",
     );
   });
 
@@ -991,17 +1060,24 @@ describe("Wave 4 Round-2 regressions", () => {
     const fakeConn = {
       subscribe: () => undefined,
       unsubscribe: () => undefined,
-      rpc: vi.fn(async (method: string, params: { command_id?: string }) => {
-        if (method === "session.attach") {
-          commandIds.push(params.command_id ?? "");
-          attempt += 1;
-          if (attempt === 1) {
-            throw new RpcTransportError("session.attach", "connection dropped", "uncertain");
+      rpc: vi.fn(
+        async (method: string, params: { command_id?: string; native_session_id?: string }) => {
+          if (method === "session.attach") {
+            commandIds.push(params.command_id ?? "");
+            if (params.native_session_id === "claude-retry-1") {
+              attempt += 1;
+              if (attempt === 1) {
+                throw new RpcTransportError("session.attach", "connection dropped", "uncertain");
+              }
+              if (attempt === 2) {
+                throw new RpcTransportError("session.attach", "still offline", "not_sent");
+              }
+            }
+            return { thread: SAMPLE_THREAD };
           }
-          return { thread: SAMPLE_THREAD };
-        }
-        return {};
-      }),
+          return {};
+        },
+      ),
     } as unknown as OapConnection;
     const actions = createCockpitActions({
       connection: fakeConn,
@@ -1037,10 +1113,104 @@ describe("Wave 4 Round-2 regressions", () => {
       harness_id: "claude",
       native_session_id: "claude-retry-1",
     };
+    const reorderedParams = {
+      native_session_id: "claude-retry-1",
+      harness_id: "claude",
+      harness: "claude" as const,
+      workspace_id: "ws_1",
+    };
     await expect(actions.attachCliSession(params)).rejects.toThrow("connection dropped");
-    await actions.attachCliSession(params);
-    expect(commandIds).toHaveLength(2);
+    // Offline retry returning not_sent must NOT discard uncertain command_id.
+    await expect(actions.attachCliSession(params)).rejects.toThrow("still offline");
+    // Intervening request for another session must NOT evict uncertain command_id.
+    await actions.attachCliSession({
+      workspace_id: "ws_1",
+      harness: "claude",
+      harness_id: "claude",
+      native_session_id: "claude-other",
+    });
+    await actions.attachCliSession(reorderedParams);
+    expect(commandIds).toHaveLength(4);
     expect(commandIds[0]).toBe(commandIds[1]);
+    expect(commandIds[0]).toBe(commandIds[3]);
+    expect(commandIds[2]).not.toBe(commandIds[0]);
+  });
+
+  it("resets SessionInspectorModal and GuidanceInspectorModal filters before loading switched target", async () => {
+    const [tid, setTid] = createSignal("thr_1");
+    const loadedBranches: Array<string | undefined> = [];
+    render(() => (
+      <SessionInspectorModal
+        open={true}
+        threadId={tid()}
+        threadTitle="T"
+        onClose={() => undefined}
+        onLoad={async (t, branch) => {
+          loadedBranches.push(branch);
+          return {
+            thread_id: t,
+            turns: [],
+            records: [],
+            context_edits: [],
+          };
+        }}
+      />
+    ));
+    await vi.waitFor(() => {
+      flush();
+      expect(loadedBranches).toHaveLength(1);
+    });
+    fireEvent.input(screen.getByLabelText("Branch ID filter"), { target: { value: "br_old" } });
+    flush();
+    setTid("thr_2");
+    await vi.waitFor(() => {
+      flush();
+      expect(loadedBranches).toHaveLength(2);
+    });
+    expect(loadedBranches[1]).toBeUndefined();
+
+    cleanup();
+    const [wsId, setWsId] = createSignal("ws_1");
+    const loadedPaths: Array<string | undefined> = [];
+    render(() => (
+      <GuidanceInspectorModal
+        open={true}
+        workspaceId={wsId()}
+        workspaceName="W"
+        onClose={() => undefined}
+        onInspect={async (p) => {
+          loadedPaths.push(p.path);
+          return {
+            repo_root: "/repo",
+            target_path: "/repo",
+            inspection: {
+              repo_root: "/repo",
+              target_path: "/repo",
+              mcp_detected: false,
+              mcp_policy: "none",
+              base_prompt_bytes: 0,
+              base_prompt_tokens: 0,
+              entries: [],
+              skipped: [],
+            },
+          };
+        }}
+      />
+    ));
+    await vi.waitFor(() => {
+      flush();
+      expect(loadedPaths).toHaveLength(1);
+    });
+    fireEvent.input(screen.getByLabelText("Relative subdirectory path"), {
+      target: { value: "packages/old" },
+    });
+    flush();
+    setWsId("ws_2");
+    await vi.waitFor(() => {
+      flush();
+      expect(loadedPaths).toHaveLength(2);
+    });
+    expect(loadedPaths[1]).toBeUndefined();
   });
 
   it("focuses More summary before opening a modal from ThreadView menu", () => {

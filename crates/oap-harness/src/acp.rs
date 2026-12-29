@@ -1414,7 +1414,11 @@ impl AcpSession {
 #[async_trait]
 impl HarnessSession for AcpSession {
     fn native_session_id(&self) -> Option<String> {
-        Some(self.session_key())
+        if self.negotiated_caps.load_session {
+            Some(self.session_key())
+        } else {
+            None
+        }
     }
 
     fn is_closed(&self) -> bool {

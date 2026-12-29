@@ -1356,6 +1356,7 @@ fn phase2_rpc_payloads_round_trip_cleanly() {
         thread_id: Some(thr_id.clone()),
         base_ref: "main".to_owned(),
         expected_head: Some("0123456789abcdef".to_owned()),
+        expected_branch: Some("main".to_owned()),
         groups: vec![GitRestackGroupParam {
             message: "group 1".to_owned(),
             commits: vec!["0123456".to_owned()],

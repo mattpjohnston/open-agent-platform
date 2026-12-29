@@ -1571,31 +1571,62 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       ...(branchId?.trim() ? { branch_id: branchId.trim() } : {}),
     });
 
+  const canonicalJson = (value: unknown): string => {
+    if (value === null || typeof value !== "object") {
+      return JSON.stringify(value);
+    }
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+    }
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj)
+      .filter((k) => obj[k] !== undefined)
+      .sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`;
+  };
+
+  const MAX_PENDING_COMMANDS = 32;
   const createPendingCommandTracker = () => {
-    let pending: { fingerprint: string; commandId: CommandId } | undefined;
+    const entries = new Map<string, { commandId: CommandId; uncertain: boolean }>();
     return {
       commandIdFor(fingerprint: string): CommandId {
-        if (pending && pending.fingerprint === fingerprint) {
-          return pending.commandId;
+        const existing = entries.get(fingerprint);
+        if (existing) {
+          entries.delete(fingerprint);
+          entries.set(fingerprint, existing);
+          return existing.commandId;
         }
         const commandId = generateCommandId();
-        pending = { fingerprint, commandId };
+        if (entries.size >= MAX_PENDING_COMMANDS) {
+          const oldestKey = entries.keys().next().value;
+          if (oldestKey !== undefined) {
+            entries.delete(oldestKey);
+          }
+        }
+        entries.set(fingerprint, { commandId, uncertain: false });
         return commandId;
       },
-      settleSuccess(commandId: CommandId): void {
-        if (pending?.commandId === commandId) {
-          pending = undefined;
+      settleSuccess(fingerprint: string, commandId: CommandId): void {
+        if (entries.get(fingerprint)?.commandId === commandId) {
+          entries.delete(fingerprint);
         }
       },
-      settleError(commandId: CommandId, err: unknown): void {
-        if (pending?.commandId !== commandId) {
+      settleError(fingerprint: string, commandId: CommandId, err: unknown): void {
+        const entry = entries.get(fingerprint);
+        if (!entry || entry.commandId !== commandId) {
           return;
         }
-        if (
-          err instanceof RpcError ||
-          (err instanceof RpcTransportError && err.phase !== "uncertain")
-        ) {
-          pending = undefined;
+        if (err instanceof RpcError) {
+          entries.delete(fingerprint);
+        } else if (err instanceof RpcTransportError && err.phase === "uncertain") {
+          entry.uncertain = true;
+        } else if (err instanceof RpcTransportError && err.phase !== "uncertain") {
+          if (!entry.uncertain) {
+            entries.delete(fingerprint);
+          }
+        } else {
+          // Unknown transport failure: keep command_id so retry stays idempotent.
+          entry.uncertain = true;
         }
       },
     };
@@ -1608,19 +1639,20 @@ export function createCockpitActions(deps: CockpitActionDeps) {
   const importSession = (
     params: Omit<SessionImportParams, "command_id">,
   ): Promise<SessionImportResult> => {
-    const commandId = pendingImportCommand.commandIdFor(JSON.stringify(params));
+    const fp = canonicalJson(params);
+    const commandId = pendingImportCommand.commandIdFor(fp);
     return deps.connection
       .rpc("session.import", {
         command_id: commandId,
         ...params,
       })
       .then((res) => {
-        pendingImportCommand.settleSuccess(commandId);
+        pendingImportCommand.settleSuccess(fp, commandId);
         deps.store.upsertThread(res.thread);
         return res;
       })
       .catch((err: unknown) => {
-        pendingImportCommand.settleError(commandId, err);
+        pendingImportCommand.settleError(fp, commandId, err);
         throw err;
       });
   };
@@ -1628,23 +1660,16 @@ export function createCockpitActions(deps: CockpitActionDeps) {
   const attachCliSession = (
     params: Omit<SessionAttachParams, "command_id">,
   ): Promise<SessionAttachResult> => {
-    const commandId = pendingAttachCommand.commandIdFor(JSON.stringify(params));
+    const fp = canonicalJson(params);
+    const commandId = pendingAttachCommand.commandIdFor(fp);
     return deps.connection
       .rpc("session.attach", {
         command_id: commandId,
         ...params,
       })
       .then((res) => {
-        pendingAttachCommand.settleSuccess(commandId);
+        pendingAttachCommand.settleSuccess(fp, commandId);
         deps.store.upsertThread(res.thread);
-        selectThread(res.thread.id, undefined, {
-          workspaceId: res.thread.workspace_id,
-          latestTurnId: res.thread.latest_turn_id,
-          freshnessKey: buildDiffFreshnessKey(
-            res.thread,
-            deps.store.getThreadDiffVersion(res.thread.id),
-          ),
-        });
         setNotice(res.thread.id, {
           kind: "info",
           text: `Attached CLI session ${res.thread.native_session_id ?? ""}.`.replace(" .", "."),
@@ -1652,7 +1677,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         return res;
       })
       .catch((err: unknown) => {
-        pendingAttachCommand.settleError(commandId, err);
+        pendingAttachCommand.settleError(fp, commandId, err);
         throw err;
       });
   };
@@ -1674,14 +1699,15 @@ export function createCockpitActions(deps: CockpitActionDeps) {
   const restackCommits = (
     params: Omit<GitRestackParams, "command_id">,
   ): Promise<GitRestackResult> => {
-    const commandId = pendingRestackCommand.commandIdFor(JSON.stringify(params));
+    const fp = canonicalJson(params);
+    const commandId = pendingRestackCommand.commandIdFor(fp);
     return deps.connection
       .rpc("git.restack", {
         command_id: commandId,
         ...params,
       })
       .then((res) => {
-        pendingRestackCommand.settleSuccess(commandId);
+        pendingRestackCommand.settleSuccess(fp, commandId);
         const selectedTid = deps.getSelectedThreadId();
         const selected = selectedTid ? deps.store.getThread(selectedTid) : undefined;
         if (selectedTid && selected && selected.workspace_id === params.workspace_id) {
@@ -1695,7 +1721,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         return res;
       })
       .catch((err: unknown) => {
-        pendingRestackCommand.settleError(commandId, err);
+        pendingRestackCommand.settleError(fp, commandId, err);
         throw err;
       });
   };

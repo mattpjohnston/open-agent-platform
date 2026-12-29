@@ -62,6 +62,7 @@ fn restack_squashes_reorders_and_preserves_exact_tree() -> Result<(), Box<dyn st
         &RestackOptions {
             base_ref: base.clone(),
             expected_head: Some(c3.clone()),
+            expected_branch: None,
             groups: vec![
                 RestackGroup {
                     message: "feat: c and a".to_owned(),
@@ -116,6 +117,7 @@ fn restack_preserves_binary_and_executable_mode() -> Result<(), Box<dyn std::err
         &RestackOptions {
             base_ref: base,
             expected_head: Some(c2.clone()),
+            expected_branch: None,
             groups: vec![RestackGroup {
                 message: "squash binary and script".to_owned(),
                 commits: vec![c2, c1],
@@ -176,6 +178,7 @@ fn restack_rejects_dirty_worktree_and_in_progress_ops() -> Result<(), Box<dyn st
         &RestackOptions {
             base_ref: base.clone(),
             expected_head: Some(c1.clone()),
+            expected_branch: None,
             groups: vec![RestackGroup {
                 message: "reword".to_owned(),
                 commits: vec![c1.clone()],
@@ -193,6 +196,7 @@ fn restack_rejects_dirty_worktree_and_in_progress_ops() -> Result<(), Box<dyn st
         &RestackOptions {
             base_ref: base,
             expected_head: Some(c1.clone()),
+            expected_branch: None,
             groups: vec![RestackGroup {
                 message: "reword".to_owned(),
                 commits: vec![c1.clone()],
@@ -222,6 +226,7 @@ fn restack_rejects_invalid_duplicate_missing_and_stale_head()
         &RestackOptions {
             base_ref: base.clone(),
             expected_head: None,
+            expected_branch: None,
             groups: Vec::new(),
         },
     );
@@ -232,6 +237,7 @@ fn restack_rejects_invalid_duplicate_missing_and_stale_head()
         &RestackOptions {
             base_ref: base.clone(),
             expected_head: None,
+            expected_branch: None,
             groups: vec![RestackGroup {
                 message: "empty".to_owned(),
                 commits: Vec::new(),
@@ -249,6 +255,7 @@ fn restack_rejects_invalid_duplicate_missing_and_stale_head()
         &RestackOptions {
             base_ref: base.clone(),
             expected_head: None,
+            expected_branch: None,
             groups: vec![
                 RestackGroup {
                     message: "one".to_owned(),
@@ -270,6 +277,7 @@ fn restack_rejects_invalid_duplicate_missing_and_stale_head()
         &RestackOptions {
             base_ref: base.clone(),
             expected_head: None,
+            expected_branch: None,
             groups: vec![RestackGroup {
                 message: "only c1".to_owned(),
                 commits: vec![c1.clone()],
@@ -284,6 +292,7 @@ fn restack_rejects_invalid_duplicate_missing_and_stale_head()
         &RestackOptions {
             base_ref: base,
             expected_head: Some(c1),
+            expected_branch: None,
             groups: vec![RestackGroup {
                 message: "all".to_owned(),
                 commits: vec![c2.clone()],
@@ -313,6 +322,7 @@ fn restack_rejects_conflict_and_unsafe_local_config_without_mutating_head()
         &RestackOptions {
             base_ref: base.clone(),
             expected_head: Some(c2.clone()),
+            expected_branch: None,
             groups: vec![
                 RestackGroup {
                     message: "c2 before c1".to_owned(),
@@ -348,6 +358,7 @@ fn restack_rejects_conflict_and_unsafe_local_config_without_mutating_head()
         &RestackOptions {
             base_ref: base,
             expected_head: Some(c2.clone()),
+            expected_branch: None,
             groups: vec![RestackGroup {
                 message: "all".to_owned(),
                 commits: vec![c1, c2.clone()],
@@ -405,6 +416,7 @@ fn restack_rejects_merge_commits_in_range() -> Result<(), Box<dyn std::error::Er
         &RestackOptions {
             base_ref: base,
             expected_head: Some(merge_head.clone()),
+            expected_branch: None,
             groups: vec![RestackGroup {
                 message: "try".to_owned(),
                 commits: vec![merge_head.clone()],
@@ -480,6 +492,7 @@ fn restack_preserves_author_identity_and_adds_coauthors_for_mixed_groups()
         &RestackOptions {
             base_ref: base.clone(),
             expected_head: Some(c3.clone()),
+            expected_branch: None,
             groups: vec![
                 RestackGroup {
                     message: "a reworded".to_owned(),
@@ -506,6 +519,7 @@ fn restack_preserves_author_identity_and_adds_coauthors_for_mixed_groups()
         &RestackOptions {
             base_ref: base,
             expected_head: Some(single.new_head),
+            expected_branch: None,
             groups: vec![RestackGroup {
                 message: "all together".to_owned(),
                 commits: single.new_commits,
@@ -583,6 +597,7 @@ fn restack_appends_coauthors_as_real_git_trailers_for_conventional_and_prose_mes
             &RestackOptions {
                 base_ref: base,
                 expected_head: Some(c2.clone()),
+                expected_branch: None,
                 groups: vec![RestackGroup {
                     message: msg.to_owned(),
                     commits: vec![c1, c2],
@@ -709,6 +724,7 @@ fn list_and_restack_preserve_nul_framing_bodies_and_trailers()
         &RestackOptions {
             base_ref: base.clone(),
             expected_head: Some(c2.clone()),
+            expected_branch: None,
             groups: vec![RestackGroup {
                 message: String::new(),
                 commits: vec![c1.clone(), c2.clone()],
@@ -718,12 +734,26 @@ fn list_and_restack_preserve_nul_framing_bodies_and_trailers()
     );
     assert!(matches!(err, Err(WorktreeError::InvalidRef(_))));
 
-    // Untouched single-commit group preserves multiline body + trailers verbatim.
+    // Untouched single-commit group preserves exact raw commit bytes (no extra trailing LF).
+    let raw_cat_msg = |sha: &str| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let raw = Command::new("git")
+            .current_dir(root)
+            .args(["cat-file", "commit", sha])
+            .output()?
+            .stdout;
+        raw.windows(2)
+            .position(|w| w == b"\n\n")
+            .map(|i| raw[i + 2..].to_vec())
+            .ok_or_else(|| "missing commit header separator".into())
+    };
+    let msg_before = raw_cat_msg(&c1)?;
+
     let res = restack_commits(
         root,
         &RestackOptions {
-            base_ref: base,
+            base_ref: base.clone(),
             expected_head: Some(c2.clone()),
+            expected_branch: Some("main".to_owned()),
             groups: vec![
                 RestackGroup {
                     message: String::new(),
@@ -738,7 +768,45 @@ fn list_and_restack_preserve_nul_framing_bodies_and_trailers()
             ],
         },
     )?;
-    let full_first = git_stdout(root, &["show", "-s", "--format=%B", &res.new_commits[0]])?;
-    assert_eq!(full_first.trim_end_matches(['\r', '\n']), body1);
+    assert_eq!(raw_cat_msg(&res.new_commits[0])?, msg_before);
+
+    // i18n.logOutputEncoding=UTF-16LE must NOT corrupt NUL-framed summaries.
+    let cfg = Command::new("git")
+        .current_dir(root)
+        .args(["config", "i18n.logOutputEncoding", "UTF-16LE"])
+        .output()?;
+    assert!(cfg.status.success());
+    let utf16_listed = list_restack_commits(root, &base, 50)?;
+    assert_eq!(utf16_listed.commits[0].sha, res.new_commits[0]);
+    assert!(utf16_listed.commits[0].subject.contains('\x1f'));
+    assert!(utf16_listed.commits[0].authored_at_iso.contains('T'));
+
+    // Switching to another branch pointing at the same HEAD must fail BranchDrifted.
+    let sw = Command::new("git")
+        .current_dir(root)
+        .args(["checkout", "-q", "-b", "other"])
+        .output()?;
+    assert!(sw.status.success());
+    let drift_err = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base,
+            expected_head: Some(res.new_head.clone()),
+            expected_branch: Some("main".to_owned()),
+            groups: vec![
+                RestackGroup {
+                    message: String::new(),
+                    commits: vec![res.new_commits[0].clone()],
+                    preserve_original_message: true,
+                },
+                RestackGroup {
+                    message: "should not apply".to_owned(),
+                    commits: vec![res.new_commits[1].clone()],
+                    preserve_original_message: false,
+                },
+            ],
+        },
+    );
+    assert!(matches!(drift_err, Err(WorktreeError::BranchDrifted)));
     Ok(())
 }

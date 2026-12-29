@@ -92,11 +92,13 @@ export function GuidanceInspectorModal(props: GuidanceInspectorModalProps) {
         }
       }
       if (open && wsId) {
+        let nextSubpath = untrack(subpath);
         if (wsId !== lastWorkspaceId) {
           lastWorkspaceId = wsId;
+          nextSubpath = "";
           setSubpath("");
         }
-        runInspect(wsId, untrack(subpath));
+        runInspect(wsId, nextSubpath);
       } else if (!open) {
         lastWorkspaceId = null;
         setResult(null);

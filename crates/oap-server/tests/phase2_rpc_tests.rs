@@ -501,6 +501,7 @@ async fn git_restack_idempotency_conflict_canary_and_revert_guard() {
         thread_id: None,
         base_ref: base_sha.clone(),
         expected_head: Some(c2.clone()),
+        expected_branch: None,
         groups: vec![GitRestackGroupParam {
             message: "combined alpha and beta".to_owned(),
             commits: vec![c1.clone(), c2.clone()],
@@ -540,6 +541,7 @@ async fn git_restack_idempotency_conflict_canary_and_revert_guard() {
             thread_id: None,
             base_ref: base_sha.clone(),
             expected_head: Some(first.new_head.clone()),
+            expected_branch: None,
             groups: vec![GitRestackGroupParam {
                 message: "conflicting message".to_owned(),
                 commits: vec![first.new_head.clone()],
@@ -574,6 +576,7 @@ async fn git_restack_idempotency_conflict_canary_and_revert_guard() {
             thread_id: Some(thr.thread.id.clone()),
             base_ref: base_sha.clone(),
             expected_head: Some(first.new_head.clone()),
+            expected_branch: None,
             groups: vec![GitRestackGroupParam {
                 message: format!("leak {FAKE_CANARY}"),
                 commits: vec![first.new_head.clone()],
@@ -650,6 +653,7 @@ async fn git_restack_idempotency_conflict_canary_and_revert_guard() {
             thread_id: None,
             base_ref: base_sha,
             expected_head: None,
+            expected_branch: None,
             groups: vec![GitRestackGroupParam {
                 message: "should block".to_owned(),
                 commits: vec![first.new_head],
@@ -1072,6 +1076,7 @@ async fn c1_restack_recovery_completes_moved_head_resumes_original_and_rejects_d
     let opts = RestackOptions {
         base_ref: base_sha.clone(),
         expected_head: Some(c2.clone()),
+        expected_branch: None,
         groups: vec![RestackGroup {
             message: "combined c1+c2".to_owned(),
             commits: vec![c1.clone(), c2.clone()],
@@ -1089,6 +1094,7 @@ async fn c1_restack_recovery_completes_moved_head_resumes_original_and_rejects_d
         thread_id: None,
         base_ref: base_sha.clone(),
         expected_head: Some(c2.clone()),
+        expected_branch: None,
         groups: vec![GitRestackGroupParam {
             message: "combined c1+c2".to_owned(),
             commits: vec![c1.clone(), c2.clone()],
@@ -1102,6 +1108,7 @@ async fn c1_restack_recovery_completes_moved_head_resumes_original_and_rejects_d
         thread_id: None,
         base_ref: base_sha.clone(),
         expected_head: Some(c2.clone()),
+        expected_branch: None,
         groups: vec![GitRestackGroupParam {
             message: "combined c1+c2".to_owned(),
             commits: vec![c1.clone(), c2.clone()],
@@ -1115,6 +1122,7 @@ async fn c1_restack_recovery_completes_moved_head_resumes_original_and_rejects_d
         thread_id: None,
         base_ref: base_sha.clone(),
         expected_head: None,
+        expected_branch: None,
         groups: vec![GitRestackGroupParam {
             message: "drift".to_owned(),
             commits: vec![c1.clone(), c2.clone()],
@@ -1510,6 +1518,7 @@ async fn astra_r2_concurrent_restack_retry_checks_receipt_under_workspace_lock()
     let opts = RestackOptions {
         base_ref: base_sha.clone(),
         expected_head: Some(c2.clone()),
+        expected_branch: None,
         groups: vec![RestackGroup {
             message: "combined".to_owned(),
             commits: vec![c1.clone(), c2.clone()],
@@ -1524,6 +1533,7 @@ async fn astra_r2_concurrent_restack_retry_checks_receipt_under_workspace_lock()
         thread_id: None,
         base_ref: base_sha.clone(),
         expected_head: Some(c2.clone()),
+        expected_branch: None,
         groups: vec![GitRestackGroupParam {
             message: "combined".to_owned(),
             commits: vec![c1, c2.clone()],
@@ -2017,7 +2027,22 @@ async fn git_list_marks_redacted_message_and_restack_preserves_original_body() {
     assert!(!listed.commits[0].message.contains(FAKE_GH_SECRET));
     assert!(!listed.commits[1].message_redacted);
 
-    // Restack keeping commit 0 untouched must preserve original %B verbatim (no [REDACTED]).
+    // Restack keeping commit 0 untouched must preserve exact raw message bytes (no [REDACTED], no extra LF).
+    let raw_cat_msg = |sha: &str| -> Vec<u8> {
+        let out = std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(["cat-file", "commit", sha])
+            .output()
+            .unwrap()
+            .stdout;
+        let pos = out
+            .windows(2)
+            .position(|w| w == b"\n\n")
+            .expect("commit header separator");
+        out[pos + 2..].to_vec()
+    };
+    let orig_msg_bytes = raw_cat_msg(&listed.commits[0].sha);
+
     let restacked: GitRestackResult = serde_json::from_value(
         rpc_call(
             &mut ws,
@@ -2025,10 +2050,11 @@ async fn git_list_marks_redacted_message_and_restack_preserves_original_body() {
             RpcMethod::GitRestack,
             serde_json::to_value(GitRestackParams {
                 command_id: CommandId::new("cmd_r2_preserve").unwrap(),
-                workspace_id: proj.default_workspace.id,
+                workspace_id: proj.default_workspace.id.clone(),
                 thread_id: None,
-                base_ref: base_sha,
+                base_ref: base_sha.clone(),
                 expected_head: Some(listed.head_sha),
+                expected_branch: Some("main".to_owned()),
                 groups: vec![
                     GitRestackGroupParam {
                         message: String::new(),
@@ -2048,12 +2074,41 @@ async fn git_list_marks_redacted_message_and_restack_preserves_original_body() {
         .unwrap(),
     )
     .unwrap();
-    let kept_msg = git(
-        repo.path(),
-        &["show", "-s", "--format=%B", &restacked.new_commits[0]],
-    );
-    assert_eq!(kept_msg.trim_end_matches(['\r', '\n']), body_with_secret);
-    assert!(!kept_msg.contains("[REDACTED]"));
+    let kept_bytes = raw_cat_msg(&restacked.new_commits[0]);
+    assert_eq!(kept_bytes, orig_msg_bytes);
+    assert!(!String::from_utf8_lossy(&kept_bytes).contains("[REDACTED]"));
+
+    // Mismatched expected_branch on the same HEAD returns Conflict.
+    git(repo.path(), &["checkout", "-q", "-b", "other-branch"]);
+    let (branch_err, _) = rpc_call(
+        &mut ws,
+        "r3_branch_drift",
+        RpcMethod::GitRestack,
+        serde_json::to_value(GitRestackParams {
+            command_id: CommandId::new("cmd_r3_branch_drift").unwrap(),
+            workspace_id: proj.default_workspace.id,
+            thread_id: None,
+            base_ref: base_sha,
+            expected_head: Some(restacked.new_head),
+            expected_branch: Some("main".to_owned()),
+            groups: vec![
+                GitRestackGroupParam {
+                    message: String::new(),
+                    commits: vec![restacked.new_commits[0].clone()],
+                    preserve_original_message: Some(true),
+                },
+                GitRestackGroupParam {
+                    message: "should fail".to_owned(),
+                    commits: vec![restacked.new_commits[1].clone()],
+                    preserve_original_message: None,
+                },
+            ],
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(branch_err, RpcErrorCode::Conflict);
 
     server.shutdown().await;
 }

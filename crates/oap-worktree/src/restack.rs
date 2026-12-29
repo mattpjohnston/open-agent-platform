@@ -39,6 +39,8 @@ pub struct RestackOptions {
     /// Optional expected `HEAD` commit SHA for compare-and-swap verification.
     /// When `None`, the `HEAD` resolved at the start of [`restack_commits`] is used.
     pub expected_head: Option<String>,
+    /// Optional expected checked-out branch name (`Some("")` requires detached `HEAD`).
+    pub expected_branch: Option<String>,
     /// Disjoint ordered partition covering every commit in `base_ref..HEAD`.
     pub groups: Vec<RestackGroup>,
 }
@@ -175,44 +177,42 @@ fn read_commit_summaries(
 ) -> Result<Vec<RestackCommitSummary>, WorktreeError> {
     let mut commits = Vec::with_capacity(ordered_shas.len());
     for sha in ordered_shas {
-        let raw = git_output_bytes(
-            repo_root,
-            "show",
-            &[
+        let out = git_cmd(repo_root)?
+            .args([
+                "-c",
+                "i18n.logOutputEncoding=UTF-8",
+                "show",
                 "-s",
                 "--no-show-signature",
+                "--encoding=UTF-8",
                 "--format=%H%x00%h%x00%s%x00%an%x00%aI%x00%B",
                 sha,
-            ],
-        )?;
-        let mut parts = raw.splitn(6, |b| *b == 0);
-        let full_sha = parts
-            .next()
-            .map_or_else(|| sha.clone(), |b| String::from_utf8_lossy(b).into_owned());
-        let short_sha = parts.next().map_or_else(
-            || sha[..sha.len().min(7)].to_owned(),
-            |b| String::from_utf8_lossy(b).into_owned(),
-        );
-        let subject = parts
-            .next()
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default();
-        let author_name = parts
-            .next()
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default();
-        let authored_at_iso = parts
-            .next()
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default();
-        let message = parts
-            .next()
-            .map(|b| {
-                String::from_utf8_lossy(b)
-                    .trim_end_matches(['\r', '\n'])
-                    .to_owned()
-            })
-            .unwrap_or_default();
+            ])
+            .output()?;
+        if !out.status.success() {
+            return Err(git_failed("show", &out.stderr));
+        }
+        let fields: Vec<&[u8]> = out.stdout.splitn(6, |b| *b == 0).collect();
+        if fields.len() != 6 {
+            return Err(WorktreeError::InvalidRef(
+                "malformed git commit summary framing",
+            ));
+        }
+        let full_sha = String::from_utf8_lossy(fields[0]).into_owned();
+        validate_commit_sha(&full_sha)?;
+        if full_sha != *sha {
+            return Err(WorktreeError::InvalidRef(
+                "unexpected commit SHA in git summary",
+            ));
+        }
+        let short_sha = String::from_utf8_lossy(fields[1]).into_owned();
+        let subject = String::from_utf8_lossy(fields[2]).into_owned();
+        let author_name = String::from_utf8_lossy(fields[3]).into_owned();
+        let authored_at_iso = String::from_utf8_lossy(fields[4]).into_owned();
+        let msg_bytes = fields[5].strip_suffix(b"\n").unwrap_or(fields[5]);
+        let message = String::from_utf8_lossy(msg_bytes)
+            .trim_end_matches('\n')
+            .to_owned();
         commits.push(RestackCommitSummary {
             sha: full_sha,
             short_sha,
@@ -223,6 +223,16 @@ fn read_commit_summaries(
         });
     }
     Ok(commits)
+}
+
+fn read_raw_commit_message_bytes(repo_root: &Path, sha: &str) -> Result<Vec<u8>, WorktreeError> {
+    let raw = git_output_bytes(repo_root, "cat-file", &["commit", sha])?;
+    let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") else {
+        return Err(WorktreeError::InvalidRef(
+            "commit object missing message separator",
+        ));
+    };
+    Ok(raw[pos + 2..].to_vec())
 }
 
 /// Verified outcome returned by [`restack_commits`] after advancing `HEAD`.
@@ -332,6 +342,12 @@ pub fn validate_restack_plan(
     let base_sha = resolve_rev(&repo_root, &format!("{}^{{commit}}", opts.base_ref))?;
     let head_sha = current_head(&repo_root)?.ok_or(WorktreeError::InvalidRef("HEAD is unborn"))?;
     let before_branch = current_branch(&repo_root)?;
+
+    if let Some(ref expected) = opts.expected_branch
+        && before_branch.as_deref().unwrap_or("") != expected.as_str()
+    {
+        return Err(WorktreeError::BranchDrifted);
+    }
 
     if let Some(ref raw_expected) = opts.expected_head {
         validate_commit_sha(raw_expected)?;
@@ -635,7 +651,7 @@ fn build_restack_commits(
                     repo_root,
                     &final_tree,
                     &accum_commit,
-                    "restack step",
+                    b"restack step",
                     None,
                 )?;
             }
@@ -643,26 +659,16 @@ fn build_restack_commits(
 
         let authors = collect_group_authors(repo_root, &group.commits)?;
         let primary_author = authors.first();
-        let message = if group.preserve_original_message {
-            let raw_msg = git_output_bytes(
-                repo_root,
-                "show",
-                &[
-                    "-s",
-                    "--no-show-signature",
-                    "--format=%B",
-                    &group.commits[0],
-                ],
-            )?;
-            String::from_utf8_lossy(&raw_msg).into_owned()
+        let message_bytes = if group.preserve_original_message {
+            read_raw_commit_message_bytes(repo_root, &group.commits[0])?
         } else {
-            append_coauthors(repo_root, &group.message, &authors)?
+            append_coauthors(repo_root, &group.message, &authors)?.into_bytes()
         };
         let group_commit = commit_tree_with_message(
             repo_root,
             &final_tree,
             &current_parent,
-            &message,
+            &message_bytes,
             primary_author,
         )?;
         current_parent.clone_from(&group_commit);
@@ -811,7 +817,7 @@ fn commit_tree_with_message(
     repo_root: &Path,
     tree_sha: &str,
     parent_sha: &str,
-    message: &str,
+    message: &[u8],
     author: Option<&CommitAuthor>,
 ) -> Result<String, WorktreeError> {
     let mut cmd = git_cmd(repo_root)?;
@@ -828,7 +834,7 @@ fn commit_tree_with_message(
         .stderr(Stdio::piped())
         .spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(message.as_bytes())?;
+        stdin.write_all(message)?;
     }
     let out = child.wait_with_output()?;
     if !out.status.success() {

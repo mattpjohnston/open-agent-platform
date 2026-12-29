@@ -116,7 +116,7 @@ All three model families independently uncovered a humbling truth: OAP v2 has **
 Wire the remaining already-built Phase 2 RPCs into Solid 2.0 right after Stage 1 passes the 5-CLI journey test, before moving to Stage 2:
 - `session.find` → `Cmd+K` global FTS5 search across scrubbed session history & touched files.
 - `session.read` → original transcript vs append-only `context_edit` inspector.
-- `session.import` → import foreign Claude/Codex/Pi JSONL rollouts **plus attach-by-CLI-session-ID**.
+- `session.import` + `session.attach` → import foreign Claude/Codex/Pi JSONL rollouts **plus attach-by-CLI-session-ID**.
 - `guidance.inspect` → provenance viewer showing exact rules/skills/MCP status loaded by a thread.
 - `git.restack` → optional advanced commit-reorganization workflow (kept behind a secondary command/menu).
 - Follow-up UX differentiator: durable, ordered per-thread **"Saved for later" prompt parking shelf** alongside `Queued Messages` (park a draft or demote a queued prompt without auto-firing or deleting, reorder/edit saved items, promote back to composer or queue when ready).
@@ -162,7 +162,7 @@ Wire the remaining already-built Phase 2 RPCs into Solid 2.0 right after Stage 1
 | **Diffs, checkpoints, revert, fork, 1-click PR** | Hidden-ref checkpoints + `--diff-merges=remerge` turn diffs + fork/revert/commit/open PR + durable review comments (Wave 3c) | Excludes upstream merge/pull noise |
 | **Integrated real terminal** | `PtyDrawer` (`@xterm/xterm 6.0.0`, paste `\x1b` + CSP fixed, Wave 3c) | Shared between shell commands & "Open in terminal" |
 | **Remote mobile / cross-device access** | Stage 1: Tailscale + `HttpOnly` cookie auth + "needs you" notifications; Stage 3: PQ `oap-pair` E2EE relay (`X25519MLKEM768`) | Cross-client approval dismissal; zero URL query tokens |
-| **Search / history / import / guidance** | Wave 4 (Option B): `session.find`, `session.read`, `session.import` + attach-by-CLI-ID, `guidance.inspect`, optional `git.restack` | Already built on backend (`85c9b9e`); wired into UI right after Stage 1 gate |
+| **Search / history / import / guidance** | Wave 4 (Option B): `session.find`, `session.read`, `session.import`, `session.attach`, `guidance.inspect`, optional `git.restack` | Already built on backend (`85c9b9e`); wired into UI right after Stage 1 gate |
 
 ---
 

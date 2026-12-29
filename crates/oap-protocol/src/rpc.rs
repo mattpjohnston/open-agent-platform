@@ -14,7 +14,7 @@ use ts_rs::TS;
 
 use crate::frames::HealthStatus;
 
-/// Complete RPC method catalog (30 methods: 12 read-only, 18 mutating).
+/// Complete RPC method catalog (35 methods: 15 read-only, 20 mutating).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 pub enum RpcMethod {
     /// Read-only server health and event log epoch.
@@ -1401,6 +1401,10 @@ pub struct GitRestackParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub expected_head: Option<String>,
+    /// Optional expected checked-out branch name (`Some("")` requires detached `HEAD`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expected_branch: Option<String>,
     /// Disjoint ordered partition covering every commit in `base_ref..HEAD`.
     pub groups: Vec<GitRestackGroupParam>,
 }

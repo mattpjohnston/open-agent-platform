@@ -1227,6 +1227,16 @@ export function App(props: AppProps) {
             },
           ]
         : []),
+      ...(store.state.workspaces.length > 0
+        ? [
+            {
+              id: "cmd-session-import",
+              group: "Session",
+              label: "Import or attach CLI session",
+              onSelect: () => setImportOpen(true),
+            },
+          ]
+        : []),
       ...(wsId
         ? [
             {
@@ -1234,12 +1244,6 @@ export function App(props: AppProps) {
               group: "Session",
               label: "Inspect guidance & skills",
               onSelect: () => setGuidanceOpen(true),
-            },
-            {
-              id: "cmd-session-import",
-              group: "Session",
-              label: "Import or attach CLI session",
-              onSelect: () => setImportOpen(true),
             },
             {
               id: "cmd-git-restack",

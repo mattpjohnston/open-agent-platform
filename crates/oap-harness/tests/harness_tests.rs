@@ -3636,6 +3636,30 @@ done
         "ACP resume without loadSession must never issue session/new: {logged}"
     );
 
+    // Ordinary ACP sessions on agents without loadSession must NOT expose a resumable ID
+    // so subsequent daemon restarts or model changes start fresh instead of bricking the thread.
+    let ordinary_cfg = || HarnessSessionConfig {
+        thread_id: ThreadId::new("thr_acp_noload_ord").unwrap(),
+        workspace_path: tmp.path().to_path_buf(),
+        trust_mode: TrustMode::NativeLocal,
+        interaction_mode: InteractionMode::Build,
+        model: None,
+        native_session_id: None,
+        canary_token: None,
+    };
+    let ord1 = AcpHarness::with_binary(AcpAgentVariant::OpenCode, no_load_script.to_string_lossy())
+        .start(ordinary_cfg())
+        .await
+        .unwrap();
+    assert_eq!(ord1.native_session_id(), None);
+    ord1.close().await.unwrap();
+    let ord2 = AcpHarness::with_binary(AcpAgentVariant::OpenCode, no_load_script.to_string_lossy())
+        .start(ordinary_cfg())
+        .await
+        .unwrap();
+    assert_eq!(ord2.native_session_id(), None);
+    ord2.close().await.unwrap();
+
     // Codex non-not-found resume error (e.g. bad model) MUST remain Protocol, not SessionNotFound.
     let codex_err = tmp.path().join("codex-bad-model.sh");
     write_exec_script(

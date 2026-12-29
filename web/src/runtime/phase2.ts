@@ -300,6 +300,7 @@ export interface RestackDraftGroup {
   readonly commits: readonly string[];
   readonly originalSha?: string;
   readonly edited: boolean;
+  readonly hadRedactedPreview?: boolean;
 }
 
 export interface RestackDraftValidation {

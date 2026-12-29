@@ -85,11 +85,13 @@ export function SessionInspectorModal(props: SessionInspectorModalProps) {
         }
       }
       if (open && tid) {
+        let nextBranch = untrack(branchFilter);
         if (tid !== lastThreadId) {
           lastThreadId = tid;
+          nextBranch = "";
           setBranchFilter("");
         }
-        loadSession(tid, untrack(branchFilter));
+        loadSession(tid, nextBranch);
       } else if (!open) {
         lastThreadId = null;
         setData(null);

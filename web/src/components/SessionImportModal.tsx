@@ -74,6 +74,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
   let previousFocus: HTMLElement | null = null;
   let wasOpen = false;
   let modalGen = 0;
+  let fileReadGen = 0;
 
   const cliHarnessOptions = createMemo(() => {
     const filtered = props.harnesses.filter((h) => h.kind !== "mock" && h.kind !== "native");
@@ -101,6 +102,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
       if (isOpen && !wasOpen) {
         wasOpen = true;
         modalGen += 1;
+        fileReadGen += 1;
         previousFocus =
           document.activeElement instanceof HTMLElement ? document.activeElement : null;
         setImportError(null);
@@ -122,6 +124,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
       } else if (!isOpen && wasOpen) {
         wasOpen = false;
         modalGen += 1;
+        fileReadGen += 1;
         setImportBusy(false);
         setAttachBusy(false);
         const restore = previousFocus;
@@ -199,14 +202,27 @@ export function SessionImportModal(props: SessionImportModalProps) {
     if (!file) {
       return;
     }
+    if (file.size > MAX_SESSION_IMPORT_BYTES) {
+      fileReadGen += 1;
+      setImportError(
+        `Selected file is ${file.size} bytes (exceeds ${MAX_SESSION_IMPORT_BYTES} byte limit).`,
+      );
+      return;
+    }
+    const readGen = ++fileReadGen;
+    const mGen = modalGen;
     void file
       .text()
       .then((text) => {
-        setRawJsonl(text);
-        setImportError(null);
+        if (wasOpen && readGen === fileReadGen && mGen === modalGen) {
+          setRawJsonl(text);
+          setImportError(null);
+        }
       })
       .catch(() => {
-        setImportError("Could not read selected file.");
+        if (wasOpen && readGen === fileReadGen && mGen === modalGen) {
+          setImportError("Could not read selected file.");
+        }
       });
   };
 
@@ -255,7 +271,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
     setAttachError(null);
     const gen = modalGen;
     try {
-      await props.onAttach({
+      const res = await props.onAttach({
         workspace_id: wsId,
         harness: opt.kind,
         ...(props.harnesses.length > 0 ? { harness_id: opt.id } : {}),
@@ -267,6 +283,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
         setAttachSessionId("");
         setAttachModel("");
         setAttachTitle("");
+        props.onOpenThread(res.thread.id);
         props.onClose();
       }
     } catch (err: unknown) {
@@ -360,13 +377,14 @@ export function SessionImportModal(props: SessionImportModalProps) {
                 id="oap-import-workspace"
                 class="text-input"
                 value={workspaceId()}
+                disabled={importBusy() || attachBusy()}
                 onChange={(ev) => setWorkspaceId(ev.currentTarget.value)}
               >
-                <For each={props.workspaces}>
+                <For each={props.workspaces} keyed={(ws) => ws.id}>
                   {(ws) => (
-                    <option value={ws.id}>
-                      {ws.name}
-                      {ws.branch ? ` (${ws.branch})` : ""}
+                    <option value={ws().id}>
+                      {ws().name}
+                      {ws().branch ? ` (${ws().branch})` : ""}
                     </option>
                   )}
                 </For>
@@ -392,6 +410,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
                       id="oap-import-format"
                       class="text-input"
                       value={format()}
+                      disabled={importBusy()}
                       onChange={(ev) =>
                         setFormat(ev.currentTarget.value as "auto" | ForeignSessionFormatWire)
                       }
@@ -412,6 +431,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
                       class="text-input"
                       placeholder="Derived from rollout if blank"
                       value={importTitle()}
+                      disabled={importBusy()}
                       onInput={(ev) => setImportTitle(ev.currentTarget.value)}
                     />
                   </div>
@@ -426,6 +446,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
                     type="file"
                     accept=".jsonl,.json,.txt"
                     class="text-input"
+                    disabled={importBusy()}
                     onChange={handleFilePicked}
                   />
                 </div>
@@ -447,7 +468,11 @@ export function SessionImportModal(props: SessionImportModalProps) {
                     class="composer-input phase2-jsonl-editor"
                     placeholder='{"type":"user","message":{"role":"user","content":"..."}}'
                     value={rawJsonl()}
-                    onInput={(ev) => setRawJsonl(ev.currentTarget.value)}
+                    disabled={importBusy()}
+                    onInput={(ev) => {
+                      fileReadGen += 1;
+                      setRawJsonl(ev.currentTarget.value);
+                    }}
                   />
                 </div>
 
@@ -514,9 +539,10 @@ export function SessionImportModal(props: SessionImportModalProps) {
             <Show when={activeTab() === "attach"}>
               <form class="modal-section" onSubmit={(ev) => void handleAttachSubmit(ev)}>
                 <p class="modal-lead">
-                  Bind an existing native CLI session ID to a new OAP thread so future turns and
-                  Open in terminal resume it directly. ACP agents must advertise loadSession to
-                  resume an attached ID; otherwise OAP fails instead of starting a new session.
+                  Bind an existing native CLI session ID to a new OAP thread so future turns (and
+                  Open in terminal for supported CLIs) resume it directly. ACP agents must advertise
+                  loadSession to resume an attached ID; otherwise OAP fails instead of starting a
+                  new session.
                 </p>
 
                 <Show when={attachError()}>
@@ -536,13 +562,14 @@ export function SessionImportModal(props: SessionImportModalProps) {
                       id="oap-attach-harness"
                       class="text-input"
                       value={selectedHarness()?.id ?? ""}
+                      disabled={attachBusy()}
                       onChange={(ev) => {
                         setAttachHarnessId(ev.currentTarget.value);
                         setAttachModel("");
                       }}
                     >
-                      <For each={cliHarnessOptions()}>
-                        {(opt) => <option value={opt.id}>{opt.label}</option>}
+                      <For each={cliHarnessOptions()} keyed={(opt) => opt.id}>
+                        {(opt) => <option value={opt().id}>{opt().label}</option>}
                       </For>
                     </select>
                   </div>
@@ -559,6 +586,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
                           class="text-input mono"
                           placeholder="Harness default"
                           value={attachModel()}
+                          disabled={attachBusy()}
                           onInput={(ev) => setAttachModel(ev.currentTarget.value)}
                         />
                       }
@@ -567,11 +595,12 @@ export function SessionImportModal(props: SessionImportModalProps) {
                         id="oap-attach-model"
                         class="text-input mono"
                         value={attachModel()}
+                        disabled={attachBusy()}
                         onChange={(ev) => setAttachModel(ev.currentTarget.value)}
                       >
                         <option value="">Default</option>
-                        <For each={selectedHarness()?.models ?? []}>
-                          {(m) => <option value={m}>{m}</option>}
+                        <For each={selectedHarness()?.models ?? []} keyed={(m) => m}>
+                          {(m) => <option value={m()}>{m()}</option>}
                         </For>
                       </select>
                     </Show>
@@ -590,6 +619,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
                     autocomplete="off"
                     spellcheck="false"
                     value={attachSessionId()}
+                    disabled={attachBusy()}
                     onInput={(ev) => setAttachSessionId(ev.currentTarget.value)}
                   />
                 </div>
@@ -604,6 +634,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
                     class="text-input"
                     placeholder="Attached session"
                     value={attachTitle()}
+                    disabled={attachBusy()}
                     onInput={(ev) => setAttachTitle(ev.currentTarget.value)}
                   />
                 </div>

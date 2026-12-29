@@ -1211,6 +1211,7 @@ fn run_restack(args: &RestackArgs) -> Result<(), String> {
     let opts = RestackOptions {
         base_ref: args.base_ref.clone(),
         expected_head: args.expected_head.clone(),
+        expected_branch: None,
         groups,
     };
 
@@ -1508,6 +1509,7 @@ mod tests {
             &RestackOptions {
                 base_ref: base_sha.clone(),
                 expected_head: Some(c2.clone()),
+                expected_branch: None,
                 groups: vec![RestackGroup {
                     message: "squashed".to_owned(),
                     commits: vec![c1.clone(), c2.clone()],

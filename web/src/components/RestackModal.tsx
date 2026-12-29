@@ -40,6 +40,7 @@ function buildOnePerCommit(commits: readonly GitCommitSummary[]): RestackDraftGr
     commits: [c.sha],
     originalSha: c.sha,
     edited: false,
+    hadRedactedPreview: c.message_redacted,
   }));
 }
 
@@ -61,6 +62,7 @@ export function RestackModal(props: RestackModalProps) {
   let submitGen = 0;
 
   const loadCommits = (wsId: WorkspaceId, refName: string, preserveReceipt = false): void => {
+    const requestedRef = refName.trim();
     const gen = ++loadGen;
     setLoading(true);
     setError(null);
@@ -68,13 +70,16 @@ export function RestackModal(props: RestackModalProps) {
       setReceipt(null);
     }
     void props
-      .onListCommits(wsId, refName.trim() || undefined, RESTACK_LIST_LIMIT)
+      .onListCommits(wsId, requestedRef || undefined, RESTACK_LIST_LIMIT)
       .then((res) => {
         if (gen !== loadGen) {
           return;
         }
         setListing(res);
-        setBaseRef(res.base_ref);
+        const effectiveBaseRef = res.base_ref.includes("[REDACTED]") ? res.base_sha : res.base_ref;
+        if (untrack(baseRef).trim() === requestedRef) {
+          setBaseRef(effectiveBaseRef);
+        }
         setGroups(buildOnePerCommit(res.commits));
       })
       .catch((err: unknown) => {
@@ -184,6 +189,14 @@ export function RestackModal(props: RestackModalProps) {
 
   const validation = createMemo(() => validateRestackDraft(listing()?.commits ?? [], groups()));
 
+  const effectiveLoadedBaseRef = createMemo(() => {
+    const r = listing();
+    if (!r) {
+      return "";
+    }
+    return r.base_ref.includes("[REDACTED]") ? r.base_sha : r.base_ref;
+  });
+
   const blockReason = createMemo<string | null>(() => {
     const res = listing();
     if (!res) {
@@ -192,7 +205,7 @@ export function RestackModal(props: RestackModalProps) {
     if (res.workspace_id !== props.workspaceId) {
       return "Workspace changed. Reloading commits before restacking.";
     }
-    if (baseRef().trim() !== res.base_ref) {
+    if (baseRef().trim() !== effectiveLoadedBaseRef()) {
       return "Base ref changed. Click Load commits to refresh before restacking.";
     }
     if (!res.clean) {
@@ -212,7 +225,7 @@ export function RestackModal(props: RestackModalProps) {
       props.workspaceId &&
       listing() &&
       listing()!.workspace_id === props.workspaceId &&
-      baseRef().trim() === listing()!.base_ref &&
+      baseRef().trim() === effectiveLoadedBaseRef() &&
       listing()!.clean &&
       listing()!.linear &&
       validation().valid &&
@@ -242,6 +255,7 @@ export function RestackModal(props: RestackModalProps) {
         message: combined,
         commits: commits.map((c) => c.sha),
         edited: true,
+        hadRedactedPreview: commits.some((c) => c.message_redacted),
       },
     ]);
   };
@@ -265,6 +279,7 @@ export function RestackModal(props: RestackModalProps) {
         message: combined,
         commits: [...target.commits, ...current.commits],
         edited: true,
+        hadRedactedPreview: Boolean(target.hadRedactedPreview || current.hadRedactedPreview),
       };
       next.splice(groupIndex, 1);
       return next;
@@ -289,6 +304,7 @@ export function RestackModal(props: RestackModalProps) {
         message: grp.message,
         commits: remaining,
         edited: true,
+        hadRedactedPreview: grp.hadRedactedPreview,
       };
       next.splice(groupIndex + 1, 0, {
         id: `grp_split_${sha.slice(0, 7)}_${Date.now()}`,
@@ -296,6 +312,7 @@ export function RestackModal(props: RestackModalProps) {
         commits: [sha],
         originalSha: sha,
         edited: false,
+        hadRedactedPreview: Boolean(meta?.message_redacted),
       });
       return next;
     });
@@ -326,12 +343,34 @@ export function RestackModal(props: RestackModalProps) {
       }
       const srcCommits = grp.commits.filter((_, i) => i !== commitIndex);
       const destCommits = delta < 0 ? [...dest.commits, sha] : [sha, ...dest.commits];
+      const meta = commitsBySha().get(sha);
+      const movedText = (
+        srcCommits.length === 0 ? grp.message : (meta?.message ?? meta?.subject ?? "")
+      ).trim();
+      const destText = dest.message.trim();
+      const orderedMsgs = delta < 0 ? [destText, movedText] : [movedText, destText];
+      const combined = orderedMsgs.filter((m) => m.length > 0).join("\n\n");
+      const movedRedacted = Boolean(
+        srcCommits.length === 0 ? grp.hadRedactedPreview : meta?.message_redacted,
+      );
       const next = prev.map((g, i) => {
         if (i === groupIndex) {
-          return { id: g.id, message: g.message, commits: srcCommits, edited: true };
+          return {
+            id: g.id,
+            message: g.message,
+            commits: srcCommits,
+            edited: true,
+            hadRedactedPreview: g.hadRedactedPreview,
+          };
         }
         if (i === destGroupIdx) {
-          return { id: g.id, message: g.message, commits: destCommits, edited: true };
+          return {
+            id: g.id,
+            message: combined,
+            commits: destCommits,
+            edited: true,
+            hadRedactedPreview: Boolean(g.hadRedactedPreview || movedRedacted),
+          };
         }
         return g;
       });
@@ -344,6 +383,7 @@ export function RestackModal(props: RestackModalProps) {
     if (!canSubmit() || !res) {
       return;
     }
+    const baseToSend = effectiveLoadedBaseRef();
     setSubmitting(true);
     setError(null);
     setReceipt(null);
@@ -353,8 +393,9 @@ export function RestackModal(props: RestackModalProps) {
       const done = await props.onRestack({
         workspace_id: res.workspace_id,
         ...(props.threadId ? { thread_id: props.threadId } : {}),
-        base_ref: res.base_ref,
+        base_ref: baseToSend,
         expected_head: res.head_sha,
+        expected_branch: res.branch ?? "",
         groups: groups().map((g) =>
           isUntouchedSingleCommitGroup(g)
             ? {
@@ -370,7 +411,7 @@ export function RestackModal(props: RestackModalProps) {
       });
       if (wasOpen && mySubmitGen === submitGen && myLoadGen === loadGen) {
         setReceipt(done);
-        loadCommits(res.workspace_id, res.base_ref, true);
+        loadCommits(res.workspace_id, baseToSend, true);
       }
     } catch (err: unknown) {
       if (wasOpen && mySubmitGen === submitGen) {
@@ -560,10 +601,9 @@ export function RestackModal(props: RestackModalProps) {
                       <For each={groups()} keyed={(g) => g.id}>
                         {(group, gIdx) => {
                           const hasRedactedDraft = () =>
-                            (group().edited || group().commits.length > 1) &&
-                            group().commits.some(
-                              (sha) => commitsBySha().get(sha)?.message_redacted,
-                            );
+                            !isUntouchedSingleCommitGroup(group()) &&
+                            Boolean(group().hadRedactedPreview) &&
+                            group().message.includes("[REDACTED]");
                           return (
                             <article class="restack-group-card">
                               <div class="modal-kv-row">
