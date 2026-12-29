@@ -531,8 +531,9 @@ async fn harness_list_custom_acp_and_trust_grant_toctou_and_continuity() {
 
 #[derive(Debug)]
 struct SlowFirstHarness {
-    first_seen: Arc<Mutex<Option<ThreadId>>>,
-    release_first: Arc<tokio::sync::Notify>,
+    slow_thread_id: Arc<Mutex<Option<ThreadId>>>,
+    slow_started_tx: tokio::sync::watch::Sender<bool>,
+    release_first_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 #[async_trait]
@@ -560,18 +561,17 @@ impl Harness for SlowFirstHarness {
         &self,
         cfg: HarnessSessionConfig,
     ) -> Result<Box<dyn HarnessSession>, HarnessError> {
-        let is_first = {
-            let mut g = self.first_seen.lock().unwrap();
-            if g.is_none() {
-                *g = Some(cfg.thread_id.clone());
-                true
-            } else {
-                false
-            }
-        };
-        if is_first {
+        let is_slow = self
+            .slow_thread_id
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|tid| *tid == cfg.thread_id);
+        if is_slow {
             // Stay blocked deterministically until Thread 2 completes its full turn.
-            self.release_first.notified().await;
+            let _ = self.slow_started_tx.send(true);
+            let mut rx = self.release_first_rx.clone();
+            let _ = rx.wait_for(|&released| released).await;
         }
         let (tx, _) = broadcast::channel(64);
         Ok(Box::new(RecordingSession {
@@ -586,12 +586,15 @@ impl Harness for SlowFirstHarness {
 async fn provider_lane_does_not_head_of_line_block_across_threads() {
     let dir = TempDir::new().unwrap();
     let dir_path = dir.path().to_path_buf();
-    let release_first = Arc::new(tokio::sync::Notify::new());
+    let slow_thread_id = Arc::new(Mutex::new(None));
+    let (slow_started_tx, mut slow_started_rx) = tokio::sync::watch::channel(false);
+    let (release_first_tx, release_first_rx) = tokio::sync::watch::channel(false);
 
     let mut reg2 = HarnessRegistry::default();
     reg2.register(Arc::new(SlowFirstHarness {
-        first_seen: Arc::new(Mutex::new(None)),
-        release_first: Arc::clone(&release_first),
+        slow_thread_id: Arc::clone(&slow_thread_id),
+        slow_started_tx,
+        release_first_rx,
     }));
     let srv = OapServer::start(ServerConfig {
         listen_addr: loopback_ephemeral(),
@@ -643,13 +646,40 @@ async fn provider_lane_does_not_head_of_line_block_across_threads() {
                 activity_verbosity: None,
                 parent_thread_id: None,
                 group_id: None,
-                initial_prompt: Some("slow start".to_owned()),
+                initial_prompt: None,
             })
             .unwrap(),
         )
         .await
         .unwrap(),
     )
+    .unwrap();
+    *slow_thread_id.lock().unwrap() = Some(t1.thread.id.clone());
+    rpc_call(
+        &mut ws,
+        "t1_send",
+        RpcMethod::ThreadSend,
+        serde_json::to_value(ThreadSendParams {
+            command_id: CommandId::new("cmd_hol_t1_send").unwrap(),
+            thread_id: t1.thread.id.clone(),
+            prompt: "slow start".to_owned(),
+            delivery_mode: None,
+            interaction_mode: None,
+            harness: None,
+            harness_id: None,
+            model: None,
+            review_comment_ids: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        slow_started_rx.wait_for(|&started| started),
+    )
+    .await
+    .unwrap()
     .unwrap();
     let start_fast = Instant::now();
     let t2: ThreadCreateResult = serde_json::from_value(
@@ -677,7 +707,7 @@ async fn provider_lane_does_not_head_of_line_block_across_threads() {
     )
     .unwrap();
 
-    // Thread 2 completes while Thread 1's handshake is still held blocked on `release_first`!
+    // Thread 2 completes while Thread 1's handshake is still held blocked on `release_first_rx`!
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let get: ThreadGetResult = serde_json::from_value(
@@ -710,7 +740,7 @@ async fn provider_lane_does_not_head_of_line_block_across_threads() {
     })
     .await
     .expect("fast thread was head-of-line blocked by slow thread");
-    release_first.notify_waiters();
+    let _ = release_first_tx.send(true);
     let _ = start_fast;
 
     // Also confirm store load_domain_snapshot skips historical completed turns.

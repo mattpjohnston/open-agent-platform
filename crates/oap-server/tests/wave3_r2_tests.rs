@@ -3027,6 +3027,149 @@ esac
     server.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_stdout_stale_resume_with_lingering_stdout_and_broken_pipe_retries_fresh_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let script = dir.path().join("claude-stdout-linger.sh");
+    let log_path = dir.path().join("claude_stdout_linger.log");
+    fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+case "$*" in
+  *"--resume stale_linger_id"*)
+    printf '%s\n' '{{"type":"result","subtype":"error","is_error":true,"result":"No conversation found with session ID: stale_linger_id"}}'
+    exec 0<&-
+    sleep 4
+    exit 1
+    ;;
+  *)
+    IFS= read -r _line
+    printf '%s\n' '{{"type":"system","subtype":"init","session_id":"fresh_linger_id"}}'
+    printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"recovered linger stale"}}]}}}}'
+    printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_ms":3}}'
+    ;;
+esac
+"#,
+            log_path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register(Arc::new(ClaudeHarness::with_binary(
+        script.to_string_lossy(),
+    )));
+
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws, "connected").await;
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_r8_cl_reg").unwrap(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Claude),
+                harness_id: Some("claude".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_r8_cl_tc").unwrap(),
+                workspace_id: reg.default_workspace.id,
+                title: Some("Claude stdout linger".to_owned()),
+                harness: Some(HarnessKind::Claude),
+                harness_id: Some("claude".to_owned()),
+                model: None,
+                interaction_mode: Some(InteractionMode::Build),
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let tid = thr.thread.id;
+    {
+        use oap_store::EventSink;
+        server
+            .state()
+            .store
+            .lock()
+            .unwrap()
+            .set_thread_native_session_id(&tid, "stale_linger_id")
+            .unwrap();
+    }
+
+    let big_prompt = "z".repeat(131_072);
+    rpc_call(
+        &mut ws,
+        "send_big_linger",
+        RpcMethod::ThreadSend,
+        serde_json::to_value(ThreadSendParams {
+            command_id: CommandId::new("cmd_r8_cl_s1").unwrap(),
+            thread_id: tid.clone(),
+            prompt: big_prompt,
+            delivery_mode: Some(DeliveryMode::Steer),
+            interaction_mode: None,
+            harness: None,
+            harness_id: None,
+            model: None,
+            review_comment_ids: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let done = wait_for_checkpoints(&mut ws, &tid, 1).await;
+    assert_eq!(
+        done.thread.native_session_id.as_deref(),
+        Some("fresh_linger_id")
+    );
+    assert!(done.events.iter().any(|e| matches!(
+        &e.event,
+        DomainEvent::TurnMessage {
+            role: MessageRole::Assistant,
+            content,
+            ..
+        } if content == "recovered linger stale"
+    )));
+    assert_eq!(fs::read_to_string(&log_path).unwrap().lines().count(), 2);
+    server.shutdown().await;
+}
+
 #[derive(Debug)]
 struct SplitPemToolHarness;
 struct SplitPemToolSession {

@@ -320,7 +320,7 @@ fn parse_tool_results_in_user_frame(turn_id: &TurnId, val: &Value) -> Vec<Harnes
     events
 }
 
-fn parse_result_frame(turn_id: &TurnId, val: &Value) -> HarnessEvent {
+fn parse_result_status_and_summary(val: &Value) -> (TurnCompletionStatus, Option<String>) {
     let is_error = val
         .get("is_error")
         .and_then(Value::as_bool)
@@ -353,6 +353,11 @@ fn parse_result_frame(turn_id: &TurnId, val: &Value) -> HarnessEvent {
                 })
                 .filter(|s| !s.trim().is_empty())
         });
+    (status, summary)
+}
+
+fn parse_result_frame(turn_id: &TurnId, val: &Value) -> HarnessEvent {
+    let (status, summary) = parse_result_status_and_summary(val);
     let duration_ms = val.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
 
     HarnessEvent::TurnCompleted {
@@ -564,11 +569,81 @@ async fn is_claude_stale_resume(
     false
 }
 
-fn is_stdout_stale_resume_line(had_resume_id: bool, saw_init: bool, line: &str) -> bool {
-    had_resume_id
-        && !saw_init
-        && !line.contains(r#""subtype":"init""#)
-        && is_session_not_found_message(line)
+fn observe_pre_init_stdout_line(
+    line: &str,
+    had_resume_id: bool,
+    saw_init: &mut bool,
+    saw_stale_resume: &mut bool,
+    reader_native: &Arc<StdMutex<Option<String>>>,
+    exit_stale_tx: &tokio::sync::watch::Sender<Option<bool>>,
+) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return;
+    };
+    if val
+        .get("parent_tool_use_id")
+        .is_some_and(|id| !id.is_null())
+    {
+        return;
+    }
+    match val.get("type").and_then(Value::as_str) {
+        Some("system") if val.get("subtype").and_then(Value::as_str) == Some("init") => {
+            *saw_init = true;
+            if let Some(sid) = val.get("session_id").and_then(Value::as_str)
+                && let Ok(mut g) = reader_native.lock()
+            {
+                *g = Some(sid.to_owned());
+            }
+        }
+        Some("result") if had_resume_id && !*saw_init => {
+            let (status, summary) = parse_result_status_and_summary(&val);
+            if status == TurnCompletionStatus::Failed
+                && summary.as_deref().is_some_and(is_session_not_found_message)
+            {
+                *saw_stale_resume = true;
+                if let Ok(mut g) = reader_native.lock() {
+                    *g = None;
+                }
+                let _ = exit_stale_tx.send(Some(true));
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn classify_pre_init_turn_completed(
+    had_resume_id: bool,
+    saw_init: bool,
+    status: TurnCompletionStatus,
+    summary: Option<&str>,
+    error_code: &mut Option<RpcErrorCode>,
+    stderr_buf: &Arc<StdMutex<Vec<u8>>>,
+    stderr_task: &mut Option<tokio::task::JoinHandle<()>>,
+    saw_stale_resume: &mut bool,
+    reader_native: &Arc<StdMutex<Option<String>>>,
+    exit_stale_tx: &tokio::sync::watch::Sender<Option<bool>>,
+) {
+    // Claude spawns lazily and reports stale `--resume` failures only after spawning, before
+    // emitting `system/init`. Classify as `NotFound` ONLY when stdout/stderr matches a real
+    // missing session error so transient failures preserve `native_session_id`.
+    if !had_resume_id || saw_init || status != TurnCompletionStatus::Failed {
+        return;
+    }
+    if is_claude_stale_resume(summary, stderr_buf, stderr_task).await {
+        *saw_stale_resume = true;
+        *error_code = Some(RpcErrorCode::NotFound);
+        if let Ok(mut g) = reader_native.lock() {
+            *g = None;
+        }
+        let _ = exit_stale_tx.send(Some(true));
+    } else if error_code.is_none() {
+        *error_code = Some(RpcErrorCode::InternalError);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -593,9 +668,14 @@ fn spawn_claude_reader(
         let read_err = loop {
             match reader.next_line().await {
                 Ok(Some(line)) => {
-                    if is_stdout_stale_resume_line(had_resume_id, saw_init, &line) {
-                        saw_stale_resume = true;
-                    }
+                    observe_pre_init_stdout_line(
+                        &line,
+                        had_resume_id,
+                        &mut saw_init,
+                        &mut saw_stale_resume,
+                        &reader_native,
+                        &exit_stale_tx,
+                    );
                     let turn_opt = reader_state
                         .lock()
                         .ok()
@@ -619,36 +699,25 @@ fn spawn_claude_reader(
                                 }
                             }
                             if let HarnessEvent::TurnCompleted {
-                                ref mut status,
+                                status,
                                 ref summary,
                                 ref mut error_code,
                                 ..
                             } = ev
                             {
-                                // Claude spawns lazily and reports stale `--resume` failures
-                                // only after spawning, before emitting `system/init`. Classify
-                                // as `NotFound` ONLY when stdout/stderr matches a real missing
-                                // session error so transient failures preserve `native_session_id`.
-                                if had_resume_id
-                                    && !saw_init
-                                    && *status == TurnCompletionStatus::Failed
-                                {
-                                    if is_claude_stale_resume(
-                                        summary.as_deref(),
-                                        &stderr_buf,
-                                        &mut stderr_task,
-                                    )
-                                    .await
-                                    {
-                                        saw_stale_resume = true;
-                                        *error_code = Some(RpcErrorCode::NotFound);
-                                        if let Ok(mut g) = reader_native.lock() {
-                                            *g = None;
-                                        }
-                                    } else if error_code.is_none() {
-                                        *error_code = Some(RpcErrorCode::InternalError);
-                                    }
-                                }
+                                classify_pre_init_turn_completed(
+                                    had_resume_id,
+                                    saw_init,
+                                    status,
+                                    summary.as_deref(),
+                                    error_code,
+                                    &stderr_buf,
+                                    &mut stderr_task,
+                                    &mut saw_stale_resume,
+                                    &reader_native,
+                                    &exit_stale_tx,
+                                )
+                                .await;
                                 clear_state_turn_if_match(&reader_state, &turn_id);
                             }
                             let _ = reader_tx.send(ev);

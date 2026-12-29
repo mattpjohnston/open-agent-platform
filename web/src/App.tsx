@@ -839,7 +839,7 @@ export function App(props: AppProps) {
         const remaining: TauriDeepLinkEvent[] = [];
         let currentTid: ThreadId | undefined =
           tid ?? store.state.threads.find((t) => !t.archived)?.id;
-        let skipComposeUntilNextThread = skipComposeUntilThreadSelected;
+        let skipComposeUntilNextThread = false;
         for (let i = 0; i < queued.length; i += 1) {
           const ev = queued[i]!;
           if (ev.kind === "open_thread") {
@@ -866,7 +866,9 @@ export function App(props: AppProps) {
             }
           }
         }
-        skipComposeUntilThreadSelected = skipComposeUntilNextThread;
+        if (skipComposeUntilNextThread) {
+          skipComposeUntilThreadSelected = true;
+        }
         if (remaining.length > 0) {
           pendingDeepLinks = remaining;
         }

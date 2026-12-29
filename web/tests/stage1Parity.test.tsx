@@ -1381,10 +1381,54 @@ describe("Stage 1 parity components & runtime modules", () => {
       await Promise.resolve();
       flush();
 
+      // Post-hydration missing open_thread + paired compose + second empty snapshot MUST keep
+      // the pre-queued empty-snapshot draft while suppressing the missing thread's paired compose.
+      handlers.get("oap://deep-link")?.({
+        event: "oap://deep-link",
+        payload: { kind: "open_thread", thread_id: "thr_missing" },
+      });
+      handlers.get("oap://deep-link")?.({
+        event: "oap://deep-link",
+        payload: { kind: "prefill_compose", text: "Paired with missing" },
+      });
+      activeWs!.emitFrame({
+        type: "snapshot",
+        event_log_id: "log_r6_empty",
+        latest_seq: 2,
+        projects: [
+          {
+            id: "proj_1",
+            name: "oap",
+            root_path: "/repo",
+            default_trust_mode: "native_local",
+            default_harness: "codex",
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+          },
+        ],
+        workspaces: [
+          {
+            id: "ws_1",
+            project_id: "proj_1",
+            name: "main",
+            kind: "local_dir",
+            trust_mode: "native_local",
+            path: "/repo",
+            archived: false,
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+          },
+        ],
+        threads: [],
+        approvals: [],
+      });
+      await Promise.resolve();
+      flush();
+
       activeWs!.emitFrame({
         type: "event",
         event_log_id: "log_r6_empty",
-        seq: 2,
+        seq: 3,
         event: {
           kind: "thread.created",
           thread: { ...SAMPLE_THREAD, id: "thr_new", title: "First thread" },

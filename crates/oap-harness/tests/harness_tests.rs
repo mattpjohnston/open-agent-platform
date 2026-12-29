@@ -3976,3 +3976,123 @@ done
     assert!(steer_lines[0].contains("fresh"));
     assert!(!steer_lines[0].contains("stale"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_unrelated_stdout_never_latches_stale_resume() {
+    use oap_harness::ClaudeHarness;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let script = tmp.path().join("claude-unrelated-stdout.sh");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+IFS= read -r _line
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"No conversation found in your notes."}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"No conversation found","duration_ms":1}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sess = ClaudeHarness::with_binary(script.to_string_lossy())
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_cdx_unrel_1").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: Some("keep_me_sid".to_owned()),
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut rx = sess.events();
+    sess.send_turn(TurnRequest {
+        turn_id: turn_id("trn_unrel_1"),
+        prompt: "hi".to_owned(),
+        interaction_mode: InteractionMode::Build,
+        model: None,
+    })
+    .await
+    .unwrap();
+
+    let completed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(HarnessEvent::TurnCompleted {
+                status, error_code, ..
+            }) = rx.recv().await
+            {
+                break (status, error_code);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(completed, (TurnCompletionStatus::Succeeded, None));
+    assert_eq!(sess.native_session_id().as_deref(), Some("keep_me_sid"));
+    sess.close().await.unwrap();
+
+    // Also verify an assistant frame mentioning "No conversation found" followed by exit 1
+    // (no error result frame and empty stderr) is classified InternalError, not NotFound.
+    let fail_script = tmp.path().join("claude-unrelated-exit.sh");
+    std::fs::write(
+        &fail_script,
+        r#"#!/bin/sh
+IFS= read -r _line
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"No conversation found in your notes."}]}}'
+exit 1
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fail_sess = ClaudeHarness::with_binary(fail_script.to_string_lossy())
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_cdx_unrel_2").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: Some("keep_me_sid_2".to_owned()),
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut fail_rx = fail_sess.events();
+    fail_sess
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_unrel_2"),
+            prompt: "hi".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+
+    let fail_completed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(HarnessEvent::TurnCompleted {
+                status, error_code, ..
+            }) = fail_rx.recv().await
+            {
+                break (status, error_code);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fail_completed,
+        (
+            TurnCompletionStatus::Failed,
+            Some(RpcErrorCode::InternalError)
+        )
+    );
+    assert_eq!(
+        fail_sess.native_session_id().as_deref(),
+        Some("keep_me_sid_2")
+    );
+    fail_sess.close().await.unwrap();
+}
