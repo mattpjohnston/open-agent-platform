@@ -1271,6 +1271,10 @@ fn typescript_bundle_uses_number_not_bigint_and_detects_drift() {
     ] {
         assert!(ts.contains(symbol), "missing expected TS symbol: {symbol}");
     }
+    assert!(
+        ts.lines().all(|line| !line.ends_with([' ', '\t'])),
+        "generated protocol.ts must not contain trailing whitespace"
+    );
 
     let tmp = TempDir::new().unwrap();
     let err = export_typescript(tmp.path(), true).unwrap_err();

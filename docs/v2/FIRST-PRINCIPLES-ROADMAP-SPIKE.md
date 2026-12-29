@@ -120,6 +120,8 @@ Wire the remaining already-built Phase 2 RPCs into Solid 2.0 right after Stage 1
 - `guidance.inspect` → provenance viewer showing exact rules/skills/MCP status loaded by a thread.
 - `git.restack` → optional advanced commit-reorganization workflow (kept behind a secondary command/menu).
 - Follow-up UX differentiator: durable, ordered per-thread **"Saved for later" prompt parking shelf** alongside `Queued Messages` (park a draft or demote a queued prompt without auto-firing or deleting, reorder/edit saved items, promote back to composer or queue when ready).
+- **Session handoff versus Passdown boundary:** OAP owns live session-compaction and `/handoff` prompts for session-to-session and cross-provider transfers. OAP consumes **Passdown** for durable, code-pinned repository lessons and maps instead of duplicating repo memory inside live compaction prompts.
+- **CLI-first surfaces and inspectable receipts:** Every OAP workflow stays CLI-first (`--json`, bounded output, clear exit codes, and MCP strictly optional). Persist inspectable files and receipts (diffs, hidden-ref checkpoints, command receipts, scrubbed transcripts, and audit logs) instead of elaborate model scaffolding.
 
 ### Stage 2 — Kill Pi & OpenCode (After Wave 4)
 - **Wedge:** Checked cross-family work (one agent writes, a different model family reviews, OAP owns diff/checks/evidence). Welcome and actively promote open-weight models directly in our **`NativeHarness`** (for interactive work, cheap cross-family review, and chore workers where vendor subscriptions don't undercut metered APIs).
@@ -136,6 +138,7 @@ Wire the remaining already-built Phase 2 RPCs into Solid 2.0 right after Stage 1
 
 ### Stage 4 — Dominate Amp & Grok Build (Orbs & Enterprise Cloud)
 - Implement remote `WorkspaceRuntime` + outbound-only `/worker` frames (zero inbound ports), persist `PriorityClass` before enabling unattended Chores, add `CallerContext` → RBAC + scoped replay cursors, and offer hosted Orbs / team seats / policy / SIEM audit (dedicated single-tenant VPC cells with Firecracker microVMs for untrusted multi-tenant bare metal).
+- **Open architecture decision (undecided):** The Stage 3 and Stage 4 cloud-agent and Orb VM architecture, including whether and how it integrates with **Gantry**, remains open and undecided. Do not commit to `oap.runner.v2` or build a second hypervisor yet.
 - **Kill gate:** Reproducible evidence, `< 10s` warm Orb resume, negative cross-tenant isolation test, zero leaked secrets/canaries, clean CBOM.
 
 ---

@@ -431,6 +431,72 @@ fn pi_golden_jsonl_preserves_u2028_u2029_and_handles_settled_and_end() {
             ..
         }
     ));
+
+    let rejected = parse_pi_line(
+        &tid,
+        r#"{"type":"response","command":"prompt","success":false,"error":"No API key found"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        &rejected[0],
+        HarnessEvent::TurnCompleted {
+            status: TurnCompletionStatus::Failed,
+            summary: Some(msg),
+            error_code: Some(RpcErrorCode::InternalError),
+            ..
+        } if msg == "No API key found"
+    ));
+
+    let stale = parse_pi_line(
+        &tid,
+        r#"{"id":"trn_other","type":"response","command":"prompt","success":false,"error":"stale"}"#,
+    )
+    .unwrap();
+    assert_eq!(stale, [] as [HarnessEvent; 0]);
+
+    let non_string_id = parse_pi_line(
+        &tid,
+        r#"{"id":42,"type":"response","command":"prompt","success":false,"error":"bad"}"#,
+    )
+    .unwrap();
+    assert_eq!(non_string_id, [] as [HarnessEvent; 0]);
+
+    let ok_resp = parse_pi_line(
+        &tid,
+        r#"{"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}"#,
+    )
+    .unwrap();
+    assert_eq!(ok_resp, [] as [HarnessEvent; 0]);
+
+    let steer_err = parse_pi_line(
+        &tid,
+        r#"{"type":"response","command":"steer","success":false,"error":"busy"}"#,
+    )
+    .unwrap();
+    assert_eq!(steer_err, [] as [HarnessEvent; 0]);
+
+    let big_err = "é".repeat(1_000);
+    let big_frame = serde_json::json!({
+        "id": tid.as_str(),
+        "type": "response",
+        "command": "prompt",
+        "success": false,
+        "error": big_err,
+    })
+    .to_string();
+    let truncated = parse_pi_line(&tid, &big_frame).unwrap();
+    match &truncated[0] {
+        HarnessEvent::TurnCompleted {
+            status: TurnCompletionStatus::Failed,
+            summary: Some(msg),
+            ..
+        } => {
+            assert!(msg.len() <= 1024);
+            assert!(!msg.ends_with('\n'));
+            assert!(msg.chars().all(|c| c == 'é'));
+        }
+        other => panic!("expected truncated failed TurnCompleted, got {other:?}"),
+    }
 }
 
 #[test]
@@ -5368,5 +5434,111 @@ async fn pi_round13_non_root_vertical_bar_stays_literal() {
     let args: Vec<&str> = logged.lines().collect();
     let sess_idx = args.iter().position(|a| *a == "--session").unwrap();
     assert_eq!(args.get(sess_idx + 1).copied(), bar_file.to_str());
+    session.close().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_prompt_rejection_completes_failed_without_hanging_and_allows_retry() {
+    use oap_harness::PiHarness;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let script = tmp.path().join("pi-reject-once.sh");
+    write_exec_script(
+        &script,
+        r#"#!/bin/sh
+n=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '%s\n' '{"type":"response","command":"get_state","success":true,"data":{"sessionId":"sid_rej_1"}}'
+      ;;
+    *'"type":"prompt"'*)
+      n=$((n + 1))
+      if [ "$n" -eq 1 ]; then
+        printf '%s\n' '{"id":"trn_rej_1","type":"response","command":"prompt","success":false,"error":"No API key found"}'
+      else
+        printf '%s\n' '{"type":"agent_start","sessionId":"sid_rej_1"}'
+        printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"recovered ok"}]}}'
+        printf '%s\n' '{"type":"agent_settled","durationMs":12}'
+      fi
+      ;;
+  esac
+done
+"#,
+    );
+
+    let session = PiHarness::with_binary(script.to_string_lossy())
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_pi_rej").unwrap(),
+            workspace_path: ws,
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut rx = session.events();
+
+    session
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_rej_1"),
+            prompt: "first".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("rejected pi prompt must not hang")
+        .unwrap();
+    assert!(matches!(
+        first,
+        HarnessEvent::TurnCompleted {
+            ref turn_id,
+            status: TurnCompletionStatus::Failed,
+            summary: Some(ref msg),
+            error_code: Some(RpcErrorCode::InternalError),
+            ..
+        } if turn_id.as_str() == "trn_rej_1" && msg == "No API key found"
+    ));
+
+    session
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_rej_2"),
+            prompt: "second".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    let mut saw_msg = false;
+    let mut saw_ok = false;
+    for _ in 0..6 {
+        match tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            HarnessEvent::AssistantMessage { content, .. } if content == "recovered ok" => {
+                saw_msg = true;
+            }
+            HarnessEvent::TurnCompleted {
+                ref turn_id,
+                status: TurnCompletionStatus::Succeeded,
+                ..
+            } if turn_id.as_str() == "trn_rej_2" => {
+                saw_ok = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_msg && saw_ok);
     session.close().await.unwrap();
 }

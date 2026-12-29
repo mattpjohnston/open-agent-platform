@@ -719,6 +719,26 @@ pub fn encode_pi_prompt(prompt: &str) -> Result<String, HarnessError> {
         .map_err(|_| HarnessError::Protocol("failed to encode pi prompt"))
 }
 
+fn encode_pi_prompt_with_id(turn_id: &TurnId, prompt: &str) -> Result<String, HarnessError> {
+    serde_json::to_string(&json!({
+        "id": turn_id.as_str(),
+        "type": "prompt",
+        "message": prompt,
+    }))
+    .map_err(|_| HarnessError::Protocol("failed to encode pi prompt"))
+}
+
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
 /// Encodes a `pi --mode rpc` immediate mid-turn steer frame.
 pub fn encode_pi_steer(prompt: &str) -> Result<String, HarnessError> {
     serde_json::to_string(&json!({ "type": "steer", "message": prompt }))
@@ -825,6 +845,35 @@ fn parse_pi_frame(
         "agent_settled" => {
             stream.fallback = None;
             Ok(vec![parse_pi_completed(turn_id, &val)])
+        }
+        "response"
+            if val.get("command").and_then(Value::as_str) == Some("prompt")
+                && val.get("success").and_then(Value::as_bool) == Some(false) =>
+        {
+            if let Some(resp_id) = val.get("id").and_then(Value::as_str)
+                && resp_id != turn_id.as_str()
+            {
+                return Ok(Vec::new());
+            }
+            if matches!(val.get("id"), Some(id_val) if !id_val.is_null() && !id_val.is_string()) {
+                return Ok(Vec::new());
+            }
+            stream.fallback = None;
+            let raw_error = val
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("pi rejected prompt");
+            let summary = truncate_utf8_bytes(raw_error, MAX_PI_ERROR_SUMMARY_BYTES).to_owned();
+            Ok(vec![HarnessEvent::TurnCompleted {
+                turn_id: turn_id.clone(),
+                status: TurnCompletionStatus::Failed,
+                summary: Some(summary),
+                error_code: Some(RpcErrorCode::InternalError),
+                quiet: false,
+                duration_ms: 0,
+            }])
         }
         _ => Ok(Vec::new()),
     }
@@ -1153,6 +1202,7 @@ impl Harness for PiHarness {
 }
 
 const MAX_PI_STARTUP_DIAG_BYTES: usize = 4096;
+const MAX_PI_ERROR_SUMMARY_BYTES: usize = 1024;
 
 fn resolve_pi_resume_session_arg(
     cfg: &HarnessSessionConfig,
@@ -1508,7 +1558,7 @@ impl HarnessSession for PiSession {
     }
 
     async fn send_turn(&self, req: TurnRequest) -> Result<(), HarnessError> {
-        let line = encode_pi_prompt(&req.prompt)?;
+        let line = encode_pi_prompt_with_id(&req.turn_id, &req.prompt)?;
         let mut guard = self.stdin.lock().await;
         {
             let mut state = self.turn_state.lock().map_err(|_| HarnessError::Closed)?;

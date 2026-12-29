@@ -84,7 +84,14 @@ pub struct ExportReport {
 
 fn push_decl<T: TS>(out: &mut String, cfg: &Config) {
     let decl = T::decl(cfg);
-    let _ = writeln!(out, "export {decl}\n");
+    out.push_str("export ");
+    for (idx, line) in decl.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(line.trim_end_matches([' ', '\t']));
+    }
+    out.push_str("\n\n");
 }
 
 fn push_domain_and_frame_decls(out: &mut String, cfg: &Config) {

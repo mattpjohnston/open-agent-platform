@@ -26,69 +26,69 @@ export type WorkspaceKind = "local_dir" | "git_worktree" | "container_sandbox" |
 
 export type HarnessKind = "mock" | "claude" | "codex" | "pi" | "acp" | "native";
 
-export type HarnessCapabilities = { 
+export type HarnessCapabilities = {
 /**
  * Whether the harness supports immediate mid-turn steering (`thread.steer` or active `steer` send).
  */
-supports_steer: boolean, 
+supports_steer: boolean,
 /**
  * Whether the harness supports resuming an existing native session ID.
  */
-supports_resume: boolean, 
+supports_resume: boolean,
 /**
  * Whether the harness supports forking an existing native session ID.
  */
-supports_fork: boolean, 
+supports_fork: boolean,
 /**
  * Whether the harness supports host-mediated approval/permission callbacks.
  */
-supports_permission_mediation: boolean, 
+supports_permission_mediation: boolean,
 /**
  * Whether the harness supports read-only `InteractionMode::Plan`.
  */
 supports_plan_mode: boolean, };
 
-export type HarnessDescriptor = { 
+export type HarnessDescriptor = {
 /**
  * Stable harness identifier (for example `"claude"`, `"opencode"`, or custom ACP ID).
  */
-id: string, 
+id: string,
 /**
  * Underlying adapter protocol kind.
  */
-kind: HarnessKind, 
+kind: HarnessKind,
 /**
  * Human-readable display label.
  */
-display_name: string, 
+display_name: string,
 /**
  * Executable name probed on `PATH` (or custom executable path).
  */
-binary_name: string, 
+binary_name: string,
 /**
  * `true` when the harness runtime or CLI binary is available locally.
  */
-available: boolean, 
+available: boolean,
 /**
  * Resolved executable path when detected.
  */
-binary_path?: string, 
+binary_path?: string,
 /**
  * Reported version string when available.
  */
-version?: string, 
+version?: string,
 /**
  * `true` for user-defined ACP descriptors loaded from `harnesses.json`.
  */
-is_custom: boolean, 
+is_custom: boolean,
 /**
  * Optional default model identifier.
  */
-default_model?: string, 
+default_model?: string,
 /**
  * Optional advertised model identifiers.
  */
-models: Array<string>, 
+models: Array<string>,
 /**
  * Declarative orchestration capabilities.
  */
@@ -140,833 +140,833 @@ export type ThreadExportFormat = "markdown" | "json";
 
 export type ForeignSessionFormatWire = "claude" | "codex" | "pi";
 
-export type HealthResponse = { 
+export type HealthResponse = {
 /**
  * Server readiness state.
  */
-status: HealthStatus, 
+status: HealthStatus,
 /**
  * Semver build string of `oap-server`.
  */
-version: string, 
+version: string,
 /**
  * Immutable identifier of the active SQLite event log epoch.
  */
-event_log_id: EventLogId, 
+event_log_id: EventLogId,
 /**
  * Highest committed monotonic event sequence number (`0` when empty).
  */
 latest_seq: number, };
 
-export type Project = { 
+export type Project = {
 /**
  * Unique project identifier.
  */
-id: ProjectId, 
+id: ProjectId,
 /**
  * Display name.
  */
-name: string, 
+name: string,
 /**
  * Host filesystem root path.
  */
-root_path: string, 
+root_path: string,
 /**
  * Default Git branch if detected.
  */
-default_branch?: string, 
+default_branch?: string,
 /**
  * Default trust mode for new workspaces in this project.
  */
-default_trust_mode: TrustMode, 
+default_trust_mode: TrustMode,
 /**
  * Default harness backend for new threads in this project.
  */
-default_harness: HarnessKind, 
+default_harness: HarnessKind,
 /**
  * Optional explicit harness descriptor ID (for example `"opencode"`, `"agy"`, or custom ACP).
  */
-harness_id?: string, 
+harness_id?: string,
 /**
  * Creation timestamp in Unix milliseconds.
  */
-created_at_ms: number, 
+created_at_ms: number,
 /**
  * Last update timestamp in Unix milliseconds.
  */
 updated_at_ms: number, };
 
-export type Workspace = { 
+export type Workspace = {
 /**
  * Unique workspace identifier.
  */
-id: WorkspaceId, 
+id: WorkspaceId,
 /**
  * Owning project identifier.
  */
-project_id: ProjectId, 
+project_id: ProjectId,
 /**
  * Display name.
  */
-name: string, 
+name: string,
 /**
  * Runtime kind (`local_dir`, `git_worktree`, `container_sandbox`, `cloud_orb`).
  */
-kind: WorkspaceKind, 
+kind: WorkspaceKind,
 /**
  * Non-downgradable trust mode matching [`WorkspaceKind::required_trust_mode`].
  */
-trust_mode: TrustMode, 
+trust_mode: TrustMode,
 /**
  * Filesystem path for this workspace.
  */
-path: string, 
+path: string,
 /**
  * Checked-out Git branch if applicable.
  */
-branch?: string, 
+branch?: string,
 /**
  * Base Git ref for diffing and PR creation.
  */
-base_ref?: string, 
+base_ref?: string,
 /**
  * Whether this workspace has been archived.
  */
-archived: boolean, 
+archived: boolean,
 /**
  * Creation timestamp in Unix milliseconds.
  */
-created_at_ms: number, 
+created_at_ms: number,
 /**
  * Last update timestamp in Unix milliseconds.
  */
 updated_at_ms: number, };
 
-export type QueuedTurn = { 
+export type QueuedTurn = {
 /**
  * Unique identifier for this queue item.
  */
-queue_item_id: string, 
+queue_item_id: string,
 /**
  * Prompt text.
  */
-prompt: string, 
+prompt: string,
 /**
  * Intended delivery mode.
  */
-delivery_mode: DeliveryMode, 
+delivery_mode: DeliveryMode,
 /**
  * Optional interaction mode override captured when this prompt was queued.
  */
-interaction_mode?: InteractionMode, 
+interaction_mode?: InteractionMode,
 /**
  * Optional explicit harness kind override when queueing a provider switch without `harness_id`.
  */
-harness?: HarnessKind, 
+harness?: HarnessKind,
 /**
  * Optional explicit harness identifier override captured when this prompt was queued.
  */
-harness_id?: string, 
+harness_id?: string,
 /**
  * Optional explicit model override captured when this prompt was queued.
  */
-model?: string, 
+model?: string,
 /**
  * Current lifecycle state.
  */
-state: QueuedTurnState, 
+state: QueuedTurnState,
 /**
  * Enqueue timestamp in Unix milliseconds.
  */
 created_at_ms: number, };
 
-export type Thread = { 
+export type Thread = {
 /**
  * Unique thread identifier.
  */
-id: ThreadId, 
+id: ThreadId,
 /**
  * Owning project identifier.
  */
-project_id: ProjectId, 
+project_id: ProjectId,
 /**
  * Owning workspace identifier.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Optional parent thread identifier for subagent tasks.
  */
-parent_thread_id?: ThreadId, 
+parent_thread_id?: ThreadId,
 /**
  * Optional group identifier.
  */
-group_id?: string, 
+group_id?: string,
 /**
  * Human-readable title.
  */
-title: string, 
+title: string,
 /**
  * Harness backend executing turns on this thread.
  */
-harness: HarnessKind, 
+harness: HarnessKind,
 /**
  * Optional explicit harness descriptor ID (for example `"opencode"`, `"agy"`, or custom ACP).
  */
-harness_id?: string, 
+harness_id?: string,
 /**
  * Optional persisted native CLI session identifier used for resume continuity.
  */
-native_session_id?: string, 
+native_session_id?: string,
 /**
  * Optional model identifier.
  */
-model?: string, 
+model?: string,
 /**
  * Inherited non-downgradable trust mode.
  */
-trust_mode: TrustMode, 
+trust_mode: TrustMode,
 /**
  * Derived 13-state status.
  */
-status: ThreadStatus, 
+status: ThreadStatus,
 /**
  * Derived sidebar section placement.
  */
-section: ThreadSection, 
+section: ThreadSection,
 /**
  * Current Build/Plan interaction mode.
  */
-interaction_mode: InteractionMode, 
+interaction_mode: InteractionMode,
 /**
  * Current activity verbosity filter.
  */
-activity_verbosity: ActivityVerbosity, 
+activity_verbosity: ActivityVerbosity,
 /**
  * Whether pinned by operator.
  */
-pinned: boolean, 
+pinned: boolean,
 /**
  * Whether settled by operator or inactivity timer.
  */
-settled: boolean, 
+settled: boolean,
 /**
  * Whether archived.
  */
-archived: boolean, 
+archived: boolean,
 /**
  * Whether snoozed.
  */
-snoozed: boolean, 
+snoozed: boolean,
 /**
  * Optional snooze wake deadline in Unix milliseconds.
  */
-snoozed_until_ms?: number, 
+snoozed_until_ms?: number,
 /**
  * Whether freshly woken from snooze.
  */
-woke: boolean, 
+woke: boolean,
 /**
  * Whether at least one approval is currently pending on this thread.
  */
-has_pending_approval: boolean, 
+has_pending_approval: boolean,
 /**
  * Whether a non-quiet completion occurred since last visit.
  */
-has_unseen_completion: boolean, 
+has_unseen_completion: boolean,
 /**
  * Whether a failure occurred since last visit.
  */
-has_unseen_failure: boolean, 
+has_unseen_failure: boolean,
 /**
  * Whether the most recent turn finished quietly.
  */
-latest_turn_quiet: boolean, 
+latest_turn_quiet: boolean,
 /**
  * Identifier of the most recent turn if any.
  */
-latest_turn_id?: TurnId, 
+latest_turn_id?: TurnId,
 /**
  * Total number of turns started on this thread.
  */
-turn_count: number, 
+turn_count: number,
 /**
  * Ordered pending follow-up queue items.
  */
-queue: Array<QueuedTurn>, 
+queue: Array<QueuedTurn>,
 /**
  * Last timestamp when the operator viewed this thread.
  */
-last_visited_at_ms?: number, 
+last_visited_at_ms?: number,
 /**
  * Timestamp of last completed turn.
  */
-last_completed_at_ms?: number, 
+last_completed_at_ms?: number,
 /**
  * Timestamp of last failed turn.
  */
-last_failure_at_ms?: number, 
+last_failure_at_ms?: number,
 /**
  * Thread creation timestamp in Unix milliseconds.
  */
-created_at_ms: number, 
+created_at_ms: number,
 /**
  * Last thread update timestamp in Unix milliseconds.
  */
 updated_at_ms: number, };
 
-export type ApprovalRequest = { 
+export type ApprovalRequest = {
 /**
  * Unique approval identifier.
  */
-id: ApprovalId, 
+id: ApprovalId,
 /**
  * Thread requesting approval.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Associated turn identifier if known.
  */
-turn_id?: TurnId, 
+turn_id?: TurnId,
 /**
  * Approval kind.
  */
-kind: ApprovalKind, 
+kind: ApprovalKind,
 /**
  * Current approval lifecycle status.
  */
-status: ApprovalStatus, 
+status: ApprovalStatus,
 /**
  * Short title displayed in the approval card.
  */
-title: string, 
+title: string,
 /**
  * Concise summary of the requested action.
  */
-summary: string, 
+summary: string,
 /**
  * Redacted command/tool arguments (never raw secrets).
  */
-arguments_redacted?: string, 
+arguments_redacted?: string,
 /**
  * Optional unified patch preview.
  */
-patch_preview?: string, 
+patch_preview?: string,
 /**
  * Optional rule patterns suggested for `allow_always`.
  */
-proposed_always_patterns?: Array<string>, 
+proposed_always_patterns?: Array<string>,
 /**
  * Operator decision once resolved.
  */
-decision?: ApprovalDecision, 
+decision?: ApprovalDecision,
 /**
  * Optional operator feedback attached to the resolution.
  */
-feedback?: string, 
+feedback?: string,
 /**
  * Creation timestamp in Unix milliseconds.
  */
-created_at_ms: number, 
+created_at_ms: number,
 /**
  * Resolution timestamp in Unix milliseconds.
  */
 resolved_at_ms?: number, };
 
-export type DiffHunkSummary = { 
+export type DiffHunkSummary = {
 /**
  * Unified diff hunk header (`@@ -a,b +c,d @@`).
  */
-header: string, 
+header: string,
 /**
  * Starting line in the old file.
  */
-old_start: number, 
+old_start: number,
 /**
  * Line count in the old file.
  */
-old_lines: number, 
+old_lines: number,
 /**
  * Starting line in the new file.
  */
-new_start: number, 
+new_start: number,
 /**
  * Line count in the new file.
  */
 new_lines: number, };
 
-export type DiffFile = { 
+export type DiffFile = {
 /**
  * Current relative path.
  */
-path: string, 
+path: string,
 /**
  * Previous path when renamed.
  */
-old_path?: string, 
+old_path?: string,
 /**
  * File change status.
  */
-status: DiffFileStatus, 
+status: DiffFileStatus,
 /**
  * Inserted line count.
  */
-insertions: number, 
+insertions: number,
 /**
  * Deleted line count.
  */
-deletions: number, 
+deletions: number,
 /**
  * Optional unified patch body.
  */
-patch?: string, 
+patch?: string,
 /**
  * Hunk header summaries.
  */
 hunks: Array<DiffHunkSummary>, };
 
-export type DomainEvent = { "kind": "project.registered", 
+export type DomainEvent = { "kind": "project.registered",
 /**
  * Registered project entity.
  */
-project: Project, } | { "kind": "workspace.created", 
+project: Project, } | { "kind": "workspace.created",
 /**
  * Created workspace entity.
  */
-workspace: Workspace, } | { "kind": "workspace.updated", 
+workspace: Workspace, } | { "kind": "workspace.updated",
 /**
  * Updated workspace entity.
  */
-workspace: Workspace, } | { "kind": "thread.created", 
+workspace: Workspace, } | { "kind": "thread.created",
 /**
  * Created thread projection.
  */
-thread: Thread, } | { "kind": "thread.updated", 
+thread: Thread, } | { "kind": "thread.updated",
 /**
  * Updated thread projection.
  */
-thread: Thread, } | { "kind": "turn.started", 
+thread: Thread, } | { "kind": "turn.started",
 /**
  * Owning thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Turn identifier.
  */
-turn_id: TurnId, 
+turn_id: TurnId,
 /**
  * Prompt submitted to the harness.
  */
-prompt: string, 
+prompt: string,
 /**
  * Delivery mode used.
  */
-delivery_mode: DeliveryMode, 
+delivery_mode: DeliveryMode,
 /**
  * Interaction mode (`build` or `plan`).
  */
-interaction_mode: InteractionMode, 
+interaction_mode: InteractionMode,
 /**
  * Harness backend.
  */
-harness: HarnessKind, 
+harness: HarnessKind,
 /**
  * Optional model override.
  */
-model?: string, 
+model?: string,
 /**
  * Start timestamp in Unix milliseconds.
  */
-started_at_ms: number, } | { "kind": "turn.delta", 
+started_at_ms: number, } | { "kind": "turn.delta",
 /**
  * Owning thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Turn identifier.
  */
-turn_id: TurnId, 
+turn_id: TurnId,
 /**
  * Transcript item identifier.
  */
-item_id: string, 
+item_id: string,
 /**
  * Output channel (`text` or `reasoning`).
  */
-channel: TurnDeltaChannel, 
+channel: TurnDeltaChannel,
 /**
  * Incremental UTF-8 text chunk.
  */
-delta: string, } | { "kind": "turn.message", 
+delta: string, } | { "kind": "turn.message",
 /**
  * Owning thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Turn identifier.
  */
-turn_id: TurnId, 
+turn_id: TurnId,
 /**
  * Transcript item identifier.
  */
-item_id: string, 
+item_id: string,
 /**
  * Speaker role.
  */
-role: MessageRole, 
+role: MessageRole,
 /**
  * Message text content.
  */
-content: string, 
+content: string,
 /**
  * Creation timestamp in Unix milliseconds.
  */
-created_at_ms: number, } | { "kind": "tool.started", 
+created_at_ms: number, } | { "kind": "tool.started",
 /**
  * Owning thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Turn identifier.
  */
-turn_id: TurnId, 
+turn_id: TurnId,
 /**
  * Transcript item identifier.
  */
-item_id: string, 
+item_id: string,
 /**
  * Tool name.
  */
-tool_name: string, 
+tool_name: string,
 /**
  * Human-readable activity summary.
  */
-summary: string, 
+summary: string,
 /**
  * Optional redacted arguments preview.
  */
-arguments_redacted?: string, 
+arguments_redacted?: string,
 /**
  * Start timestamp in Unix milliseconds.
  */
-started_at_ms: number, } | { "kind": "tool.completed", 
+started_at_ms: number, } | { "kind": "tool.completed",
 /**
  * Owning thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Turn identifier.
  */
-turn_id: TurnId, 
+turn_id: TurnId,
 /**
  * Transcript item identifier.
  */
-item_id: string, 
+item_id: string,
 /**
  * Tool name.
  */
-tool_name: string, 
+tool_name: string,
 /**
  * Tool outcome.
  */
-status: ToolStatus, 
+status: ToolStatus,
 /**
  * Human-readable summary.
  */
-summary: string, 
+summary: string,
 /**
  * Optional redacted output preview.
  */
-output_preview?: string, 
+output_preview?: string,
 /**
  * Execution duration in milliseconds.
  */
-duration_ms: number, 
+duration_ms: number,
 /**
  * Completion timestamp in Unix milliseconds.
  */
-completed_at_ms: number, } | { "kind": "turn.queued", 
+completed_at_ms: number, } | { "kind": "turn.queued",
 /**
  * Owning thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Queue item identifier.
  */
-queue_item_id: string, 
+queue_item_id: string,
 /**
  * Queued prompt text.
  */
-prompt: string, 
+prompt: string,
 /**
  * Delivery mode.
  */
-delivery_mode: DeliveryMode, 
+delivery_mode: DeliveryMode,
 /**
  * Zero-based queue position.
  */
-position: number, 
+position: number,
 /**
  * Creation timestamp in Unix milliseconds.
  */
-created_at_ms: number, } | { "kind": "turn.queue_updated", 
+created_at_ms: number, } | { "kind": "turn.queue_updated",
 /**
  * Owning thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Full updated queue.
  */
-queue: Array<QueuedTurn>, } | { "kind": "turn.completed", 
+queue: Array<QueuedTurn>, } | { "kind": "turn.completed",
 /**
  * Owning thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Turn identifier.
  */
-turn_id: TurnId, 
+turn_id: TurnId,
 /**
  * Terminal turn status.
  */
-status: TurnCompletionStatus, 
+status: TurnCompletionStatus,
 /**
  * Optional short summary.
  */
-summary?: string, 
+summary?: string,
 /**
  * Optional structured RPC error code.
  */
-error_code?: RpcErrorCode, 
+error_code?: RpcErrorCode,
 /**
  * Whether completion should remain visually quiet.
  */
-quiet: boolean, 
+quiet: boolean,
 /**
  * Total execution duration in milliseconds.
  */
-duration_ms: number, 
+duration_ms: number,
 /**
  * Completion timestamp in Unix milliseconds.
  */
-completed_at_ms: number, } | { "kind": "approval.requested", 
+completed_at_ms: number, } | { "kind": "approval.requested",
 /**
  * Approval request entity.
  */
-approval: ApprovalRequest, } | { "kind": "approval.resolved", 
+approval: ApprovalRequest, } | { "kind": "approval.resolved",
 /**
  * Resolved approval identifier.
  */
-approval_id: ApprovalId, 
+approval_id: ApprovalId,
 /**
  * Owning thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Optional turn identifier.
  */
-turn_id?: TurnId, 
+turn_id?: TurnId,
 /**
  * Operator decision.
  */
-decision: ApprovalDecision, 
+decision: ApprovalDecision,
 /**
  * Optional operator feedback.
  */
-feedback?: string, 
+feedback?: string,
 /**
  * Optional actor label.
  */
-resolved_by?: string, 
+resolved_by?: string,
 /**
  * Resolution timestamp in Unix milliseconds.
  */
-resolved_at_ms: number, } | { "kind": "checkpoint.captured", 
+resolved_at_ms: number, } | { "kind": "checkpoint.captured",
 /**
  * Owning thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Turn identifier.
  */
-turn_id: TurnId, 
+turn_id: TurnId,
 /**
  * Hidden Git checkpoint ref name.
  */
-git_ref: string, 
+git_ref: string,
 /**
  * SHA-256 hex digest of the turn diff.
  */
-diff_sha256: string, 
+diff_sha256: string,
 /**
  * Changed file count.
  */
-files_changed: number, 
+files_changed: number,
 /**
  * Total inserted lines.
  */
-insertions: number, 
+insertions: number,
 /**
  * Total deleted lines.
  */
-deletions: number, 
+deletions: number,
 /**
  * Paths excluded as upstream base drift.
  */
-excluded_base_drift_files: Array<string>, 
+excluded_base_drift_files: Array<string>,
 /**
  * Present and `true` when checkpoint capture was intentionally skipped for a non-Git workspace.
  */
-skipped_non_git?: boolean, 
+skipped_non_git?: boolean,
 /**
  * Capture timestamp in Unix milliseconds.
  */
-captured_at_ms: number, } | { "kind": "checkpoint.failed", 
+captured_at_ms: number, } | { "kind": "checkpoint.failed",
 /**
  * Owning thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Turn identifier whose checkpoint failed.
  */
-turn_id: TurnId, 
+turn_id: TurnId,
 /**
  * Machine-readable error code.
  */
-error_code: RpcErrorCode, 
+error_code: RpcErrorCode,
 /**
  * Value-free failure summary.
  */
-message: string, 
+message: string,
 /**
  * Failure timestamp in Unix milliseconds.
  */
-failed_at_ms: number, } | { "kind": "context_edit.appended", 
+failed_at_ms: number, } | { "kind": "context_edit.appended",
 /**
  * Owning thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Unique edit identifier.
  */
-edit_id: string, 
+edit_id: string,
 /**
  * Target transcript item identifier.
  */
-target_item_id: string, 
+target_item_id: string,
 /**
  * Edit operation (`omit` or `replace`).
  */
-op: ContextEditOp, 
+op: ContextEditOp,
 /**
  * Optional replacement text.
  */
-replacement_text?: string, 
+replacement_text?: string,
 /**
  * Creation timestamp in Unix milliseconds.
  */
-created_at_ms: number, } | { "kind": "security.redacted", 
+created_at_ms: number, } | { "kind": "security.redacted",
 /**
  * Owning thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Optional turn identifier.
  */
-turn_id?: TurnId, 
+turn_id?: TurnId,
 /**
  * Machine-readable redaction reason code.
  */
-reason_code: string, 
+reason_code: string,
 /**
  * Value-free summary.
  */
-detail_summary: string, 
+detail_summary: string,
 /**
  * Occurrence timestamp in Unix milliseconds.
  */
-occurred_at_ms: number, } | { "kind": "security.blocked", 
+occurred_at_ms: number, } | { "kind": "security.blocked",
 /**
  * Owning thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Optional turn identifier.
  */
-turn_id?: TurnId, 
+turn_id?: TurnId,
 /**
  * Machine-readable block reason code.
  */
-reason_code: string, 
+reason_code: string,
 /**
  * Value-free summary.
  */
-detail_summary: string, 
+detail_summary: string,
 /**
  * Occurrence timestamp in Unix milliseconds.
  */
-occurred_at_ms: number, } | { "kind": "git.committed", 
+occurred_at_ms: number, } | { "kind": "git.committed",
 /**
  * Optional associated thread identifier.
  */
-thread_id?: ThreadId, 
+thread_id?: ThreadId,
 /**
  * Workspace identifier.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Resulting Git commit SHA.
  */
-commit_sha: string, 
+commit_sha: string,
 /**
  * Branch name.
  */
-branch: string, 
+branch: string,
 /**
  * Commit subject summary.
  */
-summary: string, 
+summary: string,
 /**
  * Commit timestamp in Unix milliseconds.
  */
-committed_at_ms: number, } | { "kind": "git.pr_opened", 
+committed_at_ms: number, } | { "kind": "git.pr_opened",
 /**
  * Optional associated thread identifier.
  */
-thread_id?: ThreadId, 
+thread_id?: ThreadId,
 /**
  * Workspace identifier.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Pull request number.
  */
-pr_number: number, 
+pr_number: number,
 /**
  * Pull request URL.
  */
-pr_url: string, 
+pr_url: string,
 /**
  * Head branch name.
  */
-branch: string, 
+branch: string,
 /**
  * Base target branch name.
  */
-base_branch: string, 
+base_branch: string,
 /**
  * Creation timestamp in Unix milliseconds.
  */
 opened_at_ms: number, };
 
-export type EventEnvelope = { 
+export type EventEnvelope = {
 /**
  * Strictly monotonic event sequence number within `event_log_id`.
  */
-seq: number, 
+seq: number,
 /**
  * Immutable identifier of the event log epoch.
  */
-event_log_id: EventLogId, 
+event_log_id: EventLogId,
 /**
  * Committed domain event payload.
  */
@@ -976,68 +976,68 @@ export type SequencedEvent = EventEnvelope;
 
 export type PtyErrorOp = "input" | "resize" | "stream";
 
-export type PtyOutputFrame = { 
+export type PtyOutputFrame = {
 /**
  * Interactive PTY session identifier.
  */
-pty_id: PtyId, 
+pty_id: PtyId,
 /**
  * Strictly monotonic per-PTY output chunk sequence number used to deduplicate
  * scrollback replay against live streaming chunks (`seq <= scrollback_seq` dropped).
  */
-seq: number, 
+seq: number,
 /**
  * Raw UTF-8 terminal output bytes.
  */
-data: string, 
+data: string,
 /**
  * Present and `true` once the PTY session exits.
  */
-closed?: boolean, 
+closed?: boolean,
 /**
  * Process exit code once closed, if available.
  */
 exit_code?: number, };
 
-export type CommandOutputFrame = { 
+export type CommandOutputFrame = {
 /**
  * Owning thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Owning turn identifier.
  */
-turn_id: TurnId, 
+turn_id: TurnId,
 /**
  * Output stream (`stdout` or `stderr`).
  */
-stream: CommandOutputStream, 
+stream: CommandOutputStream,
 /**
  * UTF-8 output chunk.
  */
 data: string, };
 
-export type TurnDeltaFrame = { 
+export type TurnDeltaFrame = {
 /**
  * Owning thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Owning turn identifier.
  */
-turn_id: TurnId, 
+turn_id: TurnId,
 /**
  * Transcript item identifier.
  */
-item_id: string, 
+item_id: string,
 /**
  * Output channel (`text` or `reasoning`).
  */
-channel: TurnDeltaChannel, 
+channel: TurnDeltaChannel,
 /**
  * Incremental UTF-8 text chunk.
  */
-delta: string, 
+delta: string,
 /**
  * Wall-clock emission timestamp in Unix milliseconds.
  */
@@ -1045,137 +1045,137 @@ created_at_ms: number, };
 
 export type RpcMethod = "system.health" | "project.register" | "project.list" | "workspace.create" | "thread.create" | "thread.list" | "thread.get" | "thread.send" | "thread.steer" | "thread.queue" | "thread.interrupt" | "thread.set_triage" | "thread.retry_checkpoint" | "thread.fork" | "thread.revert" | "thread.export" | "approval.resolve" | "pty.open" | "pty.close" | "pty.attach" | "pty.list" | "diff.get" | "git.commit" | "git.open_pr" | "session.find" | "session.read" | "guidance.inspect" | "git.restack" | "session.import" | "session.attach" | "git.list_commits" | "session.handoff_draft" | "harness.list" | "workspace.trust_status" | "workspace.grant_trust";
 
-export type ClientFrame = { "type": "rpc", 
+export type ClientFrame = { "type": "rpc",
 /**
  * Client-unique request correlation identifier.
  */
-id: string, 
+id: string,
 /**
  * Target RPC method.
  */
-method: RpcMethod, 
+method: RpcMethod,
 /**
  * Method-specific JSON parameters object.
  */
-params: unknown, } | { "type": "subscribe", 
+params: unknown, } | { "type": "subscribe",
 /**
  * Last contiguously applied sequence number.
  */
-last_seq?: number, 
+last_seq?: number,
 /**
  * Event log epoch paired with `last_seq`.
  */
-event_log_id?: EventLogId, 
+event_log_id?: EventLogId,
 /**
  * Optional thread scope for detailed streaming (`turn.delta`, `command_output`).
  */
-thread_id?: ThreadId, } | { "type": "unsubscribe", 
+thread_id?: ThreadId, } | { "type": "unsubscribe",
 /**
  * Optional thread scope to detach.
  */
-thread_id?: ThreadId, } | { "type": "pty_input", 
+thread_id?: ThreadId, } | { "type": "pty_input",
 /**
  * Target PTY session identifier.
  */
-pty_id: PtyId, 
+pty_id: PtyId,
 /**
  * Raw terminal input string.
  */
-data: string, } | { "type": "pty_resize", 
+data: string, } | { "type": "pty_resize",
 /**
  * Target PTY session identifier.
  */
-pty_id: PtyId, 
+pty_id: PtyId,
 /**
  * Terminal width in columns (`1..=1000`).
  */
-cols: number, 
+cols: number,
 /**
  * Terminal height in rows (`1..=1000`).
  */
-rows: number, } | { "type": "ping", 
+rows: number, } | { "type": "ping",
 /**
  * Client timestamp in Unix milliseconds.
  */
 ts_ms: number, };
 
-export type ServerFrame = { "type": "connected", 
+export type ServerFrame = { "type": "connected",
 /**
  * Semver build string of `oap-server`.
  */
-version: string, 
+version: string,
 /**
  * Immutable identifier of the active SQLite event log epoch.
  */
-event_log_id: EventLogId, 
+event_log_id: EventLogId,
 /**
  * Highest committed monotonic sequence number.
  */
-latest_seq: number, 
+latest_seq: number,
 /**
  * Current server wall-clock time in Unix milliseconds.
  */
-server_time_ms: number, } | { "type": "rpc_result", 
+server_time_ms: number, } | { "type": "rpc_result",
 /**
  * Request correlation identifier.
  */
-id: string, 
+id: string,
 /**
  * Method-specific JSON result payload.
  */
-result: unknown, } | { "type": "rpc_error", 
+result: unknown, } | { "type": "rpc_error",
 /**
  * Request correlation identifier.
  */
-id: string, 
+id: string,
 /**
  * Canonical machine-readable error code.
  */
-code: RpcErrorCode, 
+code: RpcErrorCode,
 /**
  * Human-readable, value-free error summary.
  */
-message: string, } | { "type": "snapshot", 
+message: string, } | { "type": "snapshot",
 /**
  * Immutable event log epoch identifier.
  */
-event_log_id: EventLogId, 
+event_log_id: EventLogId,
 /**
  * Sequence number represented by this snapshot.
  */
-latest_seq: number, 
+latest_seq: number,
 /**
  * Registered projects.
  */
-projects: Array<Project>, 
+projects: Array<Project>,
 /**
  * Materialized workspaces.
  */
-workspaces: Array<Workspace>, 
+workspaces: Array<Workspace>,
 /**
  * Materialized threads.
  */
-threads: Array<Thread>, 
+threads: Array<Thread>,
 /**
  * Pending and recent approval requests.
  */
-approvals: Array<ApprovalRequest>, } | { "type": "event" } & EventEnvelope | { "type": "pty_output" } & PtyOutputFrame | { "type": "pty_error", 
+approvals: Array<ApprovalRequest>, } | { "type": "event" } & EventEnvelope | { "type": "pty_output" } & PtyOutputFrame | { "type": "pty_error",
 /**
  * Interactive PTY session identifier.
  */
-pty_id: PtyId, 
+pty_id: PtyId,
 /**
  * PTY operation that failed (`input`, `resize`, or `stream`).
  */
-operation: PtyErrorOp, 
+operation: PtyErrorOp,
 /**
  * Canonical machine-readable error code.
  */
-code: RpcErrorCode, 
+code: RpcErrorCode,
 /**
  * Human-readable, value-free error summary.
  */
-message: string, } | { "type": "command_output" } & CommandOutputFrame | { "type": "turn_delta" } & TurnDeltaFrame | { "type": "pong", 
+message: string, } | { "type": "command_output" } & CommandOutputFrame | { "type": "turn_delta" } & TurnDeltaFrame | { "type": "pong",
 /**
  * Echoed timestamp in Unix milliseconds.
  */
@@ -1183,63 +1183,63 @@ ts_ms: number, };
 
 export type SystemHealthParams = Record<symbol, never>;
 
-export type SystemHealthResult = { 
+export type SystemHealthResult = {
 /**
  * Server readiness state.
  */
-status: HealthStatus, 
+status: HealthStatus,
 /**
  * Semver build string.
  */
-version: string, 
+version: string,
 /**
  * Active event log epoch identifier.
  */
-event_log_id: EventLogId, 
+event_log_id: EventLogId,
 /**
  * Highest committed monotonic sequence number.
  */
-latest_seq: number, 
+latest_seq: number,
 /**
  * Server wall-clock time in Unix milliseconds.
  */
 server_time_ms: number, };
 
-export type ProjectRegisterParams = { 
+export type ProjectRegisterParams = {
 /**
  * Durable client idempotency key.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Local host directory path.
  */
-root_path: string, 
+root_path: string,
 /**
  * Optional project display name.
  */
-name?: string, 
+name?: string,
 /**
  * Optional default trust mode.
  */
-default_trust_mode?: TrustMode, 
+default_trust_mode?: TrustMode,
 /**
  * Optional default harness backend.
  */
-default_harness?: HarnessKind, 
+default_harness?: HarnessKind,
 /**
  * Optional explicit default harness descriptor ID.
  */
 harness_id?: string, };
 
-export type ProjectRegisterResult = { 
+export type ProjectRegisterResult = {
 /**
  * Registered project projection.
  */
-project: Project, 
+project: Project,
 /**
  * Default `local_dir` workspace projection.
  */
-default_workspace: Workspace, 
+default_workspace: Workspace,
 /**
  * Whether this root path had already been registered.
  */
@@ -1247,239 +1247,239 @@ already_registered: boolean, };
 
 export type ProjectListParams = Record<symbol, never>;
 
-export type ProjectListResult = { 
+export type ProjectListResult = {
 /**
  * All registered projects.
  */
-projects: Array<Project>, 
+projects: Array<Project>,
 /**
  * All workspaces across registered projects.
  */
 workspaces: Array<Workspace>, };
 
-export type WorkspaceCreateParams = { 
+export type WorkspaceCreateParams = {
 /**
  * Durable client idempotency key.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Owning project identifier.
  */
-project_id: ProjectId, 
+project_id: ProjectId,
 /**
  * Workspace runtime kind.
  */
-kind: WorkspaceKind, 
+kind: WorkspaceKind,
 /**
  * Optional workspace display name.
  */
-name?: string, 
+name?: string,
 /**
  * Optional Git branch name.
  */
-branch?: string, 
+branch?: string,
 /**
  * Optional Git base ref.
  */
-base_ref?: string, 
+base_ref?: string,
 /**
  * Optional explicit trust mode (validated against `kind`).
  */
 trust_mode?: TrustMode, };
 
-export type WorkspaceCreateResult = { 
+export type WorkspaceCreateResult = {
 /**
  * Created workspace projection.
  */
 workspace: Workspace, };
 
-export type ThreadCreateParams = { 
+export type ThreadCreateParams = {
 /**
  * Durable client idempotency key.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Owning workspace identifier.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Optional thread title.
  */
-title?: string, 
+title?: string,
 /**
  * Optional harness backend override.
  */
-harness?: HarnessKind, 
+harness?: HarnessKind,
 /**
  * Optional explicit harness descriptor ID.
  */
-harness_id?: string, 
+harness_id?: string,
 /**
  * Optional model identifier.
  */
-model?: string, 
+model?: string,
 /**
  * Optional interaction mode (`build` / `plan`).
  */
-interaction_mode?: InteractionMode, 
+interaction_mode?: InteractionMode,
 /**
  * Optional activity verbosity filter.
  */
-activity_verbosity?: ActivityVerbosity, 
+activity_verbosity?: ActivityVerbosity,
 /**
  * Optional parent thread identifier for subagents.
  */
-parent_thread_id?: ThreadId, 
+parent_thread_id?: ThreadId,
 /**
  * Optional group identifier.
  */
-group_id?: string, 
+group_id?: string,
 /**
  * Optional initial prompt to launch immediately.
  */
 initial_prompt?: string, };
 
-export type ThreadCreateResult = { 
+export type ThreadCreateResult = {
 /**
  * Created thread projection.
  */
-thread: Thread, 
+thread: Thread,
 /**
  * Started initial turn identifier if `initial_prompt` was supplied.
  */
 turn_id?: TurnId, };
 
-export type ThreadListParams = { 
+export type ThreadListParams = {
 /**
  * Optional project filter.
  */
-project_id?: ProjectId, 
+project_id?: ProjectId,
 /**
  * Optional workspace filter.
  */
-workspace_id?: WorkspaceId, 
+workspace_id?: WorkspaceId,
 /**
  * Whether to include archived threads.
  */
-include_archived?: boolean, 
+include_archived?: boolean,
 /**
  * Maximum number of threads returned.
  */
 limit?: number, };
 
-export type ThreadListResult = { 
+export type ThreadListResult = {
 /**
  * Active event log epoch identifier.
  */
-event_log_id: EventLogId, 
+event_log_id: EventLogId,
 /**
  * Highest committed sequence number.
  */
-latest_seq: number, 
+latest_seq: number,
 /**
  * Matching thread projections.
  */
 threads: Array<Thread>, };
 
-export type ThreadGetParams = { 
+export type ThreadGetParams = {
 /**
  * Target thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Optional cursor to return events strictly after this sequence number (ascending page).
  */
-after_seq?: number, 
+after_seq?: number,
 /**
  * Optional cursor to return older events strictly before this sequence number (backward page).
  */
-before_seq?: number, 
+before_seq?: number,
 /**
  * When `true` (or when both `after_seq` and `before_seq` are omitted), fetches the newest
  * tail page returned in ascending `seq` order.
  */
-tail?: boolean, 
+tail?: boolean,
 /**
  * Optional maximum number of events returned.
  */
 limit?: number, };
 
-export type ThreadGetResult = { 
+export type ThreadGetResult = {
 /**
  * Active event log epoch identifier.
  */
-event_log_id: EventLogId, 
+event_log_id: EventLogId,
 /**
  * Highest committed sequence number.
  */
-latest_seq: number, 
+latest_seq: number,
 /**
  * Requested thread projection.
  */
-thread: Thread, 
+thread: Thread,
 /**
  * Owning workspace projection.
  */
-workspace: Workspace, 
+workspace: Workspace,
 /**
  * Owning project projection.
  */
-project: Project, 
+project: Project,
 /**
  * Approvals associated with this thread.
  */
-approvals: Array<ApprovalRequest>, 
+approvals: Array<ApprovalRequest>,
 /**
  * Bounded page of sequenced events (always ordered ascending by `seq`).
  */
-events: Array<EventEnvelope>, 
+events: Array<EventEnvelope>,
 /**
  * Lowest `seq` present in `events` (pass as `before_seq` to paginate older history).
  */
-oldest_seq?: number, 
+oldest_seq?: number,
 /**
  * Highest `seq` present in `events` (pass as `after_seq` to paginate newer history).
  */
-newest_seq?: number, 
+newest_seq?: number,
 /**
  * True when additional events exist beyond this page in the queried direction
  * (older events for tail/`before_seq` queries; newer events for `after_seq` queries).
  */
 has_more: boolean, };
 
-export type ThreadSendParams = { 
+export type ThreadSendParams = {
 /**
  * Durable client idempotency key.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Target thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Operator prompt text.
  */
-prompt: string, 
+prompt: string,
 /**
  * Optional delivery mode (`steer` default when a turn is active).
  */
-delivery_mode?: DeliveryMode, 
+delivery_mode?: DeliveryMode,
 /**
  * Optional interaction mode override.
  */
-interaction_mode?: InteractionMode, 
+interaction_mode?: InteractionMode,
 /**
  * Optional harness override.
  */
-harness?: HarnessKind, 
+harness?: HarnessKind,
 /**
  * Optional explicit harness descriptor ID.
  */
-harness_id?: string, 
+harness_id?: string,
 /**
  * Optional model override.
  */
-model?: string, 
+model?: string,
 /**
  * Reserved for Phase 2 durable diff review comment references.
  *
@@ -1489,1139 +1489,1139 @@ model?: string,
  */
 review_comment_ids?: Array<string>, };
 
-export type ThreadSendResult = { 
+export type ThreadSendResult = {
 /**
  * Target thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Started turn identifier if `disposition == Started`.
  */
-turn_id?: TurnId, 
+turn_id?: TurnId,
 /**
  * Enqueued item identifier if `disposition == Queued`.
  */
-queue_item_id?: string, 
+queue_item_id?: string,
 /**
  * Accepted disposition.
  */
 disposition: ThreadSendDisposition, };
 
-export type ThreadSteerParams = { 
+export type ThreadSteerParams = {
 /**
  * Durable client idempotency key.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Target thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Immediate steering instruction.
  */
-prompt: string, 
+prompt: string,
 /**
  * Optional queued item promoted into this steer.
  */
 queue_item_id?: string, };
 
-export type ThreadSteerResult = { 
+export type ThreadSteerResult = {
 /**
  * Target thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * True if steering was accepted.
  */
-accepted: boolean, 
+accepted: boolean,
 /**
  * Queue item promoted if specified.
  */
 promoted_queue_item_id?: string, };
 
-export type ThreadQueueParams = { 
+export type ThreadQueueParams = {
 /**
  * Durable client idempotency key.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Target thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Queue operation (`enqueue`, `edit`, `remove`, `reorder`).
  */
-op: QueueOp, 
+op: QueueOp,
 /**
  * Prompt text for `enqueue` or `edit`.
  */
-prompt?: string, 
+prompt?: string,
 /**
  * Target queue item identifier for `edit`, `remove`, or `reorder`.
  */
-queue_item_id?: string, 
+queue_item_id?: string,
 /**
  * Destination zero-based index for `reorder`.
  */
 target_index?: number, };
 
-export type ThreadQueueResult = { 
+export type ThreadQueueResult = {
 /**
  * Target thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Full updated queue.
  */
 queue: Array<QueuedTurn>, };
 
-export type ThreadInterruptParams = { 
+export type ThreadInterruptParams = {
 /**
  * Durable client idempotency key.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Target thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Optional operator reason.
  */
 reason?: string, };
 
-export type ThreadInterruptResult = { 
+export type ThreadInterruptResult = {
 /**
  * Target thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Interrupted turn identifier if one was active.
  */
-interrupted_turn_id?: TurnId, 
+interrupted_turn_id?: TurnId,
 /**
  * True if an active turn interrupt was scheduled.
  */
 accepted: boolean, };
 
-export type ThreadSetTriageParams = { 
+export type ThreadSetTriageParams = {
 /**
  * Durable client idempotency key.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Target thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Optional pinned flag update.
  */
-pinned?: boolean, 
+pinned?: boolean,
 /**
  * Optional settled flag update.
  */
-settled?: boolean, 
+settled?: boolean,
 /**
  * Optional archived flag update.
  */
-archived?: boolean, 
+archived?: boolean,
 /**
  * Optional snoozed flag update (`false` clears `snoozed_until_ms`).
  */
-snoozed?: boolean, 
+snoozed?: boolean,
 /**
  * Optional snooze wake deadline in Unix milliseconds.
  */
-snoozed_until_ms?: number, 
+snoozed_until_ms?: number,
 /**
  * When `true`, marks the thread visited at server time, clearing unseen badges.
  */
-mark_visited?: boolean, 
+mark_visited?: boolean,
 /**
  * Optional interaction mode update.
  */
-interaction_mode?: InteractionMode, 
+interaction_mode?: InteractionMode,
 /**
  * Optional activity verbosity update.
  */
-activity_verbosity?: ActivityVerbosity, 
+activity_verbosity?: ActivityVerbosity,
 /**
  * Optional title update.
  */
 title?: string, };
 
-export type ThreadSetTriageResult = { 
+export type ThreadSetTriageResult = {
 /**
  * Updated thread projection.
  */
 thread: Thread, };
 
-export type ThreadRetryCheckpointParams = { 
+export type ThreadRetryCheckpointParams = {
 /**
  * Durable client idempotency key.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Target thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Optional turn identifier (defaults to `thread.latest_turn_id` when omitted).
  */
 turn_id?: TurnId, };
 
-export type ThreadRetryCheckpointResult = { 
+export type ThreadRetryCheckpointResult = {
 /**
  * Target thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Turn identifier whose checkpoint capture was re-enqueued.
  */
-turn_id: TurnId, 
+turn_id: TurnId,
 /**
  * Updated thread projection.
  */
 thread: Thread, };
 
-export type ThreadForkParams = { 
+export type ThreadForkParams = {
 /**
  * Durable client idempotency key.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Source thread identifier to fork from.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Optional turn identifier in the source thread marking the fork point.
  */
-at_turn_id?: TurnId, 
+at_turn_id?: TurnId,
 /**
  * Optional custom title for the forked thread.
  */
 title?: string, };
 
-export type ThreadForkResult = { 
+export type ThreadForkResult = {
 /**
  * Newly created forked thread projection (`parent_thread_id == Some(source_thread_id)`).
  */
-thread: Thread, 
+thread: Thread,
 /**
  * Source thread identifier that was forked.
  */
-source_thread_id: ThreadId, 
+source_thread_id: ThreadId,
 /**
  * Branch-point turn identifier if specified.
  */
 at_turn_id?: TurnId, };
 
-export type ThreadRevertParams = { 
+export type ThreadRevertParams = {
 /**
  * Durable client idempotency key.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Target thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Target turn identifier within `thread_id` to revert to.
  */
-target_turn_id: TurnId, 
+target_turn_id: TurnId,
 /**
  * When `true`, restores tracked/authored files from `refs/oap/checkpoints/<thread>/<turn>`
  * while strictly preserving `.gitignore`d files; when `false`, performs a chat-only revert.
  */
 restore_files: boolean, };
 
-export type ThreadRevertResult = { 
+export type ThreadRevertResult = {
 /**
  * Updated thread projection.
  */
-thread: Thread, 
+thread: Thread,
 /**
  * Target turn identifier reverted to.
  */
-target_turn_id: TurnId, 
+target_turn_id: TurnId,
 /**
  * Whether workspace files were restored from the hidden checkpoint ref.
  */
-restore_files: boolean, 
+restore_files: boolean,
 /**
  * Hidden checkpoint Git ref restored from when `restore_files == true`.
  */
-checkpoint_ref?: string, 
+checkpoint_ref?: string,
 /**
  * Relative file paths restored when `restore_files == true`.
  */
 restored_files: Array<string>, };
 
-export type ThreadExportParams = { 
+export type ThreadExportParams = {
 /**
  * Target thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Export format (`"markdown"` or `"json"`).
  */
 format: ThreadExportFormat, };
 
-export type ThreadExportResult = { 
+export type ThreadExportResult = {
 /**
  * Exported thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Export format used.
  */
-format: ThreadExportFormat, 
+format: ThreadExportFormat,
 /**
  * Secret-scrubbed export payload (`markdown` or serialized `json`).
  */
 content: string, };
 
-export type ApprovalResolveParams = { 
+export type ApprovalResolveParams = {
 /**
  * Durable client idempotency key.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Pending approval identifier.
  */
-approval_id: ApprovalId, 
+approval_id: ApprovalId,
 /**
  * Operator decision (`allow_once`, `allow_always`, `reject`).
  */
-decision: ApprovalDecision, 
+decision: ApprovalDecision,
 /**
  * Optional operator feedback.
  */
-feedback?: string, 
+feedback?: string,
 /**
  * Optional allow-always rule patterns.
  */
 rule_patterns?: Array<string>, };
 
-export type ApprovalResolveResult = { 
+export type ApprovalResolveResult = {
 /**
  * Resolved approval record.
  */
 approval: ApprovalRequest, };
 
-export type PtyOpenParams = { 
+export type PtyOpenParams = {
 /**
  * Client idempotency key deduplicated in `PtyManager`.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Workspace directory to bind the PTY working directory.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Optional associated thread identifier.
  */
-thread_id?: ThreadId, 
+thread_id?: ThreadId,
 /**
  * Initial terminal columns (`1..=1000`).
  */
-cols: number, 
+cols: number,
 /**
  * Initial terminal rows (`1..=1000`).
  */
-rows: number, 
+rows: number,
 /**
  * Optional shell executable override.
  */
-shell?: string, 
+shell?: string,
 /**
  * Optional thread whose native CLI session should be opened safely by the server.
  */
-attach_thread_id?: ThreadId, 
+attach_thread_id?: ThreadId,
 /**
  * When attaching a thread, resume its persisted `native_session_id` (defaults to `true`).
  */
 resume_native_session?: boolean, };
 
-export type PtyOpenResult = { 
+export type PtyOpenResult = {
 /**
  * Allocated PTY session identifier.
  */
-pty_id: PtyId, 
+pty_id: PtyId,
 /**
  * Bound workspace identifier.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Optional associated thread identifier.
  */
-thread_id?: ThreadId, 
+thread_id?: ThreadId,
 /**
  * Discriminator separating operator shell PTYs from thread-attached agent PTYs.
  */
-purpose: PtyPurpose, 
+purpose: PtyPurpose,
 /**
  * Active terminal columns.
  */
-cols: number, 
+cols: number,
 /**
  * Active terminal rows.
  */
-rows: number, 
+rows: number,
 /**
  * Highest per-PTY output chunk sequence number captured at open time (`0` before output).
  */
-scrollback_seq: number, 
+scrollback_seq: number,
 /**
  * Bounded UTF-8 scrollback captured so far (populated on idempotent `pty.open` replay).
  */
-scrollback?: string, 
+scrollback?: string,
 /**
  * Present when reporting current closure state (for example on idempotent `pty.open` replay).
  */
-closed?: boolean, 
+closed?: boolean,
 /**
  * Process exit code once closed, if available.
  */
 exit_code?: number, };
 
-export type PtyCloseParams = { 
+export type PtyCloseParams = {
 /**
  * Client idempotency key deduplicated in `PtyManager`.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Target PTY session identifier.
  */
 pty_id: PtyId, };
 
-export type PtyCloseResult = { 
+export type PtyCloseResult = {
 /**
  * Closed PTY session identifier.
  */
-pty_id: PtyId, 
+pty_id: PtyId,
 /**
  * True if the session is now closed.
  */
 closed: boolean, };
 
-export type PtySummary = { 
+export type PtySummary = {
 /**
  * Interactive PTY session identifier.
  */
-pty_id: PtyId, 
+pty_id: PtyId,
 /**
  * Owning workspace identifier.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Optional associated thread identifier.
  */
-thread_id?: ThreadId, 
+thread_id?: ThreadId,
 /**
  * Discriminator separating operator shell PTYs from thread-attached agent PTYs.
  */
-purpose: PtyPurpose, 
+purpose: PtyPurpose,
 /**
  * Current terminal columns.
  */
-cols: number, 
+cols: number,
 /**
  * Current terminal rows.
  */
-rows: number, 
+rows: number,
 /**
  * True once the PTY session has exited.
  */
-closed: boolean, 
+closed: boolean,
 /**
  * Process exit code once closed, if available.
  */
 exit_code?: number, };
 
-export type PtyAttachParams = { 
+export type PtyAttachParams = {
 /**
  * Target PTY session identifier.
  */
 pty_id: PtyId, };
 
-export type PtyAttachResult = { 
+export type PtyAttachResult = {
 /**
  * Interactive PTY session identifier.
  */
-pty_id: PtyId, 
+pty_id: PtyId,
 /**
  * Owning workspace identifier.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Optional associated thread identifier.
  */
-thread_id?: ThreadId, 
+thread_id?: ThreadId,
 /**
  * Discriminator separating operator shell PTYs from thread-attached agent PTYs.
  */
-purpose: PtyPurpose, 
+purpose: PtyPurpose,
 /**
  * Bounded UTF-8 scrollback buffer captured so far.
  */
-scrollback: string, 
+scrollback: string,
 /**
  * Highest per-PTY output chunk sequence number included in `scrollback`;
  * clients drop live `pty_output` frames with `seq <= scrollback_seq`.
  */
-scrollback_seq: number, 
+scrollback_seq: number,
 /**
  * True once the PTY session has exited.
  */
-closed: boolean, 
+closed: boolean,
 /**
  * Process exit code once closed, if available.
  */
 exit_code?: number, };
 
-export type PtyListParams = { 
+export type PtyListParams = {
 /**
  * Optional workspace filter.
  */
 workspace_id?: WorkspaceId, };
 
-export type PtyListResult = { 
+export type PtyListResult = {
 /**
  * Matching active and recent PTY sessions.
  */
 sessions: Array<PtySummary>, };
 
-export type DiffGetParams = { 
+export type DiffGetParams = {
 /**
  * Target thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Optional diff scope (defaults to `turn`).
  */
-scope?: DiffScope, 
+scope?: DiffScope,
 /**
  * Optional turn identifier when `scope == turn`.
  */
-turn_id?: TurnId, 
+turn_id?: TurnId,
 /**
  * Whether to include unified patch bodies.
  */
 include_patch?: boolean, };
 
-export type DiffGetResult = { 
+export type DiffGetResult = {
 /**
  * Target thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Owning workspace identifier.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Evaluated diff scope.
  */
-scope: DiffScope, 
+scope: DiffScope,
 /**
  * Evaluated turn identifier when `scope == turn`.
  */
-turn_id?: TurnId, 
+turn_id?: TurnId,
 /**
  * Base Git ref used for comparison.
  */
-base_ref: string, 
+base_ref: string,
 /**
  * Head Git ref used for comparison.
  */
-head_ref: string, 
+head_ref: string,
 /**
  * SHA-256 hex digest of the diff payload.
  */
-diff_sha256: string, 
+diff_sha256: string,
 /**
  * Paths excluded as upstream base drift (`--diff-merges=remerge`).
  */
-excluded_base_drift_files: Array<string>, 
+excluded_base_drift_files: Array<string>,
 /**
  * Changed files and hunk summaries.
  */
-files: Array<DiffFile>, 
+files: Array<DiffFile>,
 /**
  * True when patch output hit size budget limits.
  */
-truncated: boolean, 
+truncated: boolean,
 /**
  * Current checked-out branch name (`None` on detached HEAD), populated for branch diffs.
  */
-current_branch?: string, 
+current_branch?: string,
 /**
  * Whether opening a pull request from this branch is currently eligible (branch diffs).
  */
-pr_eligible?: boolean, 
+pr_eligible?: boolean,
 /**
  * Operator-facing reason when `pr_eligible == false`.
  */
 pr_ineligible_reason?: string, };
 
-export type GitCommitParams = { 
+export type GitCommitParams = {
 /**
  * Durable client idempotency key.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Target workspace identifier.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Optional associated thread identifier.
  */
-thread_id?: ThreadId, 
+thread_id?: ThreadId,
 /**
  * Commit message.
  */
-message: string, 
+message: string,
 /**
  * Stage all changes when `true`.
  */
-stage_all?: boolean, 
+stage_all?: boolean,
 /**
  * Explicit relative paths to stage.
  */
-paths?: Array<string>, 
+paths?: Array<string>,
 /**
  * Require the exact candidate changes to match this reviewed diff digest.
  */
-expected_diff_sha256?: string, 
+expected_diff_sha256?: string,
 /**
  * Push using host credentials after committing when `true`.
  */
 push?: boolean, };
 
-export type GitCommitResult = { 
+export type GitCommitResult = {
 /**
  * Workspace identifier.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Branch committed to.
  */
-branch: string, 
+branch: string,
 /**
  * Resulting commit SHA.
  */
-commit_sha: string, 
+commit_sha: string,
 /**
  * Whether the commit was pushed to a remote.
  */
-pushed: boolean, 
+pushed: boolean,
 /**
  * Remote ref updated when pushed.
  */
 remote_ref?: string, };
 
-export type GitOpenPrParams = { 
+export type GitOpenPrParams = {
 /**
  * Durable client idempotency key.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Target workspace identifier.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Optional associated thread identifier.
  */
-thread_id?: ThreadId, 
+thread_id?: ThreadId,
 /**
  * Pull request title.
  */
-title: string, 
+title: string,
 /**
  * Pull request body markdown.
  */
-body: string, 
+body: string,
 /**
  * Optional target base branch.
  */
-base_branch?: string, 
+base_branch?: string,
 /**
  * Open as a draft PR when `true`.
  */
-draft?: boolean, 
+draft?: boolean,
 /**
  * Push branch before opening PR (defaults to `true` when omitted).
  */
 push_first?: boolean, };
 
-export type GitOpenPrResult = { 
+export type GitOpenPrResult = {
 /**
  * Workspace identifier.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Head branch name.
  */
-branch: string, 
+branch: string,
 /**
  * Base target branch name.
  */
-base_branch: string, 
+base_branch: string,
 /**
  * Created pull request number.
  */
-pr_number: number, 
+pr_number: number,
 /**
  * Created pull request URL.
  */
-pr_url: string, 
+pr_url: string,
 /**
  * Whether the PR was created as a draft.
  */
 draft: boolean, };
 
-export type FindSessionParams = { 
+export type FindSessionParams = {
 /**
  * Literal keywords and optional `project:`, `repo:`, `commit:`, `pr:`, `after:`, `--file` filters.
  */
-query: string, 
+query: string,
 /**
  * Optional project ID or display name filter.
  */
-project?: string, 
+project?: string,
 /**
  * Optional basename filter for the registered project root.
  */
-repo?: string, 
+repo?: string,
 /**
  * Optional full or abbreviated Git commit SHA filter.
  */
-commit?: string, 
+commit?: string,
 /**
  * Optional pull request number filter.
  */
-pr?: number, 
+pr?: number,
 /**
  * Optional lower bound timestamp in Unix milliseconds.
  */
-after_ms?: number, 
+after_ms?: number,
 /**
  * Optional exact repository-relative file path filter.
  */
-file?: string, 
+file?: string,
 /**
  * Optional maximum number of hits returned (server caps at 200).
  */
 limit?: number, };
 
-export type SessionSearchHitItem = { 
+export type SessionSearchHitItem = {
 /**
  * Matching thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Owning project identifier.
  */
-project_id: ProjectId, 
+project_id: ProjectId,
 /**
  * Secret-scrubbed thread title.
  */
-title: string, 
+title: string,
 /**
  * Secret-scrubbed FTS5 match snippet or fallback label.
  */
-snippet: string, 
+snippet: string,
 /**
  * FTS5 BM25 rank (lower is better; filter-only hits have rank `0.0`).
  */
-rank: number, 
+rank: number,
 /**
  * Matched repository-relative file paths.
  */
-matched_paths: Array<string>, 
+matched_paths: Array<string>,
 /**
  * Latest relevant timestamp in Unix milliseconds.
  */
 latest_at_ms: number, };
 
-export type FindSessionResult = { 
+export type FindSessionResult = {
 /**
  * Secret-scrubbed search hits ordered by BM25 rank and recency.
  */
 hits: Array<SessionSearchHitItem>, };
 
-export type ReadSessionParams = { 
+export type ReadSessionParams = {
 /**
  * Target thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Optional branch identifier scoping append-only context edits.
  */
 branch_id?: string, };
 
-export type SessionTurnItem = { 
+export type SessionTurnItem = {
 /**
  * Turn identifier.
  */
-id: TurnId, 
+id: TurnId,
 /**
  * Owning thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Secret-scrubbed user prompt that started the turn.
  */
-prompt: string, 
+prompt: string,
 /**
  * Delivery mode used to start the turn.
  */
-delivery_mode: DeliveryMode, 
+delivery_mode: DeliveryMode,
 /**
  * Interaction mode active at turn start.
  */
-interaction_mode: InteractionMode, 
+interaction_mode: InteractionMode,
 /**
  * Harness executing the turn.
  */
-harness: HarnessKind, 
+harness: HarnessKind,
 /**
  * Optional model identifier.
  */
-model?: string, 
+model?: string,
 /**
  * Lifecycle status (`running`, `awaiting_checkpoint`, `checkpoint_failed`, `succeeded`, etc.).
  */
-status: string, 
+status: string,
 /**
  * Whether completion stayed quiet.
  */
-quiet: boolean, 
+quiet: boolean,
 /**
  * Optional secret-scrubbed completion summary.
  */
-summary?: string, 
+summary?: string,
 /**
  * Optional structured error code on failure.
  */
-error_code?: RpcErrorCode, 
+error_code?: RpcErrorCode,
 /**
  * Start timestamp in Unix milliseconds.
  */
-started_at_ms: number, 
+started_at_ms: number,
 /**
  * Completion timestamp in Unix milliseconds.
  */
-completed_at_ms?: number, 
+completed_at_ms?: number,
 /**
  * Duration in milliseconds.
  */
-duration_ms?: number, 
+duration_ms?: number,
 /**
  * Persisted Git start ref, if captured.
  */
-start_ref?: string, 
+start_ref?: string,
 /**
  * Hidden checkpoint Git ref, if captured.
  */
-checkpoint_git_ref?: string, 
+checkpoint_git_ref?: string,
 /**
  * SHA-256 digest of captured turn diff, if captured.
  */
-checkpoint_diff_sha256?: string, 
+checkpoint_diff_sha256?: string,
 /**
  * Secret-scrubbed checkpoint failure summary, if any.
  */
 checkpoint_error?: string, };
 
-export type SessionRecordItem = { 
+export type SessionRecordItem = {
 /**
  * Monotonic event sequence number.
  */
-seq: number, 
+seq: number,
 /**
  * Secret-scrubbed original domain event.
  */
-event: DomainEvent, 
+event: DomainEvent,
 /**
  * Edit identifier superseding this item on the requested branch, if any.
  */
 superseded_by_edit_id?: string, };
 
-export type SessionContextEditItem = { 
+export type SessionContextEditItem = {
 /**
  * Unique edit identifier.
  */
-edit_id: string, 
+edit_id: string,
 /**
  * Owning thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Optional branch scope.
  */
-branch_id?: string, 
+branch_id?: string,
 /**
  * Target transcript item identifier.
  */
-target_item_id: string, 
+target_item_id: string,
 /**
  * Edit operation (`omit` or `replace`).
  */
-op: ContextEditOp, 
+op: ContextEditOp,
 /**
  * Secret-scrubbed replacement text when `op == replace`.
  */
-replacement_text?: string, 
+replacement_text?: string,
 /**
  * Creation timestamp in Unix milliseconds.
  */
 created_at_ms: number, };
 
-export type ReadSessionResult = { 
+export type ReadSessionResult = {
 /**
  * Read thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Ordered secret-scrubbed turns.
  */
-turns: Array<SessionTurnItem>, 
+turns: Array<SessionTurnItem>,
 /**
  * Ordered secret-scrubbed transcript records.
  */
-records: Array<SessionRecordItem>, 
+records: Array<SessionRecordItem>,
 /**
  * Append-only secret-scrubbed context edits.
  */
 context_edits: Array<SessionContextEditItem>, };
 
-export type GuidanceInspectParams = { 
+export type GuidanceInspectParams = {
 /**
  * Optional registered workspace identifier to inspect.
  */
-workspace_id?: WorkspaceId, 
+workspace_id?: WorkspaceId,
 /**
  * Optional directory or subdirectory path to inspect (validated against `workspace_id` or
  * an enclosing Git repository root).
  */
 path?: string, };
 
-export type GuidanceInspectResult = { 
+export type GuidanceInspectResult = {
 /**
  * Discovered repository root directory path.
  */
-repo_root: string, 
+repo_root: string,
 /**
  * Target directory inspected (equal to or nested beneath `repo_root`).
  */
-target_path: string, 
+target_path: string,
 /**
  * Serialized `oap_guidance::GuidanceInspection` JSON payload.
  */
 inspection: Record<string, unknown>, };
 
-export type GitRestackGroupParam = { 
+export type GitRestackGroupParam = {
 /**
  * Commit message for the reorganized commit created from this group.
  */
-message: string, 
+message: string,
 /**
  * Full or abbreviated commit SHAs from `base_ref..HEAD` folded into this group, in order.
  */
-commits: Array<string>, 
+commits: Array<string>,
 /**
  * When `true` on a single-commit group, preserves the original commit's verbatim message
  * (including multiline body and trailers) instead of rewriting it from `message`.
  */
 preserve_original_message?: boolean, };
 
-export type GitRestackParams = { 
+export type GitRestackParams = {
 /**
  * Durable client idempotency key.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Target workspace identifier.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Optional associated thread identifier for security event attribution.
  */
-thread_id?: ThreadId, 
+thread_id?: ThreadId,
 /**
  * Base Git ref or commit SHA bounding the linear range `base_ref..HEAD`.
  */
-base_ref: string, 
+base_ref: string,
 /**
  * Optional expected `HEAD` commit SHA for compare-and-swap verification.
  */
-expected_head?: string, 
+expected_head?: string,
 /**
  * Optional expected checked-out branch name (`Some("")` requires detached `HEAD`).
  */
-expected_branch?: string, 
+expected_branch?: string,
 /**
  * Disjoint ordered partition covering every commit in `base_ref..HEAD`.
  */
 groups: Array<GitRestackGroupParam>, };
 
-export type GitRestackResult = { 
+export type GitRestackResult = {
 /**
  * Workspace identifier.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Resolved base commit SHA.
  */
-base_sha: string, 
+base_sha: string,
 /**
  * Original `HEAD` commit SHA before restack.
  */
-original_head: string, 
+original_head: string,
 /**
  * New `HEAD` commit SHA after restack.
  */
-new_head: string, 
+new_head: string,
 /**
  * Verified tree SHA (byte-for-byte identical before and after restack).
  */
-tree_sha: string, 
+tree_sha: string,
 /**
  * Newly created commit SHAs in group order.
  */
 new_commits: Array<string>, };
 
-export type SessionImportParams = { 
+export type SessionImportParams = {
 /**
  * Durable client idempotency key.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Workspace that will own the imported thread record.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Explicit rollout format; auto-detected when omitted.
  */
-format?: ForeignSessionFormatWire, 
+format?: ForeignSessionFormatWire,
 /**
  * Raw LF-delimited JSONL rollout bytes encoded as UTF-8 (bounded server-side).
  */
-raw_jsonl: string, 
+raw_jsonl: string,
 /**
  * Optional title override (scrubbed before persistence).
  */
 title?: string, };
 
-export type SessionImportResult = { 
+export type SessionImportResult = {
 /**
  * Persisted (or deduplicated existing) thread projection.
  */
-thread: Thread, 
+thread: Thread,
 /**
  * Deterministic SHA-256 content-hash deduplication identifier.
  */
-dedup_id: string, 
+dedup_id: string,
 /**
  * Detected or explicit source rollout format.
  */
-source_format: ForeignSessionFormatWire, 
+source_format: ForeignSessionFormatWire,
 /**
  * Optional source native session identifier.
  */
-source_session_id?: string, 
+source_session_id?: string,
 /**
  * Number of imported messages persisted in the thread.
  */
-imported_message_count: number, 
+imported_message_count: number,
 /**
  * Sorted deduplicated workspace file paths recorded from the rollout.
  */
-touched_files: Array<string>, 
+touched_files: Array<string>,
 /**
  * True when an identical import already existed in the target workspace.
  */
 already_imported: boolean, };
 
-export type SessionHandoffDraftParams = { 
+export type SessionHandoffDraftParams = {
 /**
  * Source thread identifier to draft a handoff from.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Operator's new goal text (verbatim; never truncated).
  */
-goal: string, 
+goal: string,
 /**
  * Target harness backend for the follow-up thread.
  */
-target_harness: HarnessKind, 
+target_harness: HarnessKind,
 /**
  * Optional target model identifier.
  */
-target_model?: string, 
+target_model?: string,
 /**
  * Optional relevant workspace-relative file paths carried into the draft.
  */
-relevant_files?: Array<string>, 
+relevant_files?: Array<string>,
 /**
  * Optional branch identifier scoping append-only context edits.
  */
-branch_id?: string, 
+branch_id?: string,
 /**
  * Optional token budget override (defaults to `16_000`).
  */
 max_tokens?: number, };
 
-export type SessionHandoffDraftResult = { 
+export type SessionHandoffDraftResult = {
 /**
  * Source thread identifier.
  */
-thread_id: ThreadId, 
+thread_id: ThreadId,
 /**
  * Fixed system instruction for an optional synthesizer model.
  */
-system_instruction: string, 
+system_instruction: string,
 /**
  * Secret-scrubbed editable draft prompt containing verbatim `goal`.
  */
-prompt: string, 
+prompt: string,
 /**
  * Included relevant workspace-relative file paths.
  */
-relevant_files: Array<string>, 
+relevant_files: Array<string>,
 /**
  * Target harness backend.
  */
-target_harness: HarnessKind, 
+target_harness: HarnessKind,
 /**
  * Optional target model identifier.
  */
-target_model?: string, 
+target_model?: string,
 /**
  * Trust boundary inherited from the source thread.
  */
-target_trust_mode: TrustMode, 
+target_trust_mode: TrustMode,
 /**
  * Effective token budget applied.
  */
-token_budget: number, 
+token_budget: number,
 /**
  * Estimated total tokens (`ceil(bytes / 4)`).
  */
-estimated_tokens: number, 
+estimated_tokens: number,
 /**
  * Number of source messages included.
  */
-included_messages: number, 
+included_messages: number,
 /**
  * Number of older source messages dropped to fit the budget.
  */
-omitted_messages: number, 
+omitted_messages: number,
 /**
  * True if any message or file entry was omitted or trimmed.
  */
-context_truncated: boolean, 
+context_truncated: boolean,
 /**
  * True if `goal` + fixed framing alone exceeded `token_budget`.
  */
@@ -2629,193 +2629,193 @@ goal_exceeds_budget: boolean, };
 
 export type HarnessListParams = Record<symbol, never>;
 
-export type HarnessListResult = { 
+export type HarnessListResult = {
 /**
  * Available built-in CLI and custom ACP harness descriptors.
  */
 harnesses: Array<HarnessDescriptor>, };
 
-export type WorkspaceTrustStatusParams = { 
+export type WorkspaceTrustStatusParams = {
 /**
  * Target workspace identifier.
  */
 workspace_id: WorkspaceId, };
 
-export type WorkspaceTrustStatusResult = { 
+export type WorkspaceTrustStatusResult = {
 /**
  * Target workspace identifier.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Enforced trust mode for this workspace.
  */
-trust_mode: TrustMode, 
+trust_mode: TrustMode,
 /**
  * Detected repo-level agent/MCP config files and directories.
  */
-detected_configs: Array<string>, 
+detected_configs: Array<string>,
 /**
  * Deterministic SHA-256 hex digest over detected repo config files/dirs.
  */
-config_digest: string, 
+config_digest: string,
 /**
  * `true` when no configs were detected or a grant matches `config_digest` (and scan was not truncated).
  */
-trusted: boolean, 
+trusted: boolean,
 /**
  * `true` when fingerprinting exceeded the 4,096-entry or 16 MiB verification cap; fails closed.
  */
-truncated: boolean, 
+truncated: boolean,
 /**
  * Timestamp when the matching grant was recorded, if trusted by grant.
  */
 granted_at_ms?: number, };
 
-export type WorkspaceGrantTrustParams = { 
+export type WorkspaceGrantTrustParams = {
 /**
  * Durable client idempotency key.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Target workspace identifier.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Expected SHA-256 digest from `workspace.trust_status` (TOCTOU protection).
  */
 expected_digest: string, };
 
-export type WorkspaceGrantTrustResult = { 
+export type WorkspaceGrantTrustResult = {
 /**
  * Target workspace identifier.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Enforced trust mode for this workspace.
  */
-trust_mode: TrustMode, 
+trust_mode: TrustMode,
 /**
  * Granted SHA-256 digest matching live workspace configs.
  */
-config_digest: string, 
+config_digest: string,
 /**
  * `true` after grant persistence.
  */
-trusted: boolean, 
+trusted: boolean,
 /**
  * Timestamp when trust was granted in Unix milliseconds.
  */
 granted_at_ms: number, };
 
-export type SessionAttachParams = { 
+export type SessionAttachParams = {
 /**
  * Durable client idempotency key.
  */
-command_id: CommandId, 
+command_id: CommandId,
 /**
  * Target workspace that will own the attached thread record.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * External CLI harness kind backing `native_session_id` (must not be `mock` or `native`).
  */
-harness: HarnessKind, 
+harness: HarnessKind,
 /**
  * Optional explicit harness descriptor ID matching `harness`.
  */
-harness_id?: string, 
+harness_id?: string,
 /**
  * Existing native CLI session identifier to resume on future turns or terminal attach.
  */
-native_session_id: string, 
+native_session_id: string,
 /**
  * Optional model override.
  */
-model?: string, 
+model?: string,
 /**
  * Optional thread title override (scrubbed before persistence).
  */
 title?: string, };
 
-export type SessionAttachResult = { 
+export type SessionAttachResult = {
 /**
  * Newly created thread projection bound to `native_session_id`.
  */
 thread: Thread, };
 
-export type GitListCommitsParams = { 
+export type GitListCommitsParams = {
 /**
  * Target workspace identifier.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Optional base Git ref or commit SHA bounding `base_ref..HEAD`.
  */
-base_ref?: string, 
+base_ref?: string,
 /**
  * Optional maximum number of commits returned (server clamps to `1..=100`, default `50`).
  */
 limit?: number, };
 
-export type GitCommitSummary = { 
+export type GitCommitSummary = {
 /**
  * Full commit SHA.
  */
-sha: string, 
+sha: string,
 /**
  * Abbreviated commit SHA.
  */
-short_sha: string, 
+short_sha: string,
 /**
  * Secret-scrubbed commit subject line.
  */
-subject: string, 
+subject: string,
 /**
  * Secret-scrubbed full commit message (subject, body, and trailers).
  */
-message: string, 
+message: string,
 /**
  * `true` when `message` was altered by secret redaction before returning.
  */
-message_redacted: boolean, 
+message_redacted: boolean,
 /**
  * Secret-scrubbed author display name.
  */
-author_name: string, 
+author_name: string,
 /**
  * Author timestamp formatted as strict ISO 8601.
  */
 authored_at_iso: string, };
 
-export type GitListCommitsResult = { 
+export type GitListCommitsResult = {
 /**
  * Target workspace identifier.
  */
-workspace_id: WorkspaceId, 
+workspace_id: WorkspaceId,
 /**
  * Effective base ref evaluated.
  */
-base_ref: string, 
+base_ref: string,
 /**
  * Resolved base commit SHA.
  */
-base_sha: string, 
+base_sha: string,
 /**
  * Current `HEAD` commit SHA.
  */
-head_sha: string, 
+head_sha: string,
 /**
  * Current checked-out branch name (`None` when detached).
  */
-branch?: string, 
+branch?: string,
 /**
  * `true` when `base_ref..HEAD` is a complete, un-truncated, linear single-parent chain.
  */
-linear: boolean, 
+linear: boolean,
 /**
  * `true` when the working tree and index have zero uncommitted or untracked changes.
  */
-clean: boolean, 
+clean: boolean,
 /**
  * Ordered commits from oldest to newest within `base_ref..HEAD`.
  */

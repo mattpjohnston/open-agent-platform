@@ -78,6 +78,7 @@ export function RestackModal(props: RestackModalProps) {
   let loadGen = 0;
   let resetGen = 0;
   let submitGen = 0;
+  let focusGen = 0;
 
   const loadCommits = (wsId: WorkspaceId, refName: string, preserveReceipt = false): void => {
     const requestedRef = refName.trim();
@@ -137,6 +138,7 @@ export function RestackModal(props: RestackModalProps) {
           lastOpenWsId = wsId;
           loadGen += 1;
           submitGen += 1;
+          focusGen += 1;
           setSubmitting(false);
           setListing(null);
           setCommitEdits({});
@@ -157,6 +159,7 @@ export function RestackModal(props: RestackModalProps) {
         lastOpenWsId = null;
         loadGen += 1;
         submitGen += 1;
+        focusGen += 1;
         setLoading(false);
         setSubmitting(false);
         setReceipt(null);
@@ -519,11 +522,37 @@ export function RestackModal(props: RestackModalProps) {
     );
   };
 
+  const restoreFocusIfLost = (
+    hadDialogFocus: boolean,
+    pickTarget: () => HTMLElement | null | undefined,
+  ): void => {
+    const gen = ++focusGen;
+    if (!hadDialogFocus) {
+      return;
+    }
+    queueMicrotask(() => {
+      if (gen !== focusGen || !dialogEl) {
+        return;
+      }
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        dialogEl.contains(active) &&
+        !(active instanceof HTMLButtonElement && active.disabled)
+      ) {
+        return;
+      }
+      (pickTarget() ?? closeBtnEl)?.focus();
+    });
+  };
+
   const confirmGroupMessage = (groupIndex: number): void => {
     const target = untrack(groups)[groupIndex];
     if (!target) {
       return;
     }
+    const hadFocus = Boolean(dialogEl?.contains(document.activeElement));
+    const targetId = target.id;
     if (target.commits.length === 1) {
       const sha = target.commits[0]!;
       const hadRedacted = Boolean(
@@ -555,6 +584,9 @@ export function RestackModal(props: RestackModalProps) {
             : g,
         ),
       );
+      restoreFocusIfLost(hadFocus, () =>
+        dialogEl?.querySelector<HTMLElement>(`#oap-restack-msg-${targetId}`),
+      );
       return;
     }
     setGroups((prev) =>
@@ -580,9 +612,13 @@ export function RestackModal(props: RestackModalProps) {
         };
       }),
     );
+    restoreFocusIfLost(hadFocus, () =>
+      dialogEl?.querySelector<HTMLElement>(`#oap-restack-msg-${targetId}`),
+    );
   };
 
   const squashAll = (): void => {
+    focusGen += 1;
     const currentGroups = groups();
     const shas = currentGroups.flatMap((g) => g.commits);
     if (shas.length === 0) {
@@ -609,6 +645,8 @@ export function RestackModal(props: RestackModalProps) {
     if (groupIndex <= 0) {
       return;
     }
+    const hadFocus = Boolean(dialogEl?.contains(document.activeElement));
+    const mergedId = untrack(groups)[groupIndex - 1]?.id;
     const bySha = commitsBySha();
     const edits = commitEdits();
     const redEdits = redactedCommitEdits();
@@ -631,9 +669,14 @@ export function RestackModal(props: RestackModalProps) {
       next.splice(groupIndex, 1);
       return next;
     });
+    restoreFocusIfLost(hadFocus, () =>
+      mergedId ? dialogEl?.querySelector<HTMLElement>(`#oap-restack-msg-${mergedId}`) : null,
+    );
   };
 
   const splitCommitOut = (groupIndex: number, commitIndex: number): void => {
+    const hadFocus = Boolean(dialogEl?.contains(document.activeElement));
+    const remainingId = untrack(groups)[groupIndex]?.id;
     const bySha = commitsBySha();
     const edits = commitEdits();
     const redEdits = redactedCommitEdits();
@@ -675,9 +718,16 @@ export function RestackModal(props: RestackModalProps) {
       });
       return next;
     });
+    restoreFocusIfLost(hadFocus, () =>
+      remainingId ? dialogEl?.querySelector<HTMLElement>(`#oap-restack-msg-${remainingId}`) : null,
+    );
   };
 
   const moveCommit = (groupIndex: number, commitIndex: number, delta: -1 | 1): void => {
+    const hadFocus = Boolean(dialogEl?.contains(document.activeElement));
+    const currentGroups = untrack(groups);
+    const movedSha = currentGroups[groupIndex]?.commits[commitIndex];
+    const fallbackCardId = currentGroups[groupIndex + delta]?.id ?? currentGroups[groupIndex]?.id;
     const bySha = commitsBySha();
     const edits = commitEdits();
     const redEdits = redactedCommitEdits();
@@ -747,6 +797,23 @@ export function RestackModal(props: RestackModalProps) {
       });
       return next.filter((g) => g.commits.length > 0);
     });
+    if (movedSha) {
+      const preferredDir = delta < 0 ? "up" : "down";
+      const fallbackDir = delta < 0 ? "down" : "up";
+      restoreFocusIfLost(
+        hadFocus,
+        () =>
+          dialogEl?.querySelector<HTMLElement>(
+            `button[data-move-sha="${movedSha}"][data-move-dir="${preferredDir}"]:not([disabled])`,
+          ) ??
+          dialogEl?.querySelector<HTMLElement>(
+            `button[data-move-sha="${movedSha}"][data-move-dir="${fallbackDir}"]:not([disabled])`,
+          ) ??
+          (fallbackCardId
+            ? dialogEl?.querySelector<HTMLElement>(`#oap-restack-msg-${fallbackCardId}`)
+            : null),
+      );
+    }
   };
 
   const handleSubmit = async (): Promise<void> => {
@@ -964,6 +1031,7 @@ export function RestackModal(props: RestackModalProps) {
                         class="btn btn-ghost btn-sm"
                         disabled={draftControlsDisabled()}
                         onClick={() => {
+                          focusGen += 1;
                           setCommitEdits({});
                           setRedactedCommitEdits({});
                           setGroups(buildOnePerCommit(res().commits, ++resetGen));
@@ -997,6 +1065,7 @@ export function RestackModal(props: RestackModalProps) {
                                   </button>
                                 </Show>
                               </div>
+                              {/* Keyed single-item For remounts only the textarea on regroup so browser undo cannot cross group boundaries. */}
                               <For each={[group().textKey ?? 0]}>
                                 {() => (
                                   <textarea
@@ -1064,6 +1133,8 @@ export function RestackModal(props: RestackModalProps) {
                                           <button
                                             type="button"
                                             class="btn btn-ghost btn-sm"
+                                            data-move-sha={sha}
+                                            data-move-dir="up"
                                             aria-label={`Move commit ${meta()?.short_sha ?? sha.slice(0, 7)} up`}
                                             disabled={
                                               draftControlsDisabled() ||
@@ -1076,6 +1147,8 @@ export function RestackModal(props: RestackModalProps) {
                                           <button
                                             type="button"
                                             class="btn btn-ghost btn-sm"
+                                            data-move-sha={sha}
+                                            data-move-dir="down"
                                             aria-label={`Move commit ${meta()?.short_sha ?? sha.slice(0, 7)} down`}
                                             disabled={
                                               draftControlsDisabled() ||

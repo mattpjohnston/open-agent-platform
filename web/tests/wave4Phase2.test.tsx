@@ -4483,6 +4483,176 @@ describe("Wave 4 Round-6 regressions", () => {
     flush();
     const ta1_5 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
     expect(ta1_5).not.toBe(ta1_4);
+
+    // 9. Round-23 follow-ups: multi-commit Confirm keeps older dormant fingerprint, reflow revival
+    //    survives Merge before Confirm, individual regroup rotations fail under mutation, and
+    //    focus recovers instead of dropping to document.body when a button disappears.
+    const cD = mk("dddddddddddddddddddddddddddddddddddddddd", "docs: delta", false, "Dan");
+
+    await loadCommits("ws_r23_multi_confirm_fp", [cA, cB, cSecret]);
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    const mcOlder = "feat: alpha\n\nfix: beta [REDACTED]";
+    const mcNewer = "feat: alpha\n\nfix: beta  [REDACTED]";
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: mcOlder },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[2]!);
+    flush();
+    const mcTa = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    fireEvent.input(mcTa, { target: { value: mcNewer } });
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm message" }));
+    flush();
+    fireEvent.input(mcTa, { target: { value: "" } });
+    flush();
+    fireEvent.input(mcTa, { target: { value: "feat: alpha\n\nfix: beta" } });
+    flush();
+    expectRedactedCards([]);
+    fireEvent.input(mcTa, { target: { value: mcOlder } });
+    flush();
+    expectRedactedCards([0]);
+    fireEvent.input(mcTa, { target: { value: "feat: alpha\n\nfix: beta" } });
+    flush();
+    expectRedactedCards([]);
+    fireEvent.input(mcTa, { target: { value: mcNewer } });
+    flush();
+    expectRedactedCards([0]);
+
+    await loadCommits("ws_r23_reflow_merge_before_confirm", [cA, cB, cSecret]);
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[1]!);
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 2 commit message"), {
+      target: { value: taintedB },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    const bMergeReflowTa = screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement;
+    fireEvent.input(bMergeReflowTa, { target: { value: "fix: beta" } });
+    flush();
+    fireEvent.input(bMergeReflowTa, {
+      target: { value: "beta  revised\n\nsecret v2\n\n[REDACTED]" },
+    });
+    flush();
+    fireEvent.input(bMergeReflowTa, { target: { value: taintedB } });
+    flush();
+    expectRedactedCards([1]);
+    const mergeAfterReflow = screen.getAllByRole("button", { name: "Merge with previous" })[0]!;
+    mergeAfterReflow.focus();
+    fireEvent.click(mergeAfterReflow);
+    flush();
+    await Promise.resolve();
+    expect(screen.getByTestId("restack-reconcile-warning")).toBeTruthy();
+    expectRedactedCards([0]);
+    expect(document.activeElement).toBe(screen.getByLabelText("Group 1 commit message"));
+
+    await loadCommits("ws_r23_consecutive_resets_and_squash", [cA, cB]);
+    const r0 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    fireEvent.click(screen.getByRole("button", { name: "Reset 1 per commit" }));
+    flush();
+    const r1 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    expect(r1).not.toBe(r0);
+    fireEvent.click(screen.getByRole("button", { name: "Reset 1 per commit" }));
+    flush();
+    const r2 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    expect(r2).not.toBe(r1);
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    const sq1 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    const sq2 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    expect(sq2).not.toBe(sq1);
+
+    await loadCommits("ws_r23_split_and_move_after_squash", [cA, cB, cSecret]);
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    const sp0 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[2]!);
+    flush();
+    const sp1 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    expect(sp1).not.toBe(sp0);
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    const sp2 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    expect(sp2).not.toBe(sp1);
+
+    await loadCommits("ws_r23_same_group_move_after_squash", [cA, cB]);
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    const mv0 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    fireEvent.click(screen.getByRole("button", { name: `Move commit ${cA.short_sha} down` }));
+    flush();
+    const mv1 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    expect(mv1).not.toBe(mv0);
+    fireEvent.click(screen.getByRole("button", { name: `Move commit ${cA.short_sha} up` }));
+    flush();
+    const mv2 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    expect(mv2).not.toBe(mv1);
+
+    await loadCommits("ws_r23_cross_group_surviving_both", [cA, cB, cSecret, cD]);
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[0]!);
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[0]!);
+    flush();
+    const src0 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    const dst0 = screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement;
+    const moveCDown = screen.getByRole("button", { name: `Move commit ${cSecret.short_sha} down` });
+    moveCDown.focus();
+    fireEvent.click(moveCDown);
+    flush();
+    await Promise.resolve();
+    const src1 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    const dst1 = screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement;
+    expect(src1).not.toBe(src0);
+    expect(dst1).not.toBe(dst0);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: `Move commit ${cSecret.short_sha} down` }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: `Move commit ${cB.short_sha} down` }));
+    flush();
+    const src2 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    const dst2 = screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement;
+    expect(src2).not.toBe(src1);
+    expect(dst2).not.toBe(dst1);
+
+    await loadCommits("ws_r23_focus_surviving_and_confirm", [cA, cB, cSecret, cD]);
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[1]!);
+    flush();
+    const cUpBtn = screen.getByRole("button", { name: `Move commit ${cSecret.short_sha} up` });
+    cUpBtn.focus();
+    fireEvent.click(cUpBtn);
+    flush();
+    await Promise.resolve();
+    expect(document.activeElement).toBe(cUpBtn);
+    const bDownBtn = screen.getByRole("button", { name: `Move commit ${cB.short_sha} down` });
+    bDownBtn.focus();
+    fireEvent.click(bDownBtn);
+    flush();
+    await Promise.resolve();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: `Move commit ${cB.short_sha} down` }),
+    );
+    fireEvent.input(screen.getByLabelText("Group 3 commit message"), {
+      target: { value: "Unified BD" },
+    });
+    flush();
+    const splitAfterEdit = screen.getAllByRole("button", { name: "Split" })[0]!;
+    splitAfterEdit.focus();
+    fireEvent.click(splitAfterEdit);
+    flush();
+    await Promise.resolve();
+    expect(document.activeElement).toBe(screen.getByLabelText("Group 3 commit message"));
+    const confirmBtn = screen.getByRole("button", { name: "Confirm message" });
+    confirmBtn.focus();
+    fireEvent.click(confirmBtn);
+    flush();
+    await Promise.resolve();
+    expect(document.activeElement).toBe(screen.getByLabelText("Group 3 commit message"));
   });
 
   const runBlockedRestackAttacks = async (
