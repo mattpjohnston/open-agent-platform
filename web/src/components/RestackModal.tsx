@@ -281,7 +281,6 @@ export function RestackModal(props: RestackModalProps) {
         target.needsReconciliation &&
         normalizeLineEndings(message).trim() === normalizeLineEndings(target.message).trim()
       ) {
-        setCommitEdits((prev) => ({ ...prev, [sha]: message }));
         setGroups((prev) =>
           prev.map((g, idx) =>
             idx === groupIndex

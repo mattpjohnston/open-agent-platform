@@ -86,11 +86,19 @@ pub fn resolve_exact_pi_workspace_session_path(
     workspace_path: &Path,
     session_id: &str,
 ) -> PiSessionLookup {
-    let agent_dir = match pi_agent_dir(workspace_path) {
+    let home_dir = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let agent_dir = match pi_agent_dir_with_home(workspace_path, home_dir.as_deref()) {
         Ok(dir) => dir,
         Err(msg) => return PiSessionLookup::IoError(msg),
     };
-    resolve_exact_pi_workspace_session_path_for_agent_dir(workspace_path, session_id, &agent_dir)
+    resolve_exact_pi_workspace_session_path_with_home(
+        workspace_path,
+        session_id,
+        &agent_dir,
+        home_dir.as_deref(),
+    )
 }
 
 /// Resolves the exact workspace-local Pi `.jsonl` session file using an explicit Pi agent
@@ -100,10 +108,30 @@ pub fn resolve_exact_pi_workspace_session_path_for_agent_dir(
     session_id: &str,
     agent_dir: &Path,
 ) -> PiSessionLookup {
-    let custom_session_dir = match pi_custom_session_dir(workspace_path, agent_dir) {
-        Ok(dir) => dir,
-        Err(msg) => return PiSessionLookup::IoError(msg),
-    };
+    let home_dir = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    resolve_exact_pi_workspace_session_path_with_home(
+        workspace_path,
+        session_id,
+        agent_dir,
+        home_dir.as_deref(),
+    )
+}
+
+/// Resolves the exact workspace-local Pi `.jsonl` session file using explicit Pi agent and home
+/// directories while still reading workspace/agent `settings.json` (and propagating read errors).
+pub fn resolve_exact_pi_workspace_session_path_with_home(
+    workspace_path: &Path,
+    session_id: &str,
+    agent_dir: &Path,
+    home_dir: Option<&Path>,
+) -> PiSessionLookup {
+    let custom_session_dir =
+        match pi_custom_session_dir_with_home(workspace_path, agent_dir, home_dir) {
+            Ok(dir) => dir,
+            Err(msg) => return PiSessionLookup::IoError(msg),
+        };
     resolve_exact_pi_workspace_session_path_with_dirs(
         workspace_path,
         session_id,
@@ -148,38 +176,50 @@ pub fn resolve_exact_pi_workspace_session_path_with_dirs(
     first_io_error.map_or(PiSessionLookup::NotFound, PiSessionLookup::IoError)
 }
 
-fn pi_agent_dir(workspace_path: &Path) -> Result<PathBuf, &'static str> {
+fn pi_agent_dir_with_home(
+    workspace_path: &Path,
+    home_dir: Option<&Path>,
+) -> Result<PathBuf, &'static str> {
     if let Some(raw) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|v| !v.is_empty()) {
-        return normalize_pi_path_from(&raw.to_string_lossy(), workspace_path);
+        return normalize_pi_path_from_with_home(&raw.to_string_lossy(), workspace_path, home_dir);
     }
-    let home = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let home = home_dir.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     Ok(home.join(".pi").join("agent"))
 }
 
-fn pi_custom_session_dir(
+enum SessionDirSetting {
+    Unset,
+    Clear,
+    Set(PathBuf),
+}
+
+fn pi_custom_session_dir_with_home(
     workspace_path: &Path,
     agent_dir: &Path,
+    home_dir: Option<&Path>,
 ) -> Result<Option<PathBuf>, &'static str> {
     if let Some(raw) = std::env::var_os("PI_CODING_AGENT_SESSION_DIR").filter(|v| !v.is_empty()) {
-        return normalize_pi_path_from(&raw.to_string_lossy(), workspace_path).map(Some);
+        return normalize_pi_path_from_with_home(&raw.to_string_lossy(), workspace_path, home_dir)
+            .map(Some);
     }
     for settings_path in [
         workspace_path.join(".pi").join("settings.json"),
         agent_dir.join("settings.json"),
     ] {
-        if let Some(dir) = read_pi_settings_session_dir(&settings_path, workspace_path)? {
-            return Ok(Some(dir));
+        match read_pi_settings_session_dir_override(&settings_path, workspace_path, home_dir)? {
+            SessionDirSetting::Unset => {}
+            SessionDirSetting::Clear => return Ok(None),
+            SessionDirSetting::Set(dir) => return Ok(Some(dir)),
         }
     }
     Ok(None)
 }
 
-fn read_pi_settings_session_dir(
+fn read_pi_settings_session_dir_override(
     path: &Path,
     workspace_path: &Path,
-) -> Result<Option<PathBuf>, &'static str> {
+    home_dir: Option<&Path>,
+) -> Result<SessionDirSetting, &'static str> {
     let raw = match std::fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(err)
@@ -188,23 +228,24 @@ fn read_pi_settings_session_dir(
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok(None);
+            return Ok(SessionDirSetting::Unset);
         }
         Err(_) => return Err("failed to read pi settings file"),
     };
     let raw_no_bom = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     let Ok(val) = serde_json::from_str::<Value>(raw_no_bom) else {
-        return Ok(None);
+        return Ok(SessionDirSetting::Unset);
     };
-    let Some(dir) = val
-        .get("sessionDir")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return Ok(None);
+    let Some(session_dir) = val.get("sessionDir") else {
+        return Ok(SessionDirSetting::Unset);
     };
-    normalize_pi_path_from(dir, workspace_path).map(Some)
+    match session_dir {
+        Value::Null | Value::Bool(false) => Ok(SessionDirSetting::Clear),
+        Value::String(dir) if dir.is_empty() => Ok(SessionDirSetting::Clear),
+        Value::String(dir) => normalize_pi_path_from_with_home(dir, workspace_path, home_dir)
+            .map(SessionDirSetting::Set),
+        _ => Ok(SessionDirSetting::Unset),
+    }
 }
 
 fn hex_val(byte: u8) -> Option<u8> {
@@ -217,19 +258,27 @@ fn hex_val(byte: u8) -> Option<u8> {
 }
 
 fn decode_file_url_to_path(raw: &str) -> Result<PathBuf, &'static str> {
-    let rest = raw
+    let stripped = raw
         .strip_prefix("file://")
-        .ok_or("invalid file:// sessionDir URL")?
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("");
-    let encoded_path = if rest.starts_with('/') {
-        rest
-    } else if rest
+        .ok_or("invalid file:// sessionDir URL")?;
+    // Match WHATWG URL preprocessing used by Node's fileURLToPath: strip trailing ASCII C0/space
+    // and remove ASCII tab/LF/CR before splitting query/fragment and converting literal `\`.
+    let cleaned: String = stripped
+        .trim_end_matches(|c: char| c <= '\u{20}')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect();
+    let before_qf = cleaned.split(['?', '#']).next().unwrap_or("");
+    let normalized = before_qf.replace('\\', "/");
+    let encoded_path = if normalized.is_empty() || normalized.eq_ignore_ascii_case("localhost") {
+        "/"
+    } else if normalized.starts_with('/') {
+        normalized.as_str()
+    } else if normalized
         .get(..10)
         .is_some_and(|p| p.eq_ignore_ascii_case("localhost/"))
     {
-        &rest[9..]
+        &normalized[9..]
     } else {
         return Err("unsupported non-local file:// sessionDir URL");
     };
@@ -266,22 +315,45 @@ fn decode_file_url_to_path(raw: &str) -> Result<PathBuf, &'static str> {
     Ok(PathBuf::from(path_str))
 }
 
-fn normalize_pi_path_from(raw: &str, base_dir: &Path) -> Result<PathBuf, &'static str> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with("file://") {
-        let path = decode_file_url_to_path(trimmed)?;
-        return Ok(normalize_lexical_abs_from(&path, base_dir));
-    }
-    let expanded = if trimmed == "~" {
-        std::env::var_os("HOME").map_or_else(|| PathBuf::from("~"), PathBuf::from)
-    } else if let Some(rest) = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix("~\\"))
+fn strip_pi_tilde_prefix(raw: &str) -> Option<&str> {
+    #[cfg(windows)]
     {
-        std::env::var_os("HOME")
-            .map_or_else(|| PathBuf::from(trimmed), |h| PathBuf::from(h).join(rest))
+        raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        raw.strip_prefix("~/")
+    }
+}
+
+fn normalize_pi_path_from_with_home(
+    raw: &str,
+    base_dir: &Path,
+    home_dir: Option<&Path>,
+) -> Result<PathBuf, &'static str> {
+    // Match Pi 1.12.0 normalizePath(input) without trimming significant path whitespace.
+    let expanded = if raw == "~" {
+        home_dir.map_or_else(|| PathBuf::from("~"), Path::to_path_buf)
+    } else if let Some(rest) = strip_pi_tilde_prefix(raw) {
+        #[cfg(windows)]
+        let rel = rest.trim_start_matches(['/', '\\']);
+        #[cfg(not(windows))]
+        let rel = rest.trim_start_matches('/');
+        home_dir.map_or_else(
+            || PathBuf::from(raw),
+            |h| {
+                if rel.is_empty() {
+                    h.to_path_buf()
+                } else {
+                    h.join(rel)
+                }
+            },
+        )
+    } else if raw.starts_with("file://") {
+        let path = decode_file_url_to_path(raw)?;
+        return Ok(normalize_lexical_abs_from(&path, base_dir));
     } else {
-        PathBuf::from(trimmed)
+        PathBuf::from(raw)
     };
     Ok(normalize_lexical_abs_from(&expanded, base_dir))
 }
@@ -1551,6 +1623,31 @@ mod tests {
             decode_file_url_to_path("file://localhost/tmp/custom?x=1#y"),
             Ok(PathBuf::from("/tmp/custom"))
         );
+        assert_eq!(
+            decode_file_url_to_path("file:///tmp/my\\sessions"),
+            Ok(PathBuf::from("/tmp/my/sessions"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file:///tmp/my%5Csessions"),
+            Ok(PathBuf::from("/tmp/my\\sessions"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file://localhost"),
+            Ok(PathBuf::from("/"))
+        );
+        assert_eq!(decode_file_url_to_path("file://"), Ok(PathBuf::from("/")));
+        assert_eq!(
+            decode_file_url_to_path("file://localhost\\tmp\\a"),
+            Ok(PathBuf::from("/tmp/a"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file:///tmp/a   "),
+            Ok(PathBuf::from("/tmp/a"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file:///tmp/a\t\nb"),
+            Ok(PathBuf::from("/tmp/ab"))
+        );
         assert!(decode_file_url_to_path("FILE://localhost/tmp/custom").is_err());
         assert!(decode_file_url_to_path("file:///tmp/my%2Fsessions").is_err());
         assert!(decode_file_url_to_path("file:///tmp/my%2fsessions").is_err());
@@ -1559,15 +1656,43 @@ mod tests {
         assert!(decode_file_url_to_path("file:///tmp/bad%00path").is_err());
 
         let ws = Path::new("/tmp/ws");
-        assert!(normalize_pi_path_from("~/会话", ws).is_ok());
-        assert!(normalize_pi_path_from("~/Données/pi", ws).is_ok());
+        let home = Path::new("/tmp/home");
         assert_eq!(
-            normalize_pi_path_from("/tmp/日本語", ws),
+            normalize_pi_path_from_with_home("~/会话", ws, Some(home)),
+            Ok(home.join("会话"))
+        );
+        assert_eq!(
+            normalize_pi_path_from_with_home("~//会话", ws, Some(home)),
+            Ok(home.join("会话"))
+        );
+        assert_eq!(
+            normalize_pi_path_from_with_home("~//", ws, Some(home)),
+            Ok(home.to_path_buf())
+        );
+        assert_eq!(
+            normalize_pi_path_from_with_home("~/Données/pi", ws, Some(home)),
+            Ok(home.join("Données/pi"))
+        );
+        assert_eq!(
+            normalize_pi_path_from_with_home("/tmp/日本語", ws, Some(home)),
             Ok(PathBuf::from("/tmp/日本語"))
         );
         assert_eq!(
-            normalize_pi_path_from("FILE:///tmp/upper", ws),
+            normalize_pi_path_from_with_home("/tmp/日本語 ", ws, Some(home)),
+            Ok(PathBuf::from("/tmp/日本語 "))
+        );
+        assert_eq!(
+            normalize_pi_path_from_with_home(" file:///tmp/a", ws, Some(home)),
+            Ok(ws.join(" file:/tmp/a"))
+        );
+        assert_eq!(
+            normalize_pi_path_from_with_home("FILE:///tmp/upper", ws, Some(home)),
             Ok(ws.join("FILE:/tmp/upper"))
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            normalize_pi_path_from_with_home("~\\foo", ws, Some(home)),
+            Ok(ws.join("~\\foo"))
         );
     }
 }

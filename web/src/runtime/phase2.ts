@@ -464,12 +464,30 @@ function baselineCommitText(
   return normalizeLineEndings(commitEdits?.[sha] ?? meta?.message ?? meta?.subject ?? "").trim();
 }
 
+function trimHorizontalLineEdges(text: string, idx: number, len: number): boolean {
+  let l = idx - 1;
+  while (l >= 0 && (text[l] === " " || text[l] === "\t")) {
+    l -= 1;
+  }
+  if (l >= 0 && text[l] !== "\n") {
+    return false;
+  }
+  let r = idx + len;
+  while (r < text.length && (text[r] === " " || text[r] === "\t")) {
+    r += 1;
+  }
+  return r === text.length || text[r] === "\n";
+}
+
 function startsWithCleanSegment(text: string, needle: string): boolean {
   if (needle.length === 0 || !text.startsWith(needle)) {
     return false;
   }
-  const next = text[needle.length];
-  return next === undefined || next === "\n";
+  let r = needle.length;
+  while (r < text.length && (text[r] === " " || text[r] === "\t")) {
+    r += 1;
+  }
+  return r === text.length || text[r] === "\n";
 }
 
 function findUnambiguousInteriorBoundary(
@@ -487,8 +505,11 @@ function findUnambiguousInteriorBoundary(
     if (idx === -1) {
       break;
     }
-    const afterChar = text[idx + marker.length];
-    if (afterChar === undefined || afterChar === "\n") {
+    let r = idx + marker.length;
+    while (r < text.length && (text[r] === " " || text[r] === "\t")) {
+      r += 1;
+    }
+    if (r === text.length || text[r] === "\n") {
       if (found !== null) {
         return "ambiguous";
       }
@@ -497,14 +518,6 @@ function findUnambiguousInteriorBoundary(
     pos = idx + 1;
   }
   return found;
-}
-
-function paragraphCount(text: string): number {
-  const trimmed = text.trim();
-  if (trimmed.length === 0) {
-    return 0;
-  }
-  return trimmed.split(/\n{2,}/).filter((p) => p.trim().length > 0).length;
 }
 
 function countSegmentOccurrences(text: string, needle: string): number {
@@ -518,14 +531,249 @@ function countSegmentOccurrences(text: string, needle: string): number {
     if (idx === -1) {
       break;
     }
-    const before = text[idx - 1];
-    const after = text[idx + needle.length];
-    if ((before === undefined || before === "\n") && (after === undefined || after === "\n")) {
+    if (trimHorizontalLineEdges(text, idx, needle.length)) {
       count += 1;
     }
     pos = idx + 1;
   }
   return count;
+}
+
+function firstLineOf(text: string): string {
+  const nl = text.indexOf("\n");
+  return nl === -1 ? text : text.slice(0, nl);
+}
+
+function activeSegmentTextCount(
+  active: readonly RestackMessageSegment[],
+  lo: number,
+  hi: number,
+  text: string,
+): number {
+  if (text.length === 0) {
+    return 0;
+  }
+  let count = 0;
+  for (let i = lo; i <= hi; i += 1) {
+    if (active[i]!.text === text) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function activeFirstLineCount(
+  active: readonly RestackMessageSegment[],
+  lo: number,
+  hi: number,
+  line: string,
+): number {
+  if (line.length === 0) {
+    return 0;
+  }
+  let count = 0;
+  for (let i = lo; i <= hi; i += 1) {
+    if (firstLineOf(active[i]!.text) === line) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+interface SegmentSpan {
+  readonly start: number;
+  readonly end: number;
+}
+
+function locateSegmentSpans(
+  prev: string,
+  active: readonly RestackMessageSegment[],
+): SegmentSpan[] | null {
+  let cursor = 0;
+  const spans: SegmentSpan[] = [];
+  for (let i = 0; i < active.length; i += 1) {
+    if (i > 0) {
+      if (!prev.startsWith("\n\n", cursor)) {
+        return null;
+      }
+      cursor += 2;
+    }
+    const segStart = cursor;
+    const seg = active[i]!;
+    const candidates = seg.isManualBlock
+      ? seg.rawText === seg.text
+        ? [seg.rawText]
+        : [seg.rawText, seg.text]
+      : seg.text === seg.rawText
+        ? [seg.text]
+        : [seg.text, seg.rawText];
+    let matchedEnd = -1;
+    let lead = cursor;
+    while (lead < prev.length && (prev[lead] === " " || prev[lead] === "\t")) {
+      lead += 1;
+    }
+    const startPositions = lead === cursor ? [cursor] : [cursor, lead];
+    for (const startPos of startPositions) {
+      for (const candidate of candidates) {
+        if (!prev.startsWith(candidate, startPos)) {
+          continue;
+        }
+        let end = startPos + candidate.length;
+        while (end < prev.length && (prev[end] === " " || prev[end] === "\t")) {
+          end += 1;
+        }
+        if (i === active.length - 1) {
+          while (end < prev.length && /\s/.test(prev[end]!)) {
+            end += 1;
+          }
+          if (end === prev.length) {
+            matchedEnd = end;
+            break;
+          }
+        } else {
+          while (
+            end < prev.length &&
+            (prev[end] === " " ||
+              prev[end] === "\t" ||
+              (prev[end] === "\n" && prev.startsWith("\n\n", end + 1)))
+          ) {
+            end += 1;
+          }
+          if (prev.startsWith("\n\n", end)) {
+            matchedEnd = end;
+            break;
+          }
+        }
+      }
+      if (matchedEnd !== -1) {
+        break;
+      }
+    }
+    if (matchedEnd === -1) {
+      return null;
+    }
+    spans.push({ start: segStart, end: matchedEnd });
+    cursor = matchedEnd;
+  }
+  return cursor === prev.length ? spans : null;
+}
+
+function trySingleSegmentEdit(
+  prev: string,
+  next: string,
+  active: readonly RestackMessageSegment[],
+  bySha: ReadonlyMap<string, GitCommitSummary>,
+  commitEdits?: Readonly<Record<string, string>>,
+): RestackEditReconciliation | null {
+  if (active.length < 2) {
+    return null;
+  }
+  const spans = locateSegmentSpans(prev, active);
+  if (!spans) {
+    return null;
+  }
+  // Compute suffix first so insertions at the bottom of a commit stay on that commit.
+  let s = 0;
+  const minLen = Math.min(prev.length, next.length);
+  while (s < minLen && prev[prev.length - 1 - s] === next[next.length - 1 - s]) {
+    s += 1;
+  }
+  let p = 0;
+  const maxP = minLen - s;
+  while (p < maxP && prev[p] === next[p]) {
+    p += 1;
+  }
+  const editStart = p;
+  const editEndOld = prev.length - s;
+  const editEndNew = next.length - s;
+
+  let idx = -1;
+  for (let i = 0; i < spans.length; i += 1) {
+    if (editStart >= spans[i]!.start && editEndOld <= spans[i]!.end) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx === -1) {
+    return null;
+  }
+
+  const inserted = next.slice(editStart, editEndNew);
+  if (inserted.includes("\n\n")) {
+    if (idx > 0 && editStart === spans[idx]!.start) {
+      return null;
+    }
+    for (const seg of active) {
+      if (
+        seg.text.length > 0 &&
+        (countSegmentOccurrences(inserted, seg.text) > 0 ||
+          countSegmentOccurrences(next, seg.text) > countSegmentOccurrences(prev, seg.text))
+      ) {
+        return null;
+      }
+    }
+  }
+
+  const target = active[idx]!;
+  const newSegText = next.slice(spans[idx]!.start, editEndNew + (spans[idx]!.end - editEndOld));
+  const prefixBlocks: RestackManualBlock[] = [];
+  const suffixBlocks: RestackManualBlock[] = [];
+  for (let i = 0; i < idx; i += 1) {
+    const b = segmentToManualBlock(active[i]!);
+    if (b) {
+      prefixBlocks.push(b);
+    }
+  }
+  for (let i = idx + 1; i < active.length; i += 1) {
+    const b = segmentToManualBlock(active[i]!);
+    if (b) {
+      suffixBlocks.push(b);
+    }
+  }
+
+  if (target.needsReconciliation && target.text.length > 0 && newSegText.includes(target.text)) {
+    return {
+      manualBlocks: [
+        ...prefixBlocks,
+        {
+          shas: [...target.shas],
+          text: newSegText,
+          ...(target.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
+          needsReconciliation: true,
+        },
+        ...suffixBlocks,
+      ],
+      clearedCommitEdits: [],
+    };
+  }
+  if (target.shas.length === 1 && !target.needsReconciliation) {
+    const sha = target.shas[0]!;
+    const newTrimmed = newSegText.trim();
+    if (bySha.has(sha) && newTrimmed === originalCommitText(sha, bySha)) {
+      return {
+        manualBlocks: [...prefixBlocks, ...suffixBlocks],
+        clearedCommitEdits: commitEdits?.[sha] !== undefined ? [sha] : [],
+      };
+    }
+    if (newTrimmed === baselineCommitText(sha, bySha, commitEdits)) {
+      return {
+        manualBlocks: [...prefixBlocks, ...suffixBlocks],
+        clearedCommitEdits: [],
+      };
+    }
+  }
+  return {
+    manualBlocks: [
+      ...prefixBlocks,
+      {
+        shas: [...target.shas],
+        text: newSegText,
+        ...(target.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
+      },
+      ...suffixBlocks,
+    ],
+    clearedCommitEdits: [],
+  };
 }
 
 function reconcileAgainstSegments(
@@ -546,7 +794,10 @@ function reconcileAgainstSegments(
   // onto the following commit.
   while (hi > lo) {
     const target = active[hi]!;
-    if (countSegmentOccurrences(rem, target.text) > 1) {
+    if (
+      activeSegmentTextCount(active, lo, hi, target.text) > 1 ||
+      countSegmentOccurrences(rem, target.text) > 1
+    ) {
       break;
     }
     const before = stripTrailingSegment(rem, target);
@@ -562,7 +813,10 @@ function reconcileAgainstSegments(
   }
   while (lo < hi) {
     const seg = active[lo]!;
-    if (countSegmentOccurrences(rem, seg.text) > 1) {
+    if (
+      activeSegmentTextCount(active, lo, hi, seg.text) > 1 ||
+      countSegmentOccurrences(rem, seg.text) > 1
+    ) {
       break;
     }
     const after = stripLeadingSegment(rem, seg);
@@ -570,15 +824,14 @@ function reconcileAgainstSegments(
       break;
     }
     const nextNeedle = active[lo + 1]!.text;
-    const nextFirstLine = nextNeedle.includes("\n") ? nextNeedle.split("\n")[0]! : nextNeedle;
-    if (countSegmentOccurrences(rem, nextNeedle) > 1) {
+    const nextFirstLine = firstLineOf(nextNeedle);
+    if (
+      activeSegmentTextCount(active, lo, hi, nextNeedle) > 1 ||
+      countSegmentOccurrences(rem, nextNeedle) > 1
+    ) {
       break;
     }
-    if (
-      nextNeedle.length === 0 ||
-      startsWithCleanSegment(after, nextNeedle) ||
-      (nextFirstLine.length > 0 && startsWithCleanSegment(after, nextFirstLine))
-    ) {
+    if (nextNeedle.length === 0 || startsWithCleanSegment(after, nextNeedle)) {
       const kept = segmentToManualBlock(seg);
       if (kept) {
         prefixBlocks.push(kept);
@@ -592,9 +845,27 @@ function reconcileAgainstSegments(
       break;
     }
     if (typeof boundary === "number") {
+      if (nextFirstLine.length > 0 && startsWithCleanSegment(after, nextFirstLine)) {
+        break;
+      }
+      const added = after.slice(0, boundary);
+      let crossedOther = false;
+      for (let k = lo; k <= hi; k += 1) {
+        if (k === lo + 1) {
+          continue;
+        }
+        const other = active[k]!.text;
+        if (other.length > 0 && countSegmentOccurrences(added, other) > 0) {
+          crossedOther = true;
+          break;
+        }
+      }
+      if (crossedOther) {
+        break;
+      }
       prefixBlocks.push({
         shas: [...seg.shas],
-        text: `${seg.text}\n\n${after.slice(0, boundary)}`,
+        text: `${seg.text}\n\n${added}`,
         ...(seg.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
         ...(seg.needsReconciliation ? { needsReconciliation: true } : {}),
       });
@@ -602,7 +873,13 @@ function reconcileAgainstSegments(
       lo += 1;
       continue;
     }
-    if (lo + 1 === hi && paragraphCount(after) <= paragraphCount(nextNeedle)) {
+    if (
+      nextFirstLine.length > 0 &&
+      nextFirstLine !== nextNeedle &&
+      startsWithCleanSegment(after, nextFirstLine) &&
+      countSegmentOccurrences(after, nextFirstLine) <=
+        activeFirstLineCount(active, lo + 1, hi, nextFirstLine)
+    ) {
       const kept = segmentToManualBlock(seg);
       if (kept) {
         prefixBlocks.push(kept);
@@ -616,7 +893,16 @@ function reconcileAgainstSegments(
 
   const middle = active.slice(lo, hi + 1);
   const middleShas = middle.flatMap((s) => s.shas);
-  if (middleShas.length === 1) {
+  if (middle.length === 1 && middle[0]!.isManualBlock && rem.trim() === middle[0]!.text) {
+    const kept = segmentToManualBlock(middle[0]!);
+    if (kept) {
+      return {
+        manualBlocks: [...prefixBlocks, kept, ...suffixBlocks],
+        clearedCommitEdits: [],
+      };
+    }
+  }
+  if (middleShas.length === 1 && !middle[0]!.needsReconciliation) {
     const sha = middleShas[0]!;
     const remTrimmed = rem.trim();
     if (bySha.has(sha) && remTrimmed === originalCommitText(sha, bySha)) {
@@ -628,15 +914,6 @@ function reconcileAgainstSegments(
     if (remTrimmed === baselineCommitText(sha, bySha, commitEdits)) {
       return {
         manualBlocks: [...prefixBlocks, ...suffixBlocks],
-        clearedCommitEdits: [],
-      };
-    }
-  }
-  if (middle.length === 1 && middle[0]!.isManualBlock && rem.trim() === middle[0]!.text) {
-    const kept = segmentToManualBlock(middle[0]!);
-    if (kept) {
-      return {
-        manualBlocks: [...prefixBlocks, kept, ...suffixBlocks],
         clearedCommitEdits: [],
       };
     }
@@ -680,6 +957,18 @@ export function reconcileEditedGroupManualBlocks(
       clearedCommitEdits: [],
     };
   }
+  if (
+    group.commits.length > 0 &&
+    group.commits.every((sha) => bySha.has(sha) && originalCommitText(sha, bySha).length > 0)
+  ) {
+    const origCombined = group.commits.map((sha) => originalCommitText(sha, bySha)).join("\n\n");
+    if (normalizedNext.trim() === origCombined) {
+      return {
+        manualBlocks: [],
+        clearedCommitEdits: group.commits.filter((sha) => commitEdits?.[sha] !== undefined),
+      };
+    }
+  }
   const groupHadRedacted = Boolean(group.hadRedactedPreview);
   const segments = computeGroupMessageSegments(
     group.commits,
@@ -688,6 +977,16 @@ export function reconcileEditedGroupManualBlocks(
     group.manualBlocks,
   );
   const active = segments.filter((s) => s.text.length > 0 || s.isManualBlock);
+  const single = trySingleSegmentEdit(
+    normalizeLineEndings(group.message),
+    normalizedNext,
+    active,
+    bySha,
+    commitEdits,
+  );
+  if (single) {
+    return single;
+  }
   if (active.length > 1) {
     return reconcileAgainstSegments(active, normalizedNext, groupHadRedacted, bySha, commitEdits);
   }

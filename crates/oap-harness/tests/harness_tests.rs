@@ -4887,3 +4887,199 @@ fn pi_round10_unicode_paths_bom_settings_file_dot_pi_and_header_prefixes() {
         PiSessionLookup::NotFound
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_round11_double_slash_tilde_trailing_space_backslash_url_and_override() {
+    use oap_harness::{
+        PiHarness, PiSessionLookup, resolve_exact_pi_workspace_session_path_with_home,
+    };
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let fake_home = tmp.path().join("home");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&fake_home).unwrap();
+
+    // 1. `~//会话` keeps HOME (does not treat `/会话` as absolute).
+    let tilde_agent = tmp.path().join("tilde-agent");
+    let tilde_sessions = fake_home.join("会话");
+    std::fs::create_dir_all(&tilde_agent).unwrap();
+    std::fs::create_dir_all(&tilde_sessions).unwrap();
+    let tilde_file = tilde_sessions.join("tilde.jsonl");
+    std::fs::write(
+        &tilde_file,
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": "session", "id": "tilde_id", "cwd": ws })
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        tilde_agent.join("settings.json"),
+        serde_json::json!({ "sessionDir": "~//会话" }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_with_home(
+            &ws,
+            "tilde_id",
+            &tilde_agent,
+            Some(&fake_home)
+        ),
+        PiSessionLookup::Found(tilde_file)
+    );
+
+    // 2. Trailing space in directory name is preserved (no trimming).
+    let space_agent = tmp.path().join("space-agent");
+    let space_sessions = tmp.path().join("日本語 ");
+    std::fs::create_dir_all(&space_agent).unwrap();
+    std::fs::create_dir_all(&space_sessions).unwrap();
+    let space_file = space_sessions.join("space.jsonl");
+    std::fs::write(
+        &space_file,
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": "session", "id": "space_id", "cwd": ws })
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        space_agent.join("settings.json"),
+        serde_json::json!({ "sessionDir": space_sessions }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_with_home(
+            &ws,
+            "space_id",
+            &space_agent,
+            Some(&fake_home)
+        ),
+        PiSessionLookup::Found(space_file.clone())
+    );
+
+    // 3. Literal backslash in file:// URL becomes path separator, matching Node fileURLToPath.
+    let bs_agent = tmp.path().join("bs-agent");
+    let bs_sessions = tmp.path().join("my").join("sessions");
+    std::fs::create_dir_all(&bs_agent).unwrap();
+    std::fs::create_dir_all(&bs_sessions).unwrap();
+    let bs_file = bs_sessions.join("bs.jsonl");
+    std::fs::write(
+        &bs_file,
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": "session", "id": "bs_id", "cwd": ws })
+        ),
+    )
+    .unwrap();
+    let bs_url = format!("file://{}\\sessions", tmp.path().join("my").display());
+    std::fs::write(
+        bs_agent.join("settings.json"),
+        serde_json::json!({ "sessionDir": bs_url }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_with_home(
+            &ws,
+            "bs_id",
+            &bs_agent,
+            Some(&fake_home)
+        ),
+        PiSessionLookup::Found(bs_file.clone())
+    );
+
+    // 4. Workspace `.pi/settings.json` with empty `sessionDir` overrides global back to default.
+    let cwd_safe = ws
+        .to_string_lossy()
+        .trim_start_matches(['/', '\\'])
+        .replace(['/', '\\', ':'], "-");
+    let default_dir = bs_agent.join("sessions").join(format!("--{cwd_safe}--"));
+    std::fs::create_dir_all(&default_dir).unwrap();
+    let default_file = default_dir.join("default.jsonl");
+    std::fs::write(
+        &default_file,
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": "session", "id": "default_id", "cwd": ws })
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(ws.join(".pi")).unwrap();
+    std::fs::write(
+        ws.join(".pi").join("settings.json"),
+        serde_json::json!({ "sessionDir": "" }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_with_home(
+            &ws,
+            "default_id",
+            &bs_agent,
+            Some(&fake_home)
+        ),
+        PiSessionLookup::Found(default_file)
+    );
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_with_home(
+            &ws,
+            "bs_id",
+            &bs_agent,
+            Some(&fake_home)
+        ),
+        PiSessionLookup::NotFound
+    );
+
+    // 5. Real PiHarness::start resume passes `--session <exact file>` for trailing space & backslash URL.
+    let argv_log = tmp.path().join("argv.log");
+    let cases = [
+        (
+            "space_id",
+            space_sessions.to_string_lossy().into_owned(),
+            &space_file,
+        ),
+        ("bs_id", bs_url, &bs_file),
+    ];
+    for (sid, setting_val, expected_file) in cases {
+        std::fs::write(
+            ws.join(".pi").join("settings.json"),
+            serde_json::json!({ "sessionDir": setting_val }).to_string(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&argv_log);
+        let state_reply = serde_json::json!({
+            "type": "response",
+            "command": "get_state",
+            "success": true,
+            "data": { "sessionId": sid, "sessionFile": expected_file }
+        })
+        .to_string();
+        let script = tmp.path().join(format!("pi-{sid}.sh"));
+        write_exec_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{log}'\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"type\":\"get_state\"'*) printf '%s\\n' '{reply}' ;;\n  esac\ndone\n",
+                log = argv_log.display(),
+                reply = state_reply
+            ),
+        );
+        let session = PiHarness::with_binary(script.to_string_lossy())
+            .with_local_session_file_verification(true)
+            .start(HarnessSessionConfig {
+                thread_id: ThreadId::new(format!("thr_r11_{sid}")).unwrap(),
+                workspace_path: ws.clone(),
+                trust_mode: TrustMode::NativeLocal,
+                interaction_mode: InteractionMode::Build,
+                model: None,
+                native_session_id: Some(sid.to_owned()),
+                canary_token: None,
+            })
+            .await
+            .unwrap();
+        let logged = std::fs::read_to_string(&argv_log).unwrap();
+        let args: Vec<&str> = logged.lines().collect();
+        let sess_idx = args.iter().position(|a| *a == "--session").unwrap();
+        assert_eq!(args.get(sess_idx + 1).copied(), expected_file.to_str());
+        session.close().await.unwrap();
+    }
+}

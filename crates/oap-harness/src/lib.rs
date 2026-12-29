@@ -45,6 +45,7 @@ pub use pi::{
     pi_rpc_args_for_session, resolve_exact_pi_workspace_session_path,
     resolve_exact_pi_workspace_session_path_for_agent_dir,
     resolve_exact_pi_workspace_session_path_with_dirs,
+    resolve_exact_pi_workspace_session_path_with_home,
 };
 pub use registry::{
     CustomAcpConfig, HarnessRegistry, default_custom_harnesses_path,
