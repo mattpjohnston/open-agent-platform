@@ -684,7 +684,18 @@ fn list_restack_commits_reports_linear_dirty_merge_and_empty_states()
     assert!(back.status.success());
     let merge = Command::new("git")
         .current_dir(root)
-        .args(["merge", "-q", "--no-ff", "side", "-m", "merge side"])
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "merge",
+            "-q",
+            "--no-ff",
+            "side",
+            "-m",
+            "merge side",
+        ])
         .output()?;
     assert!(merge.status.success());
 

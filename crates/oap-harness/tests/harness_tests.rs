@@ -4673,7 +4673,8 @@ fn pi_exact_workspace_session_lookup_rejects_prefix_collisions_bom_and_other_wor
 #[tokio::test]
 async fn pi_unreadable_session_dir_reports_io_error_instead_of_not_found() {
     use oap_harness::{
-        PiHarness, PiSessionLookup, resolve_exact_pi_workspace_session_path_with_dirs,
+        PiHarness, PiSessionLookup, resolve_exact_pi_workspace_session_path_for_agent_dir,
+        resolve_exact_pi_workspace_session_path_with_dirs,
     };
     use std::os::unix::fs::PermissionsExt;
 
@@ -4708,7 +4709,7 @@ async fn pi_unreadable_session_dir_reports_io_error_instead_of_not_found() {
         .with_local_session_file_verification(true)
         .start(HarnessSessionConfig {
             thread_id: ThreadId::new("thr_pi_verify").unwrap(),
-            workspace_path: ws,
+            workspace_path: ws.clone(),
             trust_mode: TrustMode::NativeLocal,
             interaction_mode: InteractionMode::Build,
             model: None,
@@ -4717,4 +4718,79 @@ async fn pi_unreadable_session_dir_reports_io_error_instead_of_not_found() {
         })
         .await;
     assert!(matches!(err, Err(HarnessError::SessionNotFound(_))));
+
+    // Round-8 regressions: file:// URL sessionDir, unreadable settings.json, leading non-json
+    // line, leading NBSP line, and case-sensitive missing-session ID check.
+    let url_agent = tmp.path().join("url-agent");
+    let url_sessions = tmp.path().join("url sessions");
+    std::fs::create_dir_all(&url_agent).unwrap();
+    std::fs::create_dir_all(&url_sessions).unwrap();
+    let encoded_sessions = url_sessions.to_string_lossy().replace(' ', "%20");
+    std::fs::write(
+        url_agent.join("settings.json"),
+        serde_json::json!({ "sessionDir": format!("file://{encoded_sessions}") }).to_string(),
+    )
+    .unwrap();
+    let url_file = url_sessions.join("custom.jsonl");
+    std::fs::write(
+        &url_file,
+        format!(
+            "non-json prelude\n{}\n",
+            serde_json::json!({ "type": "session", "id": "custom", "cwd": ws })
+        ),
+    )
+    .unwrap();
+    let nbsp_file = url_sessions.join("nbsp.jsonl");
+    std::fs::write(
+        &nbsp_file,
+        format!(
+            "\u{00a0}{}\n",
+            serde_json::json!({ "type": "session", "id": "nbsp_id", "cwd": ws })
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_for_agent_dir(&ws, "custom", &url_agent),
+        PiSessionLookup::Found(url_file)
+    );
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_for_agent_dir(&ws, "nbsp_id", &url_agent),
+        PiSessionLookup::NotFound
+    );
+
+    let settings_path = url_agent.join("settings.json");
+    let orig_settings_perms = std::fs::metadata(&settings_path).unwrap().permissions();
+    std::fs::set_permissions(&settings_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let settings_err =
+        resolve_exact_pi_workspace_session_path_for_agent_dir(&ws, "custom", &url_agent);
+    let can_read_settings = std::fs::read_to_string(&settings_path).is_ok();
+    std::fs::set_permissions(&settings_path, orig_settings_perms).unwrap();
+    if !can_read_settings {
+        assert!(
+            matches!(settings_err, PiSessionLookup::IoError(_)),
+            "unreadable settings.json must return IoError, got {settings_err:?}"
+        );
+    }
+
+    // Case-only mismatch in stderr missing-session diagnostic must return Protocol.
+    let case_script = tmp.path().join("pi-case.sh");
+    write_exec_script(
+        &case_script,
+        "#!/bin/sh\nprintf '%s\\n' \"No session found matching 'caseid'\" >&2\nexit 1\n",
+    );
+    let err = PiHarness::with_binary(case_script.to_string_lossy())
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_pi_case").unwrap(),
+            workspace_path: ws,
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: Some("CaseID".to_owned()),
+            canary_token: None,
+        })
+        .await;
+    assert!(
+        matches!(err, Err(HarnessError::Protocol(_))),
+        "case-only mismatch must preserve session ID, got {err:?}"
+    );
 }

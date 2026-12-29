@@ -355,6 +355,23 @@ export function pruneManualBlocks(
   return pruned;
 }
 
+export interface RestackEditReconciliation {
+  readonly manualBlocks: RestackManualBlock[];
+  readonly clearedCommitEdits: readonly string[];
+}
+
+export function normalizeLineEndings(text: string): string {
+  return text.replace(/\r\n?/g, "\n");
+}
+
+export function originalCommitText(
+  sha: string,
+  bySha: ReadonlyMap<string, GitCommitSummary>,
+): string {
+  const meta = bySha.get(sha);
+  return normalizeLineEndings(meta?.message ?? meta?.subject ?? "").trim();
+}
+
 export function computeGroupMessageSegments(
   commits: readonly string[],
   bySha: ReadonlyMap<string, GitCommitSummary>,
@@ -377,10 +394,11 @@ export function computeGroupMessageSegments(
     if (block) {
       if (!emittedBlocks.has(block)) {
         emittedBlocks.add(block);
+        const normalized = normalizeLineEndings(block.text);
         segments.push({
           shas: [...block.shas],
-          text: block.text.trim(),
-          rawText: block.text,
+          text: normalized.trim(),
+          rawText: normalized,
           isManualBlock: true,
           ...(block.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
           ...(block.needsReconciliation ? { needsReconciliation: true } : {}),
@@ -389,7 +407,7 @@ export function computeGroupMessageSegments(
       continue;
     }
     const meta = bySha.get(sha);
-    const raw = commitEdits?.[sha] ?? meta?.message ?? meta?.subject ?? "";
+    const raw = normalizeLineEndings(commitEdits?.[sha] ?? meta?.message ?? meta?.subject ?? "");
     segments.push({
       shas: [sha],
       text: raw.trim(),
@@ -443,7 +461,42 @@ function baselineCommitText(
   commitEdits?: Readonly<Record<string, string>>,
 ): string {
   const meta = bySha.get(sha);
-  return (commitEdits?.[sha] ?? meta?.message ?? meta?.subject ?? "").trim();
+  return normalizeLineEndings(commitEdits?.[sha] ?? meta?.message ?? meta?.subject ?? "").trim();
+}
+
+function startsWithCleanSegment(text: string, needle: string): boolean {
+  if (needle.length === 0 || !text.startsWith(needle)) {
+    return false;
+  }
+  const next = text[needle.length];
+  return next === undefined || next === "\n";
+}
+
+function findUnambiguousInteriorBoundary(
+  text: string,
+  needle: string,
+): number | "ambiguous" | null {
+  if (needle.length === 0) {
+    return null;
+  }
+  const marker = `\n\n${needle}`;
+  let found: number | null = null;
+  let pos = 0;
+  while (pos <= text.length - marker.length) {
+    const idx = text.indexOf(marker, pos);
+    if (idx === -1) {
+      break;
+    }
+    const afterChar = text[idx + marker.length];
+    if (afterChar === undefined || afterChar === "\n") {
+      if (found !== null) {
+        return "ambiguous";
+      }
+      found = idx;
+    }
+    pos = idx + 1;
+  }
+  return found;
 }
 
 function reconcileAgainstSegments(
@@ -452,10 +505,10 @@ function reconcileAgainstSegments(
   groupHadRedacted: boolean,
   bySha: ReadonlyMap<string, GitCommitSummary>,
   commitEdits?: Readonly<Record<string, string>>,
-): RestackManualBlock[] {
+): RestackEditReconciliation {
   let lo = 0;
   let hi = active.length - 1;
-  let rem = nextMessage;
+  let rem = normalizeLineEndings(nextMessage);
   const prefixBlocks: RestackManualBlock[] = [];
   const suffixBlocks: RestackManualBlock[] = [];
 
@@ -475,11 +528,36 @@ function reconcileAgainstSegments(
     hi -= 1;
   }
   while (lo < hi) {
-    const after = stripLeadingSegment(rem, active[lo]!);
+    const seg = active[lo]!;
+    const after = stripLeadingSegment(rem, seg);
     if (after === null) {
       break;
     }
-    const kept = segmentToManualBlock(active[lo]!);
+    const nextNeedle = active[lo + 1]!.text;
+    if (nextNeedle.length > 0 && !startsWithCleanSegment(after, nextNeedle)) {
+      let boundary = findUnambiguousInteriorBoundary(after, nextNeedle);
+      if (boundary === null && nextNeedle.includes("\n")) {
+        const firstLine = nextNeedle.split("\n")[0]!;
+        if (firstLine.length > 0 && firstLine !== seg.text) {
+          boundary = findUnambiguousInteriorBoundary(after, firstLine);
+        }
+      }
+      if (boundary === "ambiguous") {
+        break;
+      }
+      if (typeof boundary === "number") {
+        prefixBlocks.push({
+          shas: [...seg.shas],
+          text: `${seg.rawText}\n\n${after.slice(0, boundary)}`,
+          ...(seg.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
+          ...(seg.needsReconciliation ? { needsReconciliation: true } : {}),
+        });
+        rem = after.slice(boundary + 2);
+        lo += 1;
+        continue;
+      }
+    }
+    const kept = segmentToManualBlock(seg);
     if (kept) {
       prefixBlocks.push(kept);
     }
@@ -489,21 +567,47 @@ function reconcileAgainstSegments(
 
   const middle = active.slice(lo, hi + 1);
   const middleShas = middle.flatMap((s) => s.shas);
-  if (
-    middleShas.length === 1 &&
-    rem.trim() === baselineCommitText(middleShas[0]!, bySha, commitEdits)
-  ) {
-    return [...prefixBlocks, ...suffixBlocks];
+  if (middleShas.length === 1) {
+    const sha = middleShas[0]!;
+    const remTrimmed = rem.trim();
+    if (bySha.has(sha) && remTrimmed === originalCommitText(sha, bySha)) {
+      return {
+        manualBlocks: [...prefixBlocks, ...suffixBlocks],
+        clearedCommitEdits: commitEdits?.[sha] !== undefined ? [sha] : [],
+      };
+    }
+    if (remTrimmed === baselineCommitText(sha, bySha, commitEdits)) {
+      return {
+        manualBlocks: [...prefixBlocks, ...suffixBlocks],
+        clearedCommitEdits: [],
+      };
+    }
+  }
+  if (middle.length === 1 && middle[0]!.isManualBlock && rem.trim() === middle[0]!.text) {
+    const kept = segmentToManualBlock(middle[0]!);
+    if (kept) {
+      return {
+        manualBlocks: [...prefixBlocks, kept, ...suffixBlocks],
+        clearedCommitEdits: [],
+      };
+    }
   }
   const middleRedacted =
     middle.some((s) => Boolean(s.hadRedactedPreview)) ||
     (prefixBlocks.length === 0 && suffixBlocks.length === 0 && groupHadRedacted);
+  const preservesDisputedText = middle.some(
+    (s) => Boolean(s.needsReconciliation) && s.text.length > 0 && rem.includes(s.text),
+  );
   const middleBlock: RestackManualBlock = {
     shas: middleShas,
     text: rem,
     ...(middleRedacted ? { hadRedactedPreview: true } : {}),
+    ...(preservesDisputedText ? { needsReconciliation: true } : {}),
   };
-  return [...prefixBlocks, middleBlock, ...suffixBlocks];
+  return {
+    manualBlocks: [...prefixBlocks, middleBlock, ...suffixBlocks],
+    clearedCommitEdits: [],
+  };
 }
 
 export function reconcileEditedGroupManualBlocks(
@@ -511,7 +615,8 @@ export function reconcileEditedGroupManualBlocks(
   nextMessage: string,
   bySha: ReadonlyMap<string, GitCommitSummary>,
   commitEdits?: Readonly<Record<string, string>>,
-): RestackManualBlock[] {
+): RestackEditReconciliation {
+  const normalizedNext = normalizeLineEndings(nextMessage);
   const groupHadRedacted = Boolean(group.hadRedactedPreview);
   const segments = computeGroupMessageSegments(
     group.commits,
@@ -521,7 +626,7 @@ export function reconcileEditedGroupManualBlocks(
   );
   const active = segments.filter((s) => s.text.length > 0 || s.isManualBlock);
   if (active.length > 1) {
-    return reconcileAgainstSegments(active, nextMessage, groupHadRedacted, bySha, commitEdits);
+    return reconcileAgainstSegments(active, normalizedNext, groupHadRedacted, bySha, commitEdits);
   }
   if (active.length === 1 && active[0]!.shas.length > 1) {
     // Recover individual commit boundaries if an earlier edit collapsed the group and the user
@@ -531,20 +636,33 @@ export function reconcileEditedGroupManualBlocks(
     if (activeBaseline.length > 1) {
       return reconcileAgainstSegments(
         activeBaseline,
-        nextMessage,
+        normalizedNext,
         groupHadRedacted,
         bySha,
         commitEdits,
       );
     }
   }
-  return [
-    {
-      shas: [...group.commits],
-      text: nextMessage,
-      ...(groupHadRedacted ? { hadRedactedPreview: true } : {}),
-    },
-  ];
+  const preservesDisputedText = Boolean(
+    group.needsReconciliation &&
+    group.manualBlocks?.some(
+      (b) =>
+        Boolean(b.needsReconciliation) &&
+        b.text.trim().length > 0 &&
+        normalizedNext.includes(normalizeLineEndings(b.text).trim()),
+    ),
+  );
+  return {
+    manualBlocks: [
+      {
+        shas: [...group.commits],
+        text: normalizedNext,
+        ...(groupHadRedacted ? { hadRedactedPreview: true } : {}),
+        ...(preservesDisputedText ? { needsReconciliation: true } : {}),
+      },
+    ],
+    clearedCommitEdits: [],
+  };
 }
 
 export function buildAutoGroupState(

@@ -11,6 +11,8 @@ import {
   MAX_RESTACK_JSON_PAYLOAD_BYTES,
   buildAutoGroupState,
   isUntouchedSingleCommitGroup,
+  normalizeLineEndings,
+  originalCommitText,
   pruneManualBlocks,
   reconcileEditedGroupManualBlocks,
   utf8ByteLength,
@@ -275,8 +277,7 @@ export function RestackModal(props: RestackModalProps) {
     if (target.commits.length === 1) {
       const sha = target.commits[0]!;
       const meta = bySha.get(sha);
-      const originalMsg = meta?.message ?? meta?.subject ?? "";
-      if (meta && message === originalMsg) {
+      if (meta && normalizeLineEndings(message).trim() === originalCommitText(sha, bySha)) {
         setCommitEdits((prev) => {
           const next = { ...prev };
           delete next[sha];
@@ -315,7 +316,21 @@ export function RestackModal(props: RestackModalProps) {
       );
       return;
     }
-    const manualBlocks = reconcileEditedGroupManualBlocks(target, message, bySha, commitEdits());
+    const { manualBlocks, clearedCommitEdits } = reconcileEditedGroupManualBlocks(
+      target,
+      message,
+      bySha,
+      commitEdits(),
+    );
+    if (clearedCommitEdits.length > 0) {
+      setCommitEdits((prev) => {
+        const next = { ...prev };
+        for (const sha of clearedCommitEdits) {
+          delete next[sha];
+        }
+        return next;
+      });
+    }
     setGroups((prev) =>
       prev.map((g, idx) =>
         idx === groupIndex

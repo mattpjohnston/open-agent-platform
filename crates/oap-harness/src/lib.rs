@@ -43,6 +43,7 @@ pub use pi::{
     PiHarness, PiSessionLookup, encode_pi_abort, encode_pi_follow_up, encode_pi_get_state,
     encode_pi_prompt, encode_pi_steer, is_valid_pi_session_id, parse_pi_line, pi_rpc_args,
     pi_rpc_args_for_session, resolve_exact_pi_workspace_session_path,
+    resolve_exact_pi_workspace_session_path_for_agent_dir,
     resolve_exact_pi_workspace_session_path_with_dirs,
 };
 pub use registry::{

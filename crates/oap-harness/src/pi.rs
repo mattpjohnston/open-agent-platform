@@ -86,12 +86,28 @@ pub fn resolve_exact_pi_workspace_session_path(
     workspace_path: &Path,
     session_id: &str,
 ) -> PiSessionLookup {
-    let agent_dir = pi_agent_dir(workspace_path);
-    let custom_session_dir = pi_custom_session_dir(workspace_path, &agent_dir);
+    let agent_dir = match pi_agent_dir(workspace_path) {
+        Ok(dir) => dir,
+        Err(msg) => return PiSessionLookup::IoError(msg),
+    };
+    resolve_exact_pi_workspace_session_path_for_agent_dir(workspace_path, session_id, &agent_dir)
+}
+
+/// Resolves the exact workspace-local Pi `.jsonl` session file using an explicit Pi agent
+/// directory while still reading workspace/agent `settings.json` (and propagating read errors).
+pub fn resolve_exact_pi_workspace_session_path_for_agent_dir(
+    workspace_path: &Path,
+    session_id: &str,
+    agent_dir: &Path,
+) -> PiSessionLookup {
+    let custom_session_dir = match pi_custom_session_dir(workspace_path, agent_dir) {
+        Ok(dir) => dir,
+        Err(msg) => return PiSessionLookup::IoError(msg),
+    };
     resolve_exact_pi_workspace_session_path_with_dirs(
         workspace_path,
         session_id,
-        &agent_dir,
+        agent_dir,
         custom_session_dir.as_deref(),
     )
 }
@@ -132,47 +148,116 @@ pub fn resolve_exact_pi_workspace_session_path_with_dirs(
     first_io_error.map_or(PiSessionLookup::NotFound, PiSessionLookup::IoError)
 }
 
-fn pi_agent_dir(workspace_path: &Path) -> PathBuf {
+fn pi_agent_dir(workspace_path: &Path) -> Result<PathBuf, &'static str> {
     if let Some(raw) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|v| !v.is_empty()) {
         return normalize_pi_path_from(&raw.to_string_lossy(), workspace_path);
     }
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map_or_else(|| PathBuf::from("."), PathBuf::from);
-    home.join(".pi").join("agent")
+    Ok(home.join(".pi").join("agent"))
 }
 
-fn pi_custom_session_dir(workspace_path: &Path, agent_dir: &Path) -> Option<PathBuf> {
+fn pi_custom_session_dir(
+    workspace_path: &Path,
+    agent_dir: &Path,
+) -> Result<Option<PathBuf>, &'static str> {
     if let Some(raw) = std::env::var_os("PI_CODING_AGENT_SESSION_DIR").filter(|v| !v.is_empty()) {
-        return Some(normalize_pi_path_from(
-            &raw.to_string_lossy(),
-            workspace_path,
-        ));
+        return normalize_pi_path_from(&raw.to_string_lossy(), workspace_path).map(Some);
     }
     for settings_path in [
         workspace_path.join(".pi").join("settings.json"),
         agent_dir.join("settings.json"),
     ] {
-        if let Some(dir) = read_pi_settings_session_dir(&settings_path, workspace_path) {
-            return Some(dir);
+        if let Some(dir) = read_pi_settings_session_dir(&settings_path, workspace_path)? {
+            return Ok(Some(dir));
         }
     }
-    None
+    Ok(None)
 }
 
-fn read_pi_settings_session_dir(path: &Path, workspace_path: &Path) -> Option<PathBuf> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
-    let dir = val
+fn read_pi_settings_session_dir(
+    path: &Path,
+    workspace_path: &Path,
+) -> Result<Option<PathBuf>, &'static str> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("failed to read pi settings file"),
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(None);
+    };
+    let Some(dir) = val
         .get("sessionDir")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    Some(normalize_pi_path_from(dir, workspace_path))
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    normalize_pi_path_from(dir, workspace_path).map(Some)
 }
 
-fn normalize_pi_path_from(raw: &str, base_dir: &Path) -> PathBuf {
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_file_url_to_path(raw: &str) -> Result<PathBuf, &'static str> {
+    let rest = raw
+        .get(7..)
+        .ok_or("invalid file:// sessionDir URL")?
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    let encoded_path = if rest.starts_with('/') {
+        rest
+    } else if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/") {
+        &rest[9..]
+    } else {
+        return Err("unsupported non-local file:// sessionDir URL");
+    };
+    let bytes = encoded_path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("malformed percent-encoding in file:// sessionDir URL");
+            }
+            let hi = hex_val(bytes[i + 1])
+                .ok_or("malformed percent-encoding in file:// sessionDir URL")?;
+            let lo = hex_val(bytes[i + 2])
+                .ok_or("malformed percent-encoding in file:// sessionDir URL")?;
+            let b = (hi << 4) | lo;
+            if b == 0 {
+                return Err("NUL byte in file:// sessionDir URL");
+            }
+            decoded.push(b);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return Err("NUL byte in file:// sessionDir URL");
+            }
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let path_str = String::from_utf8(decoded).map_err(|_| "invalid UTF-8 in file:// URL")?;
+    Ok(PathBuf::from(path_str))
+}
+
+fn normalize_pi_path_from(raw: &str, base_dir: &Path) -> Result<PathBuf, &'static str> {
     let trimmed = raw.trim();
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let path = decode_file_url_to_path(trimmed)?;
+        return Ok(normalize_lexical_abs_from(&path, base_dir));
+    }
     let expanded = if trimmed == "~" {
         std::env::var_os("HOME").map_or_else(|| PathBuf::from("~"), PathBuf::from)
     } else if let Some(rest) = trimmed
@@ -184,7 +269,7 @@ fn normalize_pi_path_from(raw: &str, base_dir: &Path) -> PathBuf {
     } else {
         PathBuf::from(trimmed)
     };
-    normalize_lexical_abs_from(&expanded, base_dir)
+    Ok(normalize_lexical_abs_from(&expanded, base_dir))
 }
 
 fn normalize_lexical_abs_from(path: &Path, base_dir: &Path) -> PathBuf {
@@ -334,13 +419,15 @@ fn read_pi_session_header_limited(path: &Path) -> Result<Option<Value>, std::io:
         let Ok(raw_line) = std::str::from_utf8(&buf) else {
             return Ok(None);
         };
-        // Match Pi 1.12.0's JSON.parse(line) strictly (do NOT strip UTF-8 BOM).
-        let line = raw_line.trim();
-        if line.is_empty() {
+        // Match Pi 1.12.0's readSessionHeader / parseSessionHeaderCandidate:
+        // skip blank and malformed/non-JSON lines (including BOM/NBSP-prefixed lines) until the
+        // first valid JSON value, which must be a "session" header with string "id".
+        let line_no_nl = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        if line_no_nl.trim().is_empty() {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(line) else {
-            return Ok(None);
+        let Ok(val) = serde_json::from_str::<Value>(line_no_nl) else {
+            continue;
         };
         return Ok((val.get("type").and_then(Value::as_str) == Some("session")
             && val.get("id").and_then(Value::as_str).is_some())
@@ -1009,18 +1096,19 @@ fn strip_ansi_csi(input: &str) -> String {
 }
 
 fn is_pi_session_not_found_diag(stdout_diag: &str, stderr_diag: &str, expected_sid: &str) -> bool {
-    let expected_missing = format!(
-        "no session found matching '{}'",
-        expected_sid.to_ascii_lowercase()
-    );
-    let stderr_missing = stderr_diag
-        .lines()
-        .any(|line| strip_ansi_csi(line).trim().to_ascii_lowercase() == expected_missing);
+    let stderr_missing = stderr_diag.lines().any(|line| {
+        let cleaned = strip_ansi_csi(line);
+        let trimmed = cleaned.trim();
+        trimmed
+            .strip_prefix("No session found matching '")
+            .or_else(|| trimmed.strip_prefix("no session found matching '"))
+            .and_then(|rest| rest.strip_suffix('\''))
+            == Some(expected_sid)
+    });
     let stdout_other_project = stdout_diag.lines().any(|line| {
         strip_ansi_csi(line)
             .trim()
-            .to_ascii_lowercase()
-            .starts_with("session found in different project:")
+            .starts_with("Session found in different project:")
     });
     stderr_missing || stdout_other_project
 }
@@ -1405,6 +1493,16 @@ mod tests {
         ));
         assert!(!is_pi_session_not_found_diag(
             "",
+            "No session found matching 'caseid'",
+            "CaseID"
+        ));
+        assert!(is_pi_session_not_found_diag(
+            "",
+            "No session found matching 'CaseID'",
+            "CaseID"
+        ));
+        assert!(!is_pi_session_not_found_diag(
+            "",
             "model 'bad' not found",
             "valid"
         ));
@@ -1418,5 +1516,19 @@ mod tests {
             "startup aborted by hook",
             "valid"
         ));
+    }
+
+    #[test]
+    fn decode_file_url_supports_local_and_rejects_remote_or_nul() {
+        assert_eq!(
+            decode_file_url_to_path("file:///tmp/my%20sessions"),
+            Ok(PathBuf::from("/tmp/my sessions"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("FILE://localhost/tmp/custom?x=1#y"),
+            Ok(PathBuf::from("/tmp/custom"))
+        );
+        assert!(decode_file_url_to_path("file://example.com/tmp/custom").is_err());
+        assert!(decode_file_url_to_path("file:///tmp/bad%00path").is_err());
     }
 }

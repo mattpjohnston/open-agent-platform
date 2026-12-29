@@ -2882,6 +2882,10 @@ if [ "$mode" = "ext_phrase" ]; then
   printf '%s\n' "Extension failed to load: no session found matching profile 'qa'" >&2
   exit 1
 fi
+if [ "$mode" = "case_mismatch" ]; then
+  printf '%s\n' "No session found matching 'PI_R7_SAVED'" >&2
+  exit 1
+fi
 if [ "$mode" = "slow" ]; then
   sleep 2
   exit 0
@@ -3009,7 +3013,10 @@ done
 
     // Quoted model name and prefixed extension error containing "no session found matching"
     // must still preserve native_session_id with zero fresh retry.
-    for (idx, mode) in ["quoted_model", "ext_phrase"].iter().enumerate() {
+    for (idx, mode) in ["quoted_model", "ext_phrase", "case_mismatch"]
+        .iter()
+        .enumerate()
+    {
         fs::write(&flag_path, mode).unwrap();
         let tr: ThreadSendResult = serde_json::from_value(
             rpc_call(
@@ -3041,7 +3048,7 @@ done
             "mode={mode} must keep session ID"
         );
     }
-    assert_eq!(fs::read_to_string(&log_path).unwrap().lines().count(), 3);
+    assert_eq!(fs::read_to_string(&log_path).unwrap().lines().count(), 4);
 
     // Turn 2: timeout preserves native_session_id and names timeout.
     fs::write(&flag_path, "slow").unwrap();
@@ -3110,10 +3117,10 @@ done
     let lines: Vec<&str> = log.lines().collect();
     assert_eq!(
         lines.len(),
-        5,
-        "expected 5 invocations without fresh retry: {log}"
+        6,
+        "expected 6 invocations without fresh retry: {log}"
     );
-    assert!(lines[4].contains("--session pi_r7_saved"), "got {log}");
+    assert!(lines[5].contains("--session pi_r7_saved"), "got {log}");
 
     // Attached thread unrelated startup failure reports startup reason, not "not found".
     let attached: SessionAttachResult = serde_json::from_value(
