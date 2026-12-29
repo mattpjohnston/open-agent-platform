@@ -69,12 +69,23 @@ pub fn pi_rpc_args() -> Vec<String> {
     ]
 }
 
+/// Outcome of resolving an exact workspace-local Pi `.jsonl` session file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PiSessionLookup {
+    /// Exact local session file matching both `session_id` and workspace `cwd`.
+    Found(PathBuf),
+    /// Confirmed absent (missing dir/file, invalid ID, or no matching local session).
+    NotFound,
+    /// Unexpected filesystem error while reading session storage.
+    IoError(&'static str),
+}
+
 /// Resolves the exact workspace-local Pi `.jsonl` session file matching `session_id` without
 /// prefix matching, cross-workspace fallback, or directory creation.
 pub fn resolve_exact_pi_workspace_session_path(
     workspace_path: &Path,
     session_id: &str,
-) -> Option<PathBuf> {
+) -> PiSessionLookup {
     let agent_dir = pi_agent_dir(workspace_path);
     let custom_session_dir = pi_custom_session_dir(workspace_path, &agent_dir);
     resolve_exact_pi_workspace_session_path_with_dirs(
@@ -92,29 +103,33 @@ pub fn resolve_exact_pi_workspace_session_path_with_dirs(
     session_id: &str,
     agent_dir: &Path,
     custom_session_dir: Option<&Path>,
-) -> Option<PathBuf> {
+) -> PiSessionLookup {
     if !is_valid_pi_session_id(session_id) {
-        return None;
+        return PiSessionLookup::NotFound;
     }
     let candidates = pi_candidate_workspace_paths(workspace_path);
-    let default_dirs: Vec<PathBuf> = candidates
-        .iter()
-        .map(|cwd| pi_default_session_dir_path(cwd, agent_dir))
-        .collect();
-    if let Some(custom_dir) = custom_session_dir {
-        let dir = normalize_lexical_abs_from(custom_dir, workspace_path);
-        let dir_canon = std::fs::canonicalize(&dir).ok();
-        let filter_cwd = !default_dirs
-            .iter()
-            .any(|d| d == &dir || dir_canon.as_ref().is_some_and(|c| d == c));
-        return find_exact_pi_session_in_dir(&dir, session_id, filter_cwd, &candidates);
-    }
-    for dir in &default_dirs {
-        if let Some(found) = find_exact_pi_session_in_dir(dir, session_id, false, &candidates) {
-            return Some(found);
+    let mut default_dirs: Vec<PathBuf> = Vec::new();
+    for cwd in &candidates {
+        let dir = pi_default_session_dir_path(cwd, agent_dir);
+        if !default_dirs.iter().any(|d| d == &dir) {
+            default_dirs.push(dir);
         }
     }
-    None
+    if let Some(custom_dir) = custom_session_dir {
+        let dir = normalize_lexical_abs_from(custom_dir, workspace_path);
+        return find_exact_pi_session_in_dir(&dir, session_id, workspace_path, &candidates);
+    }
+    let mut first_io_error = None;
+    for dir in &default_dirs {
+        match find_exact_pi_session_in_dir(dir, session_id, workspace_path, &candidates) {
+            PiSessionLookup::Found(found) => return PiSessionLookup::Found(found),
+            PiSessionLookup::IoError(msg) => {
+                first_io_error.get_or_insert(msg);
+            }
+            PiSessionLookup::NotFound => {}
+        }
+    }
+    first_io_error.map_or(PiSessionLookup::NotFound, PiSessionLookup::IoError)
 }
 
 fn pi_agent_dir(workspace_path: &Path) -> PathBuf {
@@ -220,79 +235,147 @@ fn pi_default_session_dir_path(resolved_cwd: &Path, agent_dir: &Path) -> PathBuf
         .join(format!("--{safe}--"))
 }
 
+fn pi_header_cwd_matches_workspace(
+    header: &Value,
+    workspace_path: &Path,
+    candidate_cwds: &[PathBuf],
+) -> bool {
+    let Some(raw_cwd) = header
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let lexical = normalize_lexical_abs_from(Path::new(raw_cwd), workspace_path);
+    let mut hdr_candidates = vec![lexical.clone()];
+    if let Ok(canon) = std::fs::canonicalize(&lexical)
+        && canon != lexical
+    {
+        hdr_candidates.push(canon);
+    }
+    hdr_candidates
+        .iter()
+        .any(|hc| candidate_cwds.iter().any(|cc| cc == hc))
+}
+
 fn find_exact_pi_session_in_dir(
     dir: &Path,
     session_id: &str,
-    filter_cwd: bool,
+    workspace_path: &Path,
     candidate_cwds: &[PathBuf],
-) -> Option<PathBuf> {
-    let read_dir = std::fs::read_dir(dir).ok()?;
-    let mut paths: Vec<PathBuf> = read_dir
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
-        })
-        .collect();
+) -> PiSessionLookup {
+    let read_dir = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return PiSessionLookup::NotFound;
+        }
+        Err(_) => return PiSessionLookup::IoError("failed to read pi session directory"),
+    };
+    let mut paths = Vec::new();
+    let mut saw_io_error = false;
+    for entry in read_dir {
+        let Ok(entry) = entry else {
+            saw_io_error = true;
+            continue;
+        };
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+        {
+            paths.push(path);
+        }
+    }
     paths.sort();
     for path in paths {
-        let Some(header) = read_pi_session_header_limited(&path) else {
-            continue;
+        let header = match read_pi_session_header_limited(&path) {
+            Ok(Some(h)) => h,
+            Ok(None) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                saw_io_error = true;
+                continue;
+            }
         };
         if header.get("id").and_then(Value::as_str) != Some(session_id) {
             continue;
         }
-        if filter_cwd {
-            let Some(raw_cwd) = header
-                .get("cwd")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let hdr_candidates = pi_candidate_workspace_paths(Path::new(raw_cwd));
-            if !hdr_candidates
-                .iter()
-                .any(|hc| candidate_cwds.iter().any(|cc| cc == hc))
-            {
-                continue;
-            }
+        // Always check header cwd (even for default dirs), because /tmp/a/b and /tmp/a-b
+        // collide on `--tmp-a-b--`.
+        if !pi_header_cwd_matches_workspace(&header, workspace_path, candidate_cwds) {
+            continue;
         }
-        return Some(path);
+        return PiSessionLookup::Found(path);
     }
-    None
+    if saw_io_error {
+        PiSessionLookup::IoError("failed to read pi session header")
+    } else {
+        PiSessionLookup::NotFound
+    }
 }
 
-fn read_pi_session_header_limited(path: &Path) -> Option<Value> {
-    let file = std::fs::File::open(path).ok()?;
+fn read_pi_session_header_limited(path: &Path) -> Result<Option<Value>, std::io::Error> {
+    let file = std::fs::File::open(path)?;
     let mut reader = StdBufReader::new(file.take((MAX_PI_SESSION_HEADER_SCAN_BYTES as u64) + 1));
     let mut scanned = 0usize;
     let mut buf = Vec::new();
     while scanned < MAX_PI_SESSION_HEADER_SCAN_BYTES {
         buf.clear();
-        let n = reader.read_until(b'\n', &mut buf).ok()?;
+        let n = reader.read_until(b'\n', &mut buf)?;
         if n == 0 {
-            return None;
+            return Ok(None);
         }
         scanned += n;
         if scanned > MAX_PI_SESSION_HEADER_SCAN_BYTES {
-            return None;
+            return Ok(None);
         }
-        let line = std::str::from_utf8(&buf)
-            .ok()?
-            .trim_start_matches('\u{feff}')
-            .trim();
+        let Ok(raw_line) = std::str::from_utf8(&buf) else {
+            return Ok(None);
+        };
+        // Match Pi 1.12.0's JSON.parse(line) strictly (do NOT strip UTF-8 BOM).
+        let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
-        let val: Value = serde_json::from_str(line).ok()?;
-        return (val.get("type").and_then(Value::as_str) == Some("session")
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            return Ok(None);
+        };
+        return Ok((val.get("type").and_then(Value::as_str) == Some("session")
             && val.get("id").and_then(Value::as_str).is_some())
-        .then_some(val);
+        .then_some(val));
     }
-    None
+    Ok(None)
+}
+
+fn verify_pi_session_file_for_workspace(
+    file_path: &Path,
+    expected_sid: &str,
+    workspace_path: &Path,
+) -> Result<(), HarnessError> {
+    let header = match read_pi_session_header_limited(file_path) {
+        Ok(Some(h)) => h,
+        Ok(None) => {
+            return Err(HarnessError::SessionNotFound(
+                "pi resolved an invalid session file",
+            ));
+        }
+        Err(_) => {
+            return Err(HarnessError::Protocol(
+                "failed to verify resumed pi session file",
+            ));
+        }
+    };
+    let candidates = pi_candidate_workspace_paths(workspace_path);
+    if header.get("id").and_then(Value::as_str) != Some(expected_sid)
+        || !pi_header_cwd_matches_workspace(&header, workspace_path, &candidates)
+    {
+        return Err(HarnessError::SessionNotFound(
+            "pi resolved a session from a different workspace",
+        ));
+    }
+    Ok(())
 }
 
 /// Returns `true` when `raw` matches Pi 1.12.0's strict session ID syntax and cannot trigger
@@ -322,6 +405,13 @@ pub fn is_valid_pi_session_id(raw: &str) -> bool {
 /// extensions and MCP configuration in `TrustMode::NativeLocal` (gated by digest-keyed trust
 /// grants). Passes `--session <id>` (existing-session-only) and `--model <model>` when configured.
 pub fn pi_rpc_args_for_session(cfg: &HarnessSessionConfig) -> Vec<String> {
+    pi_rpc_args_with_session_override(cfg, None)
+}
+
+fn pi_rpc_args_with_session_override(
+    cfg: &HarnessSessionConfig,
+    session_arg_override: Option<&str>,
+) -> Vec<String> {
     let mut args = if cfg.trust_mode == TrustMode::VaultSandbox {
         pi_rpc_args()
     } else {
@@ -333,7 +423,10 @@ pub fn pi_rpc_args_for_session(cfg: &HarnessSessionConfig) -> Vec<String> {
         args.push("--model".to_owned());
         args.push(model.trim().to_owned());
     }
-    if let Some(ref sid) = cfg.native_session_id
+    if let Some(override_arg) = session_arg_override {
+        args.push("--session".to_owned());
+        args.push(override_arg.to_owned());
+    } else if let Some(ref sid) = cfg.native_session_id
         && !sid.trim().is_empty()
     {
         args.push("--session".to_owned());
@@ -348,8 +441,8 @@ pub fn encode_pi_get_state() -> Result<String, HarnessError> {
         .map_err(|_| HarnessError::Protocol("failed to encode pi get_state"))
 }
 
-/// Extracts `data.sessionId` from a Pi `response` frame for `command: "get_state"`.
-fn extract_pi_get_state_session_id(line: &str) -> Option<String> {
+/// Extracts `(data.sessionId, data.sessionFile)` from a Pi `response` frame for `get_state`.
+fn extract_pi_get_state(line: &str) -> Option<(String, Option<String>)> {
     let val: Value = serde_json::from_str(line.trim()).ok()?;
     if val.get("type").and_then(Value::as_str) != Some("response") {
         return None;
@@ -360,11 +453,19 @@ fn extract_pi_get_state_session_id(line: &str) -> Option<String> {
     if val.get("success").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    val.pointer("/data/sessionId")
+    let session_id = val
+        .pointer("/data/sessionId")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+        .map(ToOwned::to_owned)?;
+    let session_file = val
+        .pointer("/data/sessionFile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Some((session_id, session_file))
 }
 
 /// Encodes a `pi --mode rpc` prompt command frame (terminated with LF by caller).
@@ -608,6 +709,7 @@ pub struct PiHarness {
     binary: String,
     pipe_holder_timeout: Duration,
     resume_get_state_timeout: Duration,
+    resolve_local_session_file: bool,
 }
 
 impl Default for PiHarness {
@@ -623,6 +725,7 @@ impl PiHarness {
             binary: "pi".to_owned(),
             pipe_holder_timeout: DEFAULT_PI_PIPE_HOLDER_TIMEOUT,
             resume_get_state_timeout: DEFAULT_PI_RESUME_GET_STATE_TIMEOUT,
+            resolve_local_session_file: true,
         }
     }
 
@@ -632,6 +735,7 @@ impl PiHarness {
             binary: binary.into(),
             pipe_holder_timeout: DEFAULT_PI_PIPE_HOLDER_TIMEOUT,
             resume_get_state_timeout: DEFAULT_PI_RESUME_GET_STATE_TIMEOUT,
+            resolve_local_session_file: false,
         }
     }
 
@@ -647,6 +751,14 @@ impl PiHarness {
     #[must_use]
     pub const fn with_resume_get_state_timeout(mut self, timeout: Duration) -> Self {
         self.resume_get_state_timeout = timeout;
+        self
+    }
+
+    /// Enables or disables resolving an exact workspace-local `.jsonl` session file before
+    /// spawning `pi --mode rpc --session <file>`.
+    #[must_use]
+    pub const fn with_local_session_file_verification(mut self, enabled: bool) -> Self {
+        self.resolve_local_session_file = enabled;
         self
     }
 }
@@ -693,31 +805,23 @@ impl Harness for PiHarness {
         &self,
         cfg: HarnessSessionConfig,
     ) -> Result<Box<dyn HarnessSession>, HarnessError> {
-        let requested_sid = cfg
-            .native_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        if let Some(ref sid) = requested_sid
-            && !is_valid_pi_session_id(sid)
-        {
-            return Err(HarnessError::SessionNotFound(
-                "pi session ID is not valid for exact workspace resume",
-            ));
-        }
+        let (requested_sid, session_arg_override) =
+            resolve_pi_resume_session_arg(&cfg, self.resolve_local_session_file)?;
         let mut cmd = Command::new(&self.binary);
-        cmd.args(pi_rpc_args_for_session(&cfg))
-            .current_dir(&cfg.workspace_path)
-            .env_remove("OAP_AUTH_TOKEN")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(if requested_sid.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .kill_on_drop(true);
+        cmd.args(pi_rpc_args_with_session_override(
+            &cfg,
+            session_arg_override.as_deref(),
+        ))
+        .current_dir(&cfg.workspace_path)
+        .env_remove("OAP_AUTH_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(if requested_sid.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .kill_on_drop(true);
         apply_canary_env(&mut cmd, cfg.canary_token.as_deref());
 
         let mut child = cmd.spawn().map_err(|err| {
@@ -754,15 +858,28 @@ impl Harness for PiHarness {
         let probe = if write_ok {
             probe_pi_startup_state(&mut reader, probe_timeout).await
         } else {
-            PiStartupProbe::Closed {
-                stdout_diag: String::new(),
+            // Child may have exited before reading stdin (EPIPE) after writing a diagnostic to
+            // stdout; drain stdout briefly so cross-project diagnostics are not lost to the race.
+            match probe_pi_startup_state(&mut reader, Duration::from_millis(250)).await {
+                PiStartupProbe::Closed { stdout_diag }
+                | PiStartupProbe::TimedOut { stdout_diag } => {
+                    PiStartupProbe::Closed { stdout_diag }
+                }
+                other @ PiStartupProbe::SessionState { .. } => other,
             }
         };
         if let Some(expected_sid) = requested_sid.as_deref() {
-            verify_pi_resume_startup(&mut child, stderr_task, expected_sid, probe).await?;
+            verify_pi_resume_startup(
+                &mut child,
+                stderr_task,
+                &cfg.workspace_path,
+                expected_sid,
+                probe,
+            )
+            .await?;
             initial_session_id = Some(expected_sid.to_owned());
-        } else if let PiStartupProbe::SessionId(sid) = probe {
-            initial_session_id = Some(sid);
+        } else if let PiStartupProbe::SessionState { session_id, .. } = probe {
+            initial_session_id = Some(session_id);
         }
 
         let (events_tx, _) = broadcast::channel(1024);
@@ -792,6 +909,38 @@ impl Harness for PiHarness {
 
 const MAX_PI_STARTUP_DIAG_BYTES: usize = 4096;
 
+fn resolve_pi_resume_session_arg(
+    cfg: &HarnessSessionConfig,
+    resolve_local_session_file: bool,
+) -> Result<(Option<String>, Option<String>), HarnessError> {
+    let requested_sid = cfg
+        .native_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let Some(ref sid) = requested_sid else {
+        return Ok((None, None));
+    };
+    if !is_valid_pi_session_id(sid) {
+        return Err(HarnessError::SessionNotFound(
+            "pi session ID is not valid for exact workspace resume",
+        ));
+    }
+    if !resolve_local_session_file {
+        return Ok((requested_sid, None));
+    }
+    match resolve_exact_pi_workspace_session_path(&cfg.workspace_path, sid) {
+        PiSessionLookup::Found(path) => {
+            Ok((requested_sid, Some(path.to_string_lossy().into_owned())))
+        }
+        PiSessionLookup::NotFound => Err(HarnessError::SessionNotFound(
+            "pi session not found in workspace",
+        )),
+        PiSessionLookup::IoError(msg) => Err(HarnessError::Protocol(msg)),
+    }
+}
+
 fn spawn_bounded_stderr_drain(
     mut stderr: tokio::process::ChildStderr,
 ) -> tokio::task::JoinHandle<String> {
@@ -812,9 +961,16 @@ fn spawn_bounded_stderr_drain(
 }
 
 enum PiStartupProbe {
-    SessionId(String),
-    Closed { stdout_diag: String },
-    TimedOut { stdout_diag: String },
+    SessionState {
+        session_id: String,
+        session_file: Option<String>,
+    },
+    Closed {
+        stdout_diag: String,
+    },
+    TimedOut {
+        stdout_diag: String,
+    },
 }
 
 fn append_bounded_utf8_line(dst: &mut String, line: &str, max_bytes: usize) {
@@ -834,9 +990,39 @@ fn append_bounded_utf8_line(dst: &mut String, line: &str, max_bytes: usize) {
     dst.push_str(&line[..end]);
 }
 
-fn is_pi_session_not_found_diag(combined_lower: &str) -> bool {
-    combined_lower.contains("no session found matching")
-        || combined_lower.contains("session found in different project")
+fn strip_ansi_csi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for seq in chars.by_ref() {
+                if ('@'..='~').contains(&seq) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_pi_session_not_found_diag(stdout_diag: &str, stderr_diag: &str, expected_sid: &str) -> bool {
+    let expected_missing = format!(
+        "no session found matching '{}'",
+        expected_sid.to_ascii_lowercase()
+    );
+    let stderr_missing = stderr_diag
+        .lines()
+        .any(|line| strip_ansi_csi(line).trim().to_ascii_lowercase() == expected_missing);
+    let stdout_other_project = stdout_diag.lines().any(|line| {
+        strip_ansi_csi(line)
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("session found in different project:")
+    });
+    stderr_missing || stdout_other_project
 }
 
 async fn probe_pi_startup_state(
@@ -848,8 +1034,11 @@ async fn probe_pi_startup_state(
     loop {
         match tokio::time::timeout_at(deadline, reader.next_line()).await {
             Ok(Ok(Some(line))) => {
-                if let Some(sid) = extract_pi_get_state_session_id(&line) {
-                    return PiStartupProbe::SessionId(sid);
+                if let Some((session_id, session_file)) = extract_pi_get_state(&line) {
+                    return PiStartupProbe::SessionState {
+                        session_id,
+                        session_file,
+                    };
                 }
                 if !line.trim_start().starts_with('{') {
                     append_bounded_utf8_line(&mut diag, &line, MAX_PI_STARTUP_DIAG_BYTES);
@@ -864,19 +1053,34 @@ async fn probe_pi_startup_state(
 async fn verify_pi_resume_startup(
     child: &mut Child,
     stderr_task: Option<tokio::task::JoinHandle<String>>,
+    workspace_path: &Path,
     expected_sid: &str,
     probe: PiStartupProbe,
 ) -> Result<(), HarnessError> {
     let (stdout_diag, timed_out) = match probe {
-        PiStartupProbe::SessionId(actual_sid) => {
-            if actual_sid == expected_sid {
-                return Ok(());
+        PiStartupProbe::SessionState {
+            session_id,
+            session_file,
+        } => {
+            if session_id != expected_sid {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(HarnessError::SessionNotFound(
+                    "pi resolved a different session ID than requested",
+                ));
             }
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err(HarnessError::SessionNotFound(
-                "pi resolved a different session ID than requested",
-            ));
+            if let Some(ref file) = session_file
+                && let Err(err) = verify_pi_session_file_for_workspace(
+                    Path::new(file),
+                    expected_sid,
+                    workspace_path,
+                )
+            {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(err);
+            }
+            return Ok(());
         }
         PiStartupProbe::Closed { stdout_diag } => (stdout_diag, false),
         PiStartupProbe::TimedOut { stdout_diag } => (stdout_diag, true),
@@ -903,8 +1107,7 @@ async fn verify_pi_resume_startup(
             .unwrap_or_default(),
         None => String::new(),
     };
-    let combined_lower = format!("{stdout_diag}\n{stderr_diag}").to_ascii_lowercase();
-    if is_pi_session_not_found_diag(&combined_lower) {
+    if is_pi_session_not_found_diag(&stdout_diag, &stderr_diag, expected_sid) {
         Err(HarnessError::SessionNotFound(
             "pi session not found in workspace",
         ))
@@ -1008,7 +1211,7 @@ fn dispatch_pi_line(
     reader_native: &Arc<StdMutex<Option<String>>>,
     reader_tx: &broadcast::Sender<HarnessEvent>,
 ) {
-    if let Some(sid) = extract_pi_get_state_session_id(line)
+    if let Some((sid, _)) = extract_pi_get_state(line)
         && let Ok(mut g) = reader_native.lock()
     {
         *g = Some(sid);
@@ -1176,15 +1379,44 @@ mod tests {
     #[test]
     fn pi_missing_diag_only_matches_exact_pi_messages() {
         assert!(is_pi_session_not_found_diag(
-            "no session found matching 'missing-42'"
+            "",
+            "\x1b[31mNo session found matching 'missing-42'\x1b[39m",
+            "missing-42"
         ));
         assert!(is_pi_session_not_found_diag(
-            "session found in different project: /other"
+            "\x1b[33mSession found in different project: /other\x1b[39m\nAborted.",
+            "",
+            "missing-42"
         ));
-        assert!(!is_pi_session_not_found_diag("model 'bad' not found"));
         assert!(!is_pi_session_not_found_diag(
-            "extension error: enoent opening plugin.js"
+            "",
+            "Error: Model \"no session found matching\" not found. Use --list-models to see available models.",
+            "valid"
         ));
-        assert!(!is_pi_session_not_found_diag("startup aborted by hook"));
+        assert!(!is_pi_session_not_found_diag(
+            "",
+            "Extension failed to load: no session found matching profile 'qa'",
+            "valid"
+        ));
+        assert!(!is_pi_session_not_found_diag(
+            "",
+            "No session found matching 'different-id'",
+            "valid"
+        ));
+        assert!(!is_pi_session_not_found_diag(
+            "",
+            "model 'bad' not found",
+            "valid"
+        ));
+        assert!(!is_pi_session_not_found_diag(
+            "",
+            "extension error: enoent opening plugin.js",
+            "valid"
+        ));
+        assert!(!is_pi_session_not_found_diag(
+            "",
+            "startup aborted by hook",
+            "valid"
+        ));
     }
 }

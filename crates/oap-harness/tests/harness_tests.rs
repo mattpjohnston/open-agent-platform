@@ -4416,10 +4416,13 @@ async fn pi_resume_uses_existing_session_only_and_fails_closed() {
     assert_eq!(sess.native_session_id().as_deref(), Some("sess_abc-1.2"));
     sess.close().await.unwrap();
 
-    // 5. Unrelated exit 1 (including unknown model containing "not found", extension failure,
-    //    or "aborted") returns Protocol, NOT SessionNotFound.
+    // 5. Unrelated exit 1 (including unknown model containing "not found", quoted missing-session
+    //    phrases, extension failure, or mismatched ID in missing-session diag) returns Protocol.
     for msg in [
         "Model 'bad-model' not found",
+        r#"Error: Model \"no session found matching\" not found. Use --list-models to see available models."#,
+        "Extension failed to load: no session found matching profile 'qa'",
+        "No session found matching 'different-id'",
         "Extension failed to load: ENOENT config.json",
         "No models available. Startup aborted.",
     ] {
@@ -4435,6 +4438,48 @@ async fn pi_resume_uses_existing_session_only_and_fails_closed() {
             "expected Protocol for {msg:?}, got {err:?}"
         );
     }
+
+    // 5b. ANSI-colored exact missing-session stderr line returns SessionNotFound.
+    write_exec_script(
+        &script,
+        "#!/bin/sh\nprintf '\\033[31mNo session found matching '\\''sess_abc-1.2'\\''\\033[39m\\n' >&2\nexit 1\n",
+    );
+    let err = PiHarness::with_binary(script.to_string_lossy())
+        .start(cfg.clone())
+        .await;
+    assert!(matches!(err, Err(HarnessError::SessionNotFound(_))));
+
+    // 5c. Post-start get_state returning a sessionFile from a different workspace fails closed.
+    let other_ws = tmp.path().join("other-ws");
+    std::fs::create_dir_all(&other_ws).unwrap();
+    let other_file = tmp.path().join("other-ws-session.jsonl");
+    std::fs::write(
+        &other_file,
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": "session", "id": "sess_abc-1.2", "cwd": other_ws })
+        ),
+    )
+    .unwrap();
+    write_exec_script(
+        &script,
+        &format!(
+            "#!/bin/sh\nread -r _\nprintf '%s\\n' '{}'\nsleep 1\n",
+            serde_json::json!({
+                "type": "response",
+                "command": "get_state",
+                "success": true,
+                "data": { "sessionId": "sess_abc-1.2", "sessionFile": other_file }
+            })
+        ),
+    );
+    let err = PiHarness::with_binary(script.to_string_lossy())
+        .start(cfg.clone())
+        .await;
+    assert!(
+        matches!(err, Err(HarnessError::SessionNotFound(_))),
+        "cross-workspace sessionFile must fail closed, got {err:?}"
+    );
 
     // 6. Configurable short resume timeout fails with Protocol naming timeout.
     write_exec_script(&script, "#!/bin/sh\nsleep 2\n");
@@ -4463,15 +4508,19 @@ async fn pi_resume_uses_existing_session_only_and_fails_closed() {
 }
 
 #[test]
-fn pi_exact_workspace_session_lookup_rejects_prefix_and_other_workspaces() {
-    use oap_harness::resolve_exact_pi_workspace_session_path_with_dirs;
+fn pi_exact_workspace_session_lookup_rejects_prefix_collisions_bom_and_other_workspaces() {
+    use oap_harness::{PiSessionLookup, resolve_exact_pi_workspace_session_path_with_dirs};
 
     let tmp = tempfile::TempDir::new().unwrap();
     let agent_dir = tmp.path().join("agent");
     let ws_a = tmp.path().join("ws-a");
     let ws_b = tmp.path().join("ws-b");
+    let ws_slash = tmp.path().join("a").join("b");
+    let ws_dash = tmp.path().join("a-b");
     std::fs::create_dir_all(&ws_a).unwrap();
     std::fs::create_dir_all(&ws_b).unwrap();
+    std::fs::create_dir_all(&ws_slash).unwrap();
+    std::fs::create_dir_all(&ws_dash).unwrap();
 
     let safe_dir = |ws: &std::path::Path| {
         let s = ws.to_string_lossy();
@@ -4482,8 +4531,11 @@ fn pi_exact_workspace_session_lookup_rejects_prefix_and_other_workspaces() {
     };
     let dir_a = safe_dir(&ws_a);
     let dir_b = safe_dir(&ws_b);
+    let dir_collide = safe_dir(&ws_slash);
+    assert_eq!(dir_collide, safe_dir(&ws_dash));
     std::fs::create_dir_all(&dir_a).unwrap();
     std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::create_dir_all(&dir_collide).unwrap();
 
     let prefix_file = dir_a.join("2026-01-01_other.jsonl");
     std::fs::write(
@@ -4491,6 +4543,15 @@ fn pi_exact_workspace_session_lookup_rejects_prefix_and_other_workspaces() {
         format!(
             "{}\n",
             serde_json::json!({ "type": "session", "id": "sess_abc-extra", "cwd": ws_a })
+        ),
+    )
+    .unwrap();
+    let bom_file = dir_a.join("2026-01-01_bom.jsonl");
+    std::fs::write(
+        &bom_file,
+        format!(
+            "\u{feff}{}\n",
+            serde_json::json!({ "type": "session", "id": "sess_bom", "cwd": ws_a })
         ),
     )
     .unwrap();
@@ -4503,18 +4564,42 @@ fn pi_exact_workspace_session_lookup_rejects_prefix_and_other_workspaces() {
         ),
     )
     .unwrap();
+    // Colliding directory name: header belongs to .../a-b, NOT .../a/b.
+    let collide_file = dir_collide.join("cross.jsonl");
+    std::fs::write(
+        &collide_file,
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": "session", "id": "collide", "cwd": ws_dash })
+        ),
+    )
+    .unwrap();
 
-    // Missing exact ID with prefix-matching local session MUST return None.
+    // Missing exact ID with prefix-matching local session MUST return NotFound.
     assert_eq!(
         resolve_exact_pi_workspace_session_path_with_dirs(&ws_a, "sess_abc", &agent_dir, None),
-        None
+        PiSessionLookup::NotFound
     );
-    // Session belonging to another workspace MUST return None.
+    // Session belonging to another workspace MUST return NotFound.
     assert_eq!(
         resolve_exact_pi_workspace_session_path_with_dirs(&ws_a, "sess_other_ws", &agent_dir, None),
-        None
+        PiSessionLookup::NotFound
     );
-    // Exact local ID resolves to the exact .jsonl file.
+    // UTF-8 BOM-prefixed header MUST return NotFound (matching Pi 1.12.0 JSON.parse).
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_with_dirs(&ws_a, "sess_bom", &agent_dir, None),
+        PiSessionLookup::NotFound
+    );
+    // Colliding default dir name MUST reject header cwd belonging to ws_dash.
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_with_dirs(&ws_slash, "collide", &agent_dir, None),
+        PiSessionLookup::NotFound
+    );
+    // Exact matching workspace resolves cleanly.
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_with_dirs(&ws_dash, "collide", &agent_dir, None),
+        PiSessionLookup::Found(collide_file)
+    );
     assert_eq!(
         resolve_exact_pi_workspace_session_path_with_dirs(
             &ws_a,
@@ -4522,14 +4607,15 @@ fn pi_exact_workspace_session_lookup_rejects_prefix_and_other_workspaces() {
             &agent_dir,
             None
         ),
-        Some(prefix_file)
+        PiSessionLookup::Found(prefix_file)
     );
 
-    // Custom sessionDir filters strictly by header cwd.
+    // Custom sessionDir filters strictly by header cwd and resolves relative cwd "." from ws_a.
     let custom_dir = tmp.path().join("custom-sessions");
     std::fs::create_dir_all(&custom_dir).unwrap();
     let custom_a = custom_dir.join("a.jsonl");
     let custom_b = custom_dir.join("b.jsonl");
+    let custom_rel = custom_dir.join("rel.jsonl");
     std::fs::write(
         &custom_a,
         format!(
@@ -4546,6 +4632,14 @@ fn pi_exact_workspace_session_lookup_rejects_prefix_and_other_workspaces() {
         ),
     )
     .unwrap();
+    std::fs::write(
+        &custom_rel,
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": "session", "id": "sess_custom_rel", "cwd": "." })
+        ),
+    )
+    .unwrap();
     assert_eq!(
         resolve_exact_pi_workspace_session_path_with_dirs(
             &ws_a,
@@ -4553,7 +4647,7 @@ fn pi_exact_workspace_session_lookup_rejects_prefix_and_other_workspaces() {
             &agent_dir,
             Some(&custom_dir)
         ),
-        None
+        PiSessionLookup::NotFound
     );
     assert_eq!(
         resolve_exact_pi_workspace_session_path_with_dirs(
@@ -4562,6 +4656,65 @@ fn pi_exact_workspace_session_lookup_rejects_prefix_and_other_workspaces() {
             &agent_dir,
             Some(&custom_dir)
         ),
-        Some(custom_a)
+        PiSessionLookup::Found(custom_a)
     );
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_with_dirs(
+            &ws_a,
+            "sess_custom_rel",
+            &agent_dir,
+            Some(&custom_dir)
+        ),
+        PiSessionLookup::Found(custom_rel)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_unreadable_session_dir_reports_io_error_instead_of_not_found() {
+    use oap_harness::{
+        PiHarness, PiSessionLookup, resolve_exact_pi_workspace_session_path_with_dirs,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let agent_dir = tmp.path().join("agent");
+    let ws = tmp.path().join("ws");
+    let locked_dir = tmp.path().join("locked-sessions");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&locked_dir).unwrap();
+    let orig_perms = std::fs::metadata(&locked_dir).unwrap().permissions();
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let res = resolve_exact_pi_workspace_session_path_with_dirs(
+        &ws,
+        "sess_locked",
+        &agent_dir,
+        Some(&locked_dir),
+    );
+    let mut is_root = false;
+    if std::fs::read_dir(&locked_dir).is_ok() {
+        is_root = true;
+    }
+    std::fs::set_permissions(&locked_dir, orig_perms).unwrap();
+    if !is_root {
+        assert!(
+            matches!(res, PiSessionLookup::IoError(_)),
+            "unreadable dir must report IoError, got {res:?}"
+        );
+    }
+
+    // With local session file verification enabled on a missing session, start returns SessionNotFound.
+    let err = PiHarness::with_binary("/bin/false")
+        .with_local_session_file_verification(true)
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_pi_verify").unwrap(),
+            workspace_path: ws,
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: Some("sess_missing_local".to_owned()),
+            canary_token: None,
+        })
+        .await;
+    assert!(matches!(err, Err(HarnessError::SessionNotFound(_))));
 }

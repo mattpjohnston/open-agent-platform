@@ -2615,7 +2615,13 @@ async fn pi_attach_rejects_paths_and_fails_closed_when_missing_in_workspace() {
 printf '%s\n' "$*" >> "{}"
 case "$*" in
   *"--session "*)
-    printf '%s\n' "No session found matching requested id" >&2
+    sid=""
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "--session" ]; then sid="$arg"; break; fi
+      prev="$arg"
+    done
+    printf '%s\n' "No session found matching '$sid'" >&2
     exit 1
     ;;
   *)
@@ -2868,6 +2874,14 @@ if [ "$mode" = "fail" ]; then
   printf '%s\n' "Model 'bad-model' not found" >&2
   exit 1
 fi
+if [ "$mode" = "quoted_model" ]; then
+  printf '%s\n' 'Error: Model "no session found matching" not found. Use --list-models to see available models.' >&2
+  exit 1
+fi
+if [ "$mode" = "ext_phrase" ]; then
+  printf '%s\n' "Extension failed to load: no session found matching profile 'qa'" >&2
+  exit 1
+fi
 if [ "$mode" = "slow" ]; then
   sleep 2
   exit 0
@@ -2993,6 +3007,42 @@ done
     );
     assert_eq!(fs::read_to_string(&log_path).unwrap().lines().count(), 1);
 
+    // Quoted model name and prefixed extension error containing "no session found matching"
+    // must still preserve native_session_id with zero fresh retry.
+    for (idx, mode) in ["quoted_model", "ext_phrase"].iter().enumerate() {
+        fs::write(&flag_path, mode).unwrap();
+        let tr: ThreadSendResult = serde_json::from_value(
+            rpc_call(
+                &mut ws,
+                &format!("pi_r8_neg_{idx}"),
+                RpcMethod::ThreadSend,
+                serde_json::to_value(ThreadSendParams {
+                    command_id: CommandId::new(format!("cmd_pi_r8_neg_{idx}")).unwrap(),
+                    thread_id: ord.thread.id.clone(),
+                    prompt: format!("turn neg {mode}"),
+                    delivery_mode: None,
+                    interaction_mode: None,
+                    harness: None,
+                    harness_id: None,
+                    model: None,
+                    review_comment_ids: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let tg_neg =
+            wait_for_turn_completed(&mut ws, &ord.thread.id, tr.turn_id.as_ref().unwrap()).await;
+        assert_eq!(
+            tg_neg.thread.native_session_id.as_deref(),
+            Some("pi_r7_saved"),
+            "mode={mode} must keep session ID"
+        );
+    }
+    assert_eq!(fs::read_to_string(&log_path).unwrap().lines().count(), 3);
+
     // Turn 2: timeout preserves native_session_id and names timeout.
     fs::write(&flag_path, "slow").unwrap();
     let t2: ThreadSendResult = serde_json::from_value(
@@ -3060,10 +3110,10 @@ done
     let lines: Vec<&str> = log.lines().collect();
     assert_eq!(
         lines.len(),
-        3,
-        "expected 3 invocations without fresh retry: {log}"
+        5,
+        "expected 5 invocations without fresh retry: {log}"
     );
-    assert!(lines[2].contains("--session pi_r7_saved"), "got {log}");
+    assert!(lines[4].contains("--session pi_r7_saved"), "got {log}");
 
     // Attached thread unrelated startup failure reports startup reason, not "not found".
     let attached: SessionAttachResult = serde_json::from_value(

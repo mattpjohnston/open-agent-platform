@@ -2986,15 +2986,20 @@ fn build_safe_thread_terminal_argv(
             }
             // Pass the exact workspace-local .jsonl path so Pi 1.12.0 takes its direct-path
             // branch instead of falling back to prefix matching or cross-workspace prompts.
-            let exact_path =
-                oap_harness::resolve_exact_pi_workspace_session_path(workspace_path, &safe_sid)
-                    .ok_or_else(|| {
-                        RpcCallError::new(
-                            RpcErrorCode::NotFound,
-                            "Pi session was not found in this workspace; cannot open terminal for a missing or cross-workspace Pi session",
-                        )
-                    })?;
-            exact_path.to_string_lossy().into_owned()
+            match oap_harness::resolve_exact_pi_workspace_session_path(workspace_path, &safe_sid) {
+                oap_harness::PiSessionLookup::Found(exact_path) => {
+                    exact_path.to_string_lossy().into_owned()
+                }
+                oap_harness::PiSessionLookup::NotFound => {
+                    return Err(RpcCallError::new(
+                        RpcErrorCode::NotFound,
+                        "Pi session was not found in this workspace; cannot open terminal for a missing or cross-workspace Pi session",
+                    ));
+                }
+                oap_harness::PiSessionLookup::IoError(msg) => {
+                    return Err(RpcCallError::new(RpcErrorCode::InternalError, msg));
+                }
+            }
         } else {
             safe_sid
         };
