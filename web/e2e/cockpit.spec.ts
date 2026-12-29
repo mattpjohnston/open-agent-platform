@@ -582,7 +582,7 @@ test("6. curated /handoff switches harness/model and opens clean child session",
   }
 });
 
-test("7. offline stale-state preserves last known evidence and recovers on reconnect", async ({
+test("7. reconnect restores session evidence and shows only the pending decision", async ({
   page,
 }) => {
   const srv = await startOAPServer();
@@ -600,39 +600,80 @@ test("7. offline stale-state preserves last known evidence and recovers on recon
       kind: "assistant",
       content: "Preserved evidence line before disconnect",
     });
+    const resolvedWhileAway = await apiPost(srv.baseURL, `/api/v1/sessions/${sid}/permissions`, {
+      tool_name: "skip_existing_report",
+      summary: "Skip the existing report",
+    });
+    const pending = await apiPost(srv.baseURL, `/api/v1/sessions/${sid}/permissions`, {
+      tool_name: "write_new_report",
+      summary: "Write the verification report",
+    });
+    await apiPost(srv.baseURL, "/api/v1/sessions", {
+      repo: "org/other-session",
+      prompt: "Unrelated work",
+      harness: "native",
+      trust_mode: "native_local",
+    });
+    const decisionCard = (tool: string) =>
+      page.getByRole("region", { name: `Tool permission request: ${tool}`, exact: true });
+    const resolvedCard = decisionCard("skip_existing_report");
+    const pendingCard = decisionCard("write_new_report");
+    const evidence = (line: string) =>
+      page.getByTestId("thread-stream").getByText(line, { exact: true });
+    const before = evidence("Preserved evidence line before disconnect");
+    const after = evidence("Recovered evidence line after reconnect");
 
     const guard = await attachStrictBrowserGuards(page, srv.baseURL);
     await signInOperator(page, srv.baseURL);
-    await expect(page.getByTestId("thread-stream")).toContainText(
-      "Preserved evidence line before disconnect",
-    );
+    await page.getByRole("button", { name: /org\/offline-repo/ }).click();
+    await expect(before).toBeVisible();
+    await expect(resolvedCard).toBeVisible();
+    await expect(pendingCard).toBeVisible();
 
     // Stop server to simulate disconnect; wait for stale banner while evidence remains visible.
     await srv.stop();
     await expect(page.getByTestId("stale-offline-banner")).toBeVisible();
-    await expect(page.getByTestId("thread-stream")).toContainText(
-      "Preserved evidence line before disconnect",
-    );
+    await expect(before).toBeVisible();
+    await page.context().setOffline(true);
 
-    // Restart server on the same port and SQLite state dir, write a post-restart turn,
-    // and verify automatic SSE server.connected recovery (or manual Reconnect click) restores both.
     restarted = await startOAPServer({ port: srv.port, stateDir: srv.stateDir });
     await apiPost(restarted.baseURL, `/api/v1/sessions/${sid}/turns`, {
       delivery: "steer",
       kind: "assistant",
       content: "Recovered evidence line after reconnect",
     });
-    const reconnectBtn = page.getByTestId("reconnect-btn");
-    if (await reconnectBtn.isVisible().catch(() => false)) {
-      await reconnectBtn.click({ timeout: 1000 }).catch(() => undefined);
-    }
+    await apiPost(
+      restarted.baseURL,
+      `/api/v1/sessions/${sid}/permissions/${String(resolvedWhileAway.id)}/reject`,
+    );
+    await page.context().setOffline(false);
+
     await expect(page.getByTestId("stale-offline-banner")).toHaveCount(0);
-    await expect(page.getByTestId("thread-stream")).toContainText(
-      "Preserved evidence line before disconnect",
-    );
-    await expect(page.getByTestId("thread-stream")).toContainText(
-      "Recovered evidence line after reconnect",
-    );
+    await expect(page.getByTestId("session-header")).toContainText("org/offline-repo");
+    await expect(before).toHaveCount(1);
+    await expect(after).toHaveCount(1);
+    await expect(resolvedCard).toHaveCount(0);
+    await expect(pendingCard).toContainText("Write the verification report");
+
+    const approvalPath = `/api/v1/sessions/${sid}/permissions/${String(pending.id)}/approve`;
+    const [approval] = await Promise.all([
+      page.waitForResponse(`${restarted.baseURL}${approvalPath}`),
+      pendingCard.getByRole("button", { name: "Approve Tool" }).click(),
+    ]);
+    expect(approval.ok()).toBe(true);
+    expect(await approval.json()).toMatchObject({ id: pending.id, decision: "approved" });
+    await expect(pendingCard).toHaveCount(0);
+    const detail = await fetch(`${restarted.baseURL}/api/v1/sessions/${sid}`, {
+      headers: { Authorization: `Bearer ${OP_TOKEN}` },
+    });
+    expect(detail.ok).toBe(true);
+    expect(await detail.json()).toMatchObject({
+      session: { id: sid },
+      permissions: expect.arrayContaining([
+        expect.objectContaining({ id: resolvedWhileAway.id, decision: "rejected" }),
+        expect.objectContaining({ id: pending.id, decision: "approved" }),
+      ]),
+    });
 
     // Note: intentionally stopping the backend triggers browser network fetch console error;
     // verify zero CSP violations, zero page errors, and zero outbound URLs.
