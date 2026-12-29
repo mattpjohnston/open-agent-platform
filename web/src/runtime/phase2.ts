@@ -328,6 +328,7 @@ export interface RestackDraftGroup {
   readonly restorePoint?: RestackGroupRestorePoint;
   readonly dormantDisputes?: RestackDormantDisputes;
   readonly dormantRedactedDrafts?: readonly string[];
+  readonly textKey?: number;
 }
 
 export interface RestackMessageSegment {

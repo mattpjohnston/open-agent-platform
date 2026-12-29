@@ -4222,8 +4222,8 @@ describe("Wave 4 Round-6 regressions", () => {
     const typeChars = (ta: HTMLTextAreaElement, text: string, prefix = "") => {
       for (let i = 1; i <= text.length; i += 1) {
         fireEvent.input(ta, { target: { value: `${prefix}${text.slice(0, i)}` } });
+        flush();
       }
-      flush();
     };
 
     const taintedB = "beta revised\n\nsecret v2\n\n[REDACTED]";
@@ -4264,6 +4264,7 @@ describe("Wave 4 Round-6 regressions", () => {
     const bPrefixTa = screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement;
     typeChars(bPrefixTa, "fix: beta");
     fireEvent.input(bPrefixTa, { target: { value: "fix: bet" } });
+    flush();
     fireEvent.input(bPrefixTa, { target: { value: "fresh [REDACTED]" } });
     flush();
     expectRedactedCards([]);
@@ -4272,10 +4273,12 @@ describe("Wave 4 Round-6 regressions", () => {
     await confirmTaintedB("ws_r21_single_b_clear_undo");
     const bClearTa = screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement;
     fireEvent.input(bClearTa, { target: { value: "" } });
+    flush();
     fireEvent.input(bClearTa, { target: { value: "fix: beta" } });
     flush();
     expectRedactedCards([]);
     fireEvent.input(bClearTa, { target: { value: "" } });
+    flush();
     fireEvent.input(bClearTa, { target: { value: taintedB } });
     flush();
     expectRedactedCards([1]);
@@ -4300,10 +4303,12 @@ describe("Wave 4 Round-6 regressions", () => {
     expectRedactedCards([0]);
     const abClearTa = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
     fireEvent.input(abClearTa, { target: { value: "" } });
+    flush();
     fireEvent.input(abClearTa, { target: { value: "feat: alpha\n\nfix: beta" } });
     flush();
     expectRedactedCards([]);
     fireEvent.input(abClearTa, { target: { value: "" } });
+    flush();
     fireEvent.input(abClearTa, { target: { value: "feat: alpha\n\nfix: beta [REDACTED]" } });
     flush();
     expectRedactedCards([0]);
@@ -4329,19 +4334,20 @@ describe("Wave 4 Round-6 regressions", () => {
     const suffix = " [REDACTED]";
     for (let i = suffix.length - 1; i >= 0; i -= 1) {
       fireEvent.input(abBsTa, { target: { value: `${baseAB}${suffix.slice(0, i)}` } });
+      flush();
     }
-    flush();
     expectRedactedCards([]);
     fireEvent.input(abBsTa, { target: { value: `${baseAB}${suffix}` } });
     flush();
     expectRedactedCards([0]);
     typeChars(abBsTa, "fix: beta", "feat: alpha\n\n");
     fireEvent.input(abBsTa, { target: { value: "feat: alpha\n\nfix: bet" } });
+    flush();
     fireEvent.input(abBsTa, { target: { value: "feat: alpha\n\nfresh [REDACTED]" } });
     flush();
     expectRedactedCards([]);
 
-    // 6. Merged tainted AB typing undo, Confirm keeps dormant fingerprints, and Reset rotates ids.
+    // 6. Merged tainted AB typing undo, Confirm keeps older dormant fingerprint, and Reset rotates ids.
     await confirmTaintedB("ws_r21_merged_ab_type");
     fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[0]!);
     flush();
@@ -4369,18 +4375,22 @@ describe("Wave 4 Round-6 regressions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Confirm message" }));
     flush();
     fireEvent.input(bKeepTa, { target: { value: "" } });
+    flush();
+    fireEvent.input(bKeepTa, { target: { value: "fix: beta" } });
+    flush();
+    expectRedactedCards([]);
+    fireEvent.input(bKeepTa, { target: { value: taintedB } });
+    flush();
+    expectRedactedCards([1]);
     fireEvent.input(bKeepTa, { target: { value: "fix: beta" } });
     flush();
     expectRedactedCards([]);
     fireEvent.input(bKeepTa, { target: { value: taintedBAlt } });
     flush();
     expectRedactedCards([1]);
-    fireEvent.input(bKeepTa, { target: { value: taintedB } });
-    flush();
-    expectRedactedCards([1]);
 
     await loadCommits("ws_r21_reset_card_ids", [cA, cB]);
-    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[0]!);
     flush();
     fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
       target: { value: "Unified AB" },
@@ -4397,6 +4407,82 @@ describe("Wave 4 Round-6 regressions", () => {
     const afterTa = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
     expect(afterTa).not.toBe(beforeTa);
     expect(afterTa.id).not.toBe(beforeId);
+
+    // 7. Round-22 Astra B3: two-space formatting return on a disputed 1-commit card revives
+    //    the redaction advisory and keeps it through Confirm and Submit.
+    await loadCommits("ws_r22_format_revive_redacted", [cA, cB, cSecret]);
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[1]!);
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 2 commit message"), {
+      target: { value: taintedB },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    const bFmtTa = screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement;
+    fireEvent.input(bFmtTa, { target: { value: "fix: beta" } });
+    flush();
+    expectRedactedCards([]);
+    fireEvent.input(bFmtTa, { target: { value: "beta  revised\n\nsecret v2\n\n[REDACTED]" } });
+    flush();
+    expect(screen.getByTestId("restack-reconcile-warning")).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: "Restack & verify tree" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expectRedactedCards([]);
+    fireEvent.input(bFmtTa, { target: { value: taintedB } });
+    flush();
+    expect(screen.getByTestId("restack-reconcile-warning")).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: "Restack & verify tree" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expectRedactedCards([1]);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm message" }));
+    flush();
+    expectRedactedCards([1]);
+    await submitAndExpect([
+      { message: "", commits: [cA.sha], preserve_original_message: true },
+      { message: taintedB, commits: [cB.sha] },
+      { message: "", commits: [cSecret.sha], preserve_original_message: true },
+    ]);
+
+    // 8. Round-22 Opus B1 & Astra B1/B2: Merge, Move, Split, and Squash remount affected textareas
+    //    while keeping untouched sibling textareas and button focus intact.
+    await loadCommits("ws_r22_regroup_fresh_textarea", [cA, cB, cSecret]);
+    const ta1_0 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    const ta3_0 = screen.getByLabelText("Group 3 commit message") as HTMLTextAreaElement;
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[0]!);
+    flush();
+    const ta1_1 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    const ta3_1 = screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement;
+    expect(ta1_1).not.toBe(ta1_0);
+    expect(ta3_1).toBe(ta3_0);
+    const moveDownBtn = screen.getByRole("button", { name: `Move commit ${cA.short_sha} down` });
+    moveDownBtn.focus();
+    fireEvent.click(moveDownBtn);
+    flush();
+    const ta1_2 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    const ta3_2 = screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement;
+    expect(ta1_2).not.toBe(ta1_1);
+    expect(ta3_2).toBe(ta3_0);
+    const group1Card = screen.getByTestId("restack-groups").querySelector(".restack-group-card")!;
+    expect(group1Card.contains(document.activeElement)).toBe(true);
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    const ta1_3 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    const ta3_3 = screen.getByLabelText("Group 3 commit message") as HTMLTextAreaElement;
+    expect(ta1_3).not.toBe(ta1_2);
+    expect(ta3_3).toBe(ta3_0);
+    fireEvent.click(screen.getByRole("button", { name: `Move commit ${cA.short_sha} up` }));
+    flush();
+    const ta1_4 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    const ta3_4 = screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement;
+    expect(ta1_4).not.toBe(ta1_3);
+    expect(ta3_4).toBe(ta3_0);
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    const ta1_5 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    expect(ta1_5).not.toBe(ta1_4);
   });
 
   const runBlockedRestackAttacks = async (

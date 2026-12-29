@@ -303,6 +303,12 @@ export function RestackModal(props: RestackModalProps) {
         target.needsReconciliation &&
         normalizeDisputeText(message) === normalizeDisputeText(target.message)
       ) {
+        const hadRedacted = Boolean(
+          target.hadRedactedPreview ||
+          meta?.message_redacted ||
+          redactedCommitEdits()[sha] ||
+          revivedRedacted,
+        );
         setGroups((prev) =>
           prev.map((g, idx) =>
             idx === groupIndex
@@ -310,7 +316,12 @@ export function RestackModal(props: RestackModalProps) {
                   ...g,
                   message,
                   originalSha: undefined,
-                  manualBlocks: g.manualBlocks?.map((b) => ({ ...b, text: message })),
+                  hadRedactedPreview: hadRedacted,
+                  manualBlocks: g.manualBlocks?.map((b) => ({
+                    ...b,
+                    text: message,
+                    ...(hadRedacted ? { hadRedactedPreview: true } : {}),
+                  })),
                   dormantRedactedDrafts: nextDormantRedacted,
                   ...(hasDormant ? { dormantDisputes: dormant } : {}),
                 }
@@ -587,7 +598,7 @@ export function RestackModal(props: RestackModalProps) {
     );
     setGroups([
       {
-        id: `grp_squash_${Date.now()}`,
+        id: `grp_squash_${++resetGen}`,
         commits: shas,
         ...auto,
       },
@@ -615,6 +626,7 @@ export function RestackModal(props: RestackModalProps) {
         id: target.id,
         commits: mergedCommits,
         ...auto,
+        textKey: ++resetGen,
       };
       next.splice(groupIndex, 1);
       return next;
@@ -653,9 +665,10 @@ export function RestackModal(props: RestackModalProps) {
         id: grp.id,
         commits: remaining,
         ...remAuto,
+        textKey: ++resetGen,
       };
       next.splice(groupIndex + 1, 0, {
-        id: `grp_split_${sha.slice(0, 7)}_${Date.now()}`,
+        id: `grp_split_${sha.slice(0, 7)}_${++resetGen}`,
         commits: [sha],
         ...splitAuto,
         message: splitMessage,
@@ -690,6 +703,7 @@ export function RestackModal(props: RestackModalProps) {
                 id: g.id,
                 commits: reordered,
                 ...auto,
+                textKey: ++resetGen,
               }
             : g,
         );
@@ -717,6 +731,7 @@ export function RestackModal(props: RestackModalProps) {
             id: g.id,
             commits: srcCommits,
             ...srcAuto,
+            textKey: ++resetGen,
           };
         }
         if (i === destGroupIdx) {
@@ -725,6 +740,7 @@ export function RestackModal(props: RestackModalProps) {
             id: g.id,
             commits: destCommits,
             ...destAuto,
+            textKey: ++resetGen,
           };
         }
         return g;
@@ -981,14 +997,20 @@ export function RestackModal(props: RestackModalProps) {
                                   </button>
                                 </Show>
                               </div>
-                              <textarea
-                                id={`oap-restack-msg-${group().id}`}
-                                rows={3}
-                                class="text-input"
-                                value={group().message}
-                                disabled={draftControlsDisabled()}
-                                onInput={(ev) => updateGroupMessage(gIdx(), ev.currentTarget.value)}
-                              />
+                              <For each={[group().textKey ?? 0]}>
+                                {() => (
+                                  <textarea
+                                    id={`oap-restack-msg-${group().id}`}
+                                    rows={3}
+                                    class="text-input"
+                                    value={group().message}
+                                    disabled={draftControlsDisabled()}
+                                    onInput={(ev) =>
+                                      updateGroupMessage(gIdx(), ev.currentTarget.value)
+                                    }
+                                  />
+                                )}
+                              </For>
                               <Show when={group().needsReconciliation}>
                                 <div
                                   class="onboarding-error modal-kv-row"
