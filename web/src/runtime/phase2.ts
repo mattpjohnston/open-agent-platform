@@ -311,6 +311,11 @@ export interface RestackGroupRestorePoint {
   readonly manualBlocks: readonly RestackManualBlock[];
 }
 
+export interface RestackDormantDisputes {
+  readonly texts: readonly string[];
+  readonly empty: boolean;
+}
+
 export interface RestackDraftGroup {
   readonly id: string;
   readonly message: string;
@@ -321,6 +326,8 @@ export interface RestackDraftGroup {
   readonly manualBlocks?: readonly RestackManualBlock[];
   readonly needsReconciliation?: boolean;
   readonly restorePoint?: RestackGroupRestorePoint;
+  readonly dormantDisputes?: RestackDormantDisputes;
+  readonly dormantRedactedTexts?: readonly string[];
 }
 
 export interface RestackMessageSegment {
@@ -358,6 +365,28 @@ function blockDisputedTexts(block: RestackManualBlock): string[] {
   }
   const norm = normalizeDisputeText(block.text);
   return norm.length > 0 ? [norm] : [];
+}
+
+export function collectGroupDisputes(group: RestackDraftGroup): RestackDormantDisputes {
+  const texts = new Set<string>(group.dormantDisputes?.texts ?? []);
+  let empty = Boolean(group.dormantDisputes?.empty);
+  for (const b of group.manualBlocks ?? []) {
+    if (b.hasEmptyDispute) {
+      empty = true;
+    }
+    const list =
+      b.disputedTexts && b.disputedTexts.length > 0
+        ? b.disputedTexts
+        : b.needsReconciliation
+          ? blockDisputedTexts(b)
+          : [];
+    for (const disputed of list) {
+      if (disputed.length > 0) {
+        texts.add(disputed);
+      }
+    }
+  }
+  return { texts: [...texts], empty };
 }
 
 export function pruneManualBlocks(
@@ -402,6 +431,8 @@ export function pruneManualBlocks(
 export interface RestackEditReconciliation {
   readonly manualBlocks: RestackManualBlock[];
   readonly clearedCommitEdits: readonly string[];
+  readonly dormantDisputes?: RestackDormantDisputes;
+  readonly restoredOriginals?: boolean;
 }
 
 export function normalizeLineEndings(text: string): string {
@@ -467,6 +498,8 @@ export function reconcileEditedGroupManualBlocks(
   commitEdits?: Readonly<Record<string, string>>,
   redactedCommitEdits?: Readonly<Record<string, boolean>>,
 ): RestackEditReconciliation {
+  const collected = collectGroupDisputes(group);
+  const dormantDisputes = collected.texts.length > 0 || collected.empty ? collected : undefined;
   const normalizedNext = normalizeLineEndings(nextMessage);
   const nextTrimmed = normalizedNext.trim();
   const prevTrimmed = normalizeLineEndings(group.message).trim();
@@ -474,14 +507,24 @@ export function reconcileEditedGroupManualBlocks(
     return {
       manualBlocks: (group.manualBlocks ?? []).map(cloneManualBlock),
       clearedCommitEdits: [],
+      ...(dormantDisputes ? { dormantDisputes } : {}),
     };
   }
+  const matchesOriginals =
+    group.commits.length > 0 &&
+    group.commits.every((sha) => bySha.has(sha) && originalCommitText(sha, bySha).length > 0) &&
+    nextTrimmed === group.commits.map((sha) => originalCommitText(sha, bySha)).join("\n\n");
   // Check the card's last rebuilt restore point before baseline/originals so undo preserves
   // confirmed, cleared, and merged edits even when joined text matches the original commits.
   if (group.restorePoint && nextTrimmed === group.restorePoint.trimmedMessage) {
+    const hasNoCommitEdits = group.commits.every((sha) => commitEdits?.[sha] === undefined);
+    const restoredOriginals =
+      matchesOriginals && hasNoCommitEdits && group.restorePoint.manualBlocks.length === 0;
     return {
       manualBlocks: group.restorePoint.manualBlocks.map(cloneManualBlock),
       clearedCommitEdits: [],
+      ...(dormantDisputes ? { dormantDisputes } : {}),
+      ...(restoredOriginals ? { restoredOriginals: true } : {}),
     };
   }
   // Check the user's single-commit edits baseline before original commit text so moving a
@@ -498,43 +541,26 @@ export function reconcileEditedGroupManualBlocks(
     activeBaseline.length === group.commits.length &&
     nextTrimmed === activeBaseline.map((s) => s.text).join("\n\n")
   ) {
+    const hasNoCommitEdits = group.commits.every((sha) => commitEdits?.[sha] === undefined);
     return {
       manualBlocks: [],
       clearedCommitEdits: [],
+      ...(dormantDisputes ? { dormantDisputes } : {}),
+      ...(matchesOriginals && hasNoCommitEdits ? { restoredOriginals: true } : {}),
     };
   }
-  if (
-    group.commits.length > 0 &&
-    group.commits.every((sha) => bySha.has(sha) && originalCommitText(sha, bySha).length > 0)
-  ) {
-    const origCombined = group.commits.map((sha) => originalCommitText(sha, bySha)).join("\n\n");
-    if (nextTrimmed === origCombined) {
-      return {
-        manualBlocks: [],
-        clearedCommitEdits: group.commits.filter((sha) => commitEdits?.[sha] !== undefined),
-      };
-    }
+  if (matchesOriginals) {
+    return {
+      manualBlocks: [],
+      clearedCommitEdits: group.commits.filter((sha) => commitEdits?.[sha] !== undefined),
+      ...(dormantDisputes ? { dormantDisputes } : {}),
+      restoredOriginals: true,
+    };
   }
-  const groupHadRedacted = Boolean(group.hadRedactedPreview);
-  const allDisputedSet = new Set<string>();
-  let hasEmptyDispute = false;
-  for (const b of group.manualBlocks ?? []) {
-    if (b.hasEmptyDispute) {
-      hasEmptyDispute = true;
-    }
-    const list =
-      b.disputedTexts && b.disputedTexts.length > 0
-        ? b.disputedTexts
-        : b.needsReconciliation
-          ? blockDisputedTexts(b)
-          : [];
-    for (const disputed of list) {
-      if (disputed.length > 0) {
-        allDisputedSet.add(disputed);
-      }
-    }
-  }
-  const allDisputed = [...allDisputedSet];
+  const revivedRedacted = Boolean(group.dormantRedactedTexts?.includes(nextTrimmed));
+  const groupHadRedacted = Boolean(group.hadRedactedPreview || revivedRedacted);
+  const allDisputed = collected.texts;
+  const hasEmptyDispute = collected.empty;
   const nextDisputeNorm = normalizeDisputeText(normalizedNext);
   const stillDisputed = hasEmptyDispute || allDisputed.some((d) => nextDisputeNorm.includes(d));
   return {
@@ -549,6 +575,7 @@ export function reconcileEditedGroupManualBlocks(
       },
     ],
     clearedCommitEdits: [],
+    ...(dormantDisputes ? { dormantDisputes } : {}),
   };
 }
 

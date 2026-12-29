@@ -10,6 +10,7 @@ import type {
 import {
   MAX_RESTACK_JSON_PAYLOAD_BYTES,
   buildAutoGroupState,
+  collectGroupDisputes,
   isUntouchedSingleCommitGroup,
   normalizeDisputeText,
   normalizeLineEndings,
@@ -19,6 +20,7 @@ import {
   utf8ByteLength,
   validateRestackDraft,
   type RestackDraftGroup,
+  type RestackManualBlock,
 } from "../runtime/phase2";
 
 const FOCUSABLE_SELECTOR =
@@ -282,6 +284,10 @@ export function RestackModal(props: RestackModalProps) {
     if (target.commits.length === 1) {
       const sha = target.commits[0]!;
       const meta = bySha.get(sha);
+      const dormant = collectGroupDisputes(target);
+      const hasDormant = dormant.texts.length > 0 || dormant.empty;
+      const nextTrimmed = normalizeLineEndings(message).trim();
+      const revivedRedacted = Boolean(target.dormantRedactedTexts?.includes(nextTrimmed));
       if (
         target.needsReconciliation &&
         normalizeDisputeText(message) === normalizeDisputeText(target.message)
@@ -293,13 +299,76 @@ export function RestackModal(props: RestackModalProps) {
                   ...g,
                   message,
                   originalSha: undefined,
+                  manualBlocks: g.manualBlocks?.map((b) => ({ ...b, text: message })),
+                  ...(hasDormant ? { dormantDisputes: dormant } : {}),
                 }
               : g,
           ),
         );
         return;
       }
-      if (meta && normalizeLineEndings(message).trim() === originalCommitText(sha, bySha)) {
+      const nextNorm = normalizeDisputeText(message);
+      const matchesDispute =
+        (dormant.empty && nextNorm.length === 0) || dormant.texts.includes(nextNorm);
+      if (matchesDispute) {
+        const hadRedacted = Boolean(
+          target.hadRedactedPreview ||
+          meta?.message_redacted ||
+          redactedCommitEdits()[sha] ||
+          revivedRedacted,
+        );
+        setCommitEdits((prev) => {
+          if (prev[sha] === undefined) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[sha];
+          return next;
+        });
+        setRedactedCommitEdits((prev) => {
+          if (prev[sha] === undefined) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[sha];
+          return next;
+        });
+        const disputedBlock: RestackManualBlock = {
+          shas: [sha],
+          text: message,
+          ...(hadRedacted ? { hadRedactedPreview: true } : {}),
+          needsReconciliation: true,
+          ...(dormant.texts.length > 0 ? { disputedTexts: [...dormant.texts] } : {}),
+          ...(dormant.empty ? { hasEmptyDispute: true } : {}),
+        };
+        setGroups((prev) =>
+          prev.map((g, idx) =>
+            idx === groupIndex
+              ? {
+                  ...g,
+                  message,
+                  originalSha: undefined,
+                  hadRedactedPreview: hadRedacted,
+                  manualBlocks: [disputedBlock],
+                  userEdited: true,
+                  needsReconciliation: true,
+                  dormantDisputes: dormant,
+                  restorePoint: {
+                    trimmedMessage: nextTrimmed,
+                    manualBlocks: [disputedBlock],
+                  },
+                }
+              : g,
+          ),
+        );
+        return;
+      }
+      if (meta && nextTrimmed === originalCommitText(sha, bySha)) {
+        const prevTrimmed = normalizeLineEndings(target.message).trim();
+        const nextDormantRedacted =
+          target.hadRedactedPreview && prevTrimmed.length > 0 && !meta.message_redacted
+            ? Array.from(new Set([...(target.dormantRedactedTexts ?? []), prevTrimmed]))
+            : target.dormantRedactedTexts;
         setCommitEdits((prev) => {
           const next = { ...prev };
           delete next[sha];
@@ -324,8 +393,10 @@ export function RestackModal(props: RestackModalProps) {
                   manualBlocks: [],
                   userEdited: false,
                   needsReconciliation: false,
+                  dormantDisputes: hasDormant ? dormant : undefined,
+                  dormantRedactedTexts: nextDormantRedacted,
                   restorePoint: {
-                    trimmedMessage: normalizeLineEndings(message).trim(),
+                    trimmedMessage: nextTrimmed,
                     manualBlocks: [],
                   },
                 }
@@ -335,7 +406,10 @@ export function RestackModal(props: RestackModalProps) {
         return;
       }
       const hadRedacted = Boolean(
-        target.hadRedactedPreview || meta?.message_redacted || redactedCommitEdits()[sha],
+        target.hadRedactedPreview ||
+        meta?.message_redacted ||
+        redactedCommitEdits()[sha] ||
+        revivedRedacted,
       );
       setCommitEdits((prev) => ({ ...prev, [sha]: message }));
       if (hadRedacted) {
@@ -352,8 +426,9 @@ export function RestackModal(props: RestackModalProps) {
                 manualBlocks: [],
                 userEdited: false,
                 needsReconciliation: false,
+                dormantDisputes: hasDormant ? dormant : undefined,
                 restorePoint: {
-                  trimmedMessage: normalizeLineEndings(message).trim(),
+                  trimmedMessage: nextTrimmed,
                   manualBlocks: [],
                 },
               }
@@ -362,13 +437,14 @@ export function RestackModal(props: RestackModalProps) {
       );
       return;
     }
-    const { manualBlocks, clearedCommitEdits } = reconcileEditedGroupManualBlocks(
-      target,
-      message,
-      bySha,
-      commitEdits(),
-      redactedCommitEdits(),
-    );
+    const { manualBlocks, clearedCommitEdits, dormantDisputes, restoredOriginals } =
+      reconcileEditedGroupManualBlocks(
+        target,
+        message,
+        bySha,
+        commitEdits(),
+        redactedCommitEdits(),
+      );
     let nextRedactedEdits = redactedCommitEdits();
     if (clearedCommitEdits.length > 0) {
       setCommitEdits((prev) => {
@@ -391,6 +467,13 @@ export function RestackModal(props: RestackModalProps) {
         setRedactedCommitEdits(updatedRedacted);
       }
     }
+    const nextTrimmed = normalizeLineEndings(message).trim();
+    const prevTrimmed = normalizeLineEndings(target.message).trim();
+    const revivedRedacted = Boolean(target.dormantRedactedTexts?.includes(nextTrimmed));
+    const nextDormantRedacted =
+      restoredOriginals && target.hadRedactedPreview && prevTrimmed.length > 0
+        ? Array.from(new Set([...(target.dormantRedactedTexts ?? []), prevTrimmed]))
+        : target.dormantRedactedTexts;
     setGroups((prev) =>
       prev.map((g, idx) =>
         idx === groupIndex
@@ -398,21 +481,25 @@ export function RestackModal(props: RestackModalProps) {
               ...g,
               message,
               originalSha: undefined,
-              ...(clearedCommitEdits.length > 0
+              ...(restoredOriginals
                 ? {
                     hadRedactedPreview:
                       g.commits.some((sha) =>
                         Boolean(bySha.get(sha)?.message_redacted || nextRedactedEdits[sha]),
                       ) || manualBlocks.some((b) => Boolean(b.hadRedactedPreview)),
+                    dormantRedactedTexts: nextDormantRedacted,
                     restorePoint: {
-                      trimmedMessage: normalizeLineEndings(message).trim(),
+                      trimmedMessage: nextTrimmed,
                       manualBlocks: [],
                     },
                   }
-                : {}),
+                : revivedRedacted
+                  ? { hadRedactedPreview: true }
+                  : {}),
               manualBlocks,
               userEdited: manualBlocks.length > 0,
               needsReconciliation: manualBlocks.some((b) => Boolean(b.needsReconciliation)),
+              dormantDisputes,
             }
           : g,
       ),
@@ -445,6 +532,8 @@ export function RestackModal(props: RestackModalProps) {
                 manualBlocks: [],
                 userEdited: false,
                 needsReconciliation: false,
+                dormantDisputes: undefined,
+                dormantRedactedTexts: undefined,
                 restorePoint: {
                   trimmedMessage: normalizeLineEndings(g.message).trim(),
                   manualBlocks: [],
@@ -469,6 +558,8 @@ export function RestackModal(props: RestackModalProps) {
           ...g,
           manualBlocks: cleanBlocks,
           needsReconciliation: false,
+          dormantDisputes: undefined,
+          dormantRedactedTexts: undefined,
           restorePoint: {
             trimmedMessage: normalizeLineEndings(g.message).trim(),
             manualBlocks: cleanBlocks,
