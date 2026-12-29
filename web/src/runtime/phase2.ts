@@ -738,28 +738,38 @@ function trySingleSegmentEdit(
   const target = active[idx]!;
   const newSegText = next.slice(spans[idx]!.start, editEndNew + (spans[idx]!.end - editEndOld));
   const inserted = next.slice(editStart, editEndNew);
-  const strictlyInterior = editStart > spans[idx]!.start && editEndOld < spans[idx]!.end;
+  let maxPrefix = p;
+  while (maxPrefix < minLen && prev[maxPrefix] === next[maxPrefix]) {
+    maxPrefix += 1;
+  }
+  const strictlyInteriorMultiBlock =
+    target.shas.length > 1 &&
+    editStart === editEndOld &&
+    editStart > spans[idx]!.start &&
+    maxPrefix < spans[idx]!.end;
   if (hasBlankLine(inserted)) {
     const subject = firstLineOf(target.text);
     if (idx > 0 && firstLineOf(newSegText.trim()) !== subject) {
       return null;
     }
-    if (!strictlyInterior) {
-      if (
-        idx > 0 &&
-        subject.length > 0 &&
-        countSegmentOccurrences(newSegText, subject) > countSegmentOccurrences(target.text, subject)
-      ) {
-        return null;
+    if (
+      !strictlyInteriorMultiBlock &&
+      idx > 0 &&
+      subject.length > 0 &&
+      countSegmentOccurrences(newSegText, subject) > countSegmentOccurrences(target.text, subject)
+    ) {
+      return null;
+    }
+    for (let i = 0; i < active.length; i += 1) {
+      if (i === idx && strictlyInteriorMultiBlock) {
+        continue;
       }
-      for (const seg of active) {
-        for (const needle of segmentNeedles(seg, bySha, commitEdits)) {
-          if (
-            countSegmentOccurrences(inserted, needle) > 0 ||
-            countSegmentOccurrences(next, needle) > countSegmentOccurrences(prev, needle)
-          ) {
-            return null;
-          }
+      for (const needle of segmentNeedles(active[i]!, bySha, commitEdits)) {
+        if (
+          countSegmentOccurrences(inserted, needle) > 0 ||
+          countSegmentOccurrences(next, needle) > countSegmentOccurrences(prev, needle)
+        ) {
+          return null;
         }
       }
     }
@@ -906,6 +916,7 @@ function reconcileAgainstSegments(
         break;
       }
       const added = after.slice(0, boundary);
+      const remAfter = after.slice(boundary + 2);
       if (
         nextFirstLine.length > 0 &&
         (countSegmentOccurrences(added, nextFirstLine) > 0 ||
@@ -913,6 +924,17 @@ function reconcileAgainstSegments(
             activeFirstLineCount(active, lo + 1, hi, nextFirstLine))
       ) {
         break;
+      }
+      if (lo + 1 < hi) {
+        const afterNext = active[lo + 2]!.text;
+        const afterNextFirst = firstLineOf(afterNext);
+        if (
+          afterNext.length > 0 &&
+          countSegmentOccurrences(remAfter, afterNext) === 0 &&
+          countSegmentOccurrences(remAfter, afterNextFirst) === 0
+        ) {
+          break;
+        }
       }
       let crossedOther = false;
       for (let k = lo; k <= hi; k += 1) {
@@ -947,7 +969,7 @@ function reconcileAgainstSegments(
         ...(seg.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
         ...(seg.needsReconciliation ? { needsReconciliation: true } : {}),
       });
-      rem = after.slice(boundary + 2);
+      rem = remAfter;
       lo += 1;
       continue;
     }
