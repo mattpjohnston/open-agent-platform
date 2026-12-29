@@ -507,14 +507,21 @@ func TestM8ProxyWorkerAndServerCLIFailFastDiagnostics(t *testing.T) {
 
 	// 7. Authenticated worker refuses redirect downgrade (including loopback TLS -> plain HTTP!)
 	// and never delivers credentials to the redirect target.
+	rCtx, rCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer rCancel()
 	var tlsHits, plainHits atomic.Int32
 	plainTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		plainHits.Add(1)
+		rCancel()
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer plainTarget.Close()
 	redirSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tlsHits.Add(1)
+		// A reconnect means the worker finished handling the first redirect.
+		if tlsHits.Add(1) > 1 {
+			rCancel()
+			return
+		}
 		http.Redirect(w, r, plainTarget.URL+"/ws/worker", http.StatusFound)
 	}))
 	defer redirSrv.Close()
@@ -529,14 +536,12 @@ func TestM8ProxyWorkerAndServerCLIFailFastDiagnostics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWorker for TLS loopback redirect test failed: %v", err)
 	}
-	rCtx, rCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer rCancel()
 	_ = wk.Start(rCtx)
-	if tlsHits.Load() == 0 {
-		t.Fatal("expected worker to attempt TLS connection against redirect test server")
-	}
 	if plainHits.Load() != 0 {
 		t.Fatalf("worker followed TLS->HTTP downgrade redirect (%d hits on plain target)", plainHits.Load())
+	}
+	if tlsHits.Load() < 2 {
+		t.Fatalf("expected worker to reconnect after refusing the redirect, got %d TLS requests", tlsHits.Load())
 	}
 	// Also verify NewWorker directly rejects ws:// remote auth with ErrUnauthorized.
 	if _, err := control.NewWorker(control.WorkerConfig{
