@@ -302,6 +302,7 @@ export interface RestackManualBlock {
   readonly text: string;
   readonly hadRedactedPreview?: boolean;
   readonly needsReconciliation?: boolean;
+  readonly disputedTexts?: readonly string[];
 }
 
 export interface RestackDraftGroup {
@@ -318,8 +319,6 @@ export interface RestackDraftGroup {
 export interface RestackMessageSegment {
   readonly shas: readonly string[];
   readonly text: string;
-  readonly rawText: string;
-  readonly isManualBlock: boolean;
   readonly hadRedactedPreview?: boolean;
   readonly needsReconciliation?: boolean;
 }
@@ -327,6 +326,14 @@ export interface RestackMessageSegment {
 export interface RestackDraftValidation {
   readonly valid: boolean;
   readonly reason: string | null;
+}
+
+function blockDisputedTexts(block: RestackManualBlock): string[] {
+  if (block.disputedTexts && block.disputedTexts.length > 0) {
+    return [...block.disputedTexts];
+  }
+  const trimmed = normalizeLineEndings(block.text).trim();
+  return trimmed.length > 0 ? [trimmed] : [];
 }
 
 export function pruneManualBlocks(
@@ -341,14 +348,25 @@ export function pruneManualBlocks(
   for (const block of blocks) {
     const kept = block.shas.filter((sha) => allowed.has(sha));
     if (kept.length > 0) {
-      const needsReconciliation =
-        Boolean(block.needsReconciliation) ||
-        (block.shas.length > 1 && kept.length < block.shas.length);
+      const newlySplit = block.shas.length > 1 && kept.length < block.shas.length;
+      const needsReconciliation = Boolean(block.needsReconciliation) || newlySplit;
+      const existingDisputed = block.needsReconciliation ? blockDisputedTexts(block) : [];
+      const currentTrimmed = normalizeLineEndings(block.text).trim();
+      const disputedTexts = needsReconciliation
+        ? Array.from(
+            new Set(
+              newlySplit && currentTrimmed.length > 0
+                ? [...existingDisputed, currentTrimmed]
+                : existingDisputed,
+            ),
+          )
+        : [];
       pruned.push({
         shas: kept,
         text: block.text,
         ...(block.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
         ...(needsReconciliation ? { needsReconciliation: true } : {}),
+        ...(disputedTexts.length > 0 ? { disputedTexts } : {}),
       });
     }
   }
@@ -398,8 +416,6 @@ export function computeGroupMessageSegments(
         segments.push({
           shas: [...block.shas],
           text: normalized.trim(),
-          rawText: normalized,
-          isManualBlock: true,
           ...(block.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
           ...(block.needsReconciliation ? { needsReconciliation: true } : {}),
         });
@@ -411,8 +427,6 @@ export function computeGroupMessageSegments(
     segments.push({
       shas: [sha],
       text: raw.trim(),
-      rawText: raw,
-      isManualBlock: false,
       ...(meta?.message_redacted ? { hadRedactedPreview: true } : {}),
     });
   }
@@ -435,7 +449,23 @@ export function reconcileEditedGroupManualBlocks(
         text: b.text,
         ...(b.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
         ...(b.needsReconciliation ? { needsReconciliation: true } : {}),
+        ...(b.disputedTexts && b.disputedTexts.length > 0
+          ? { disputedTexts: [...b.disputedTexts] }
+          : {}),
       })),
+      clearedCommitEdits: [],
+    };
+  }
+  // Check the user's single-commit edits baseline before original commit text so moving a
+  // paragraph or trailer between adjacent commits does not revert on undo.
+  const baselineSegments = computeGroupMessageSegments(group.commits, bySha, commitEdits, []);
+  const activeBaseline = baselineSegments.filter((s) => s.text.length > 0);
+  if (
+    activeBaseline.length === group.commits.length &&
+    nextTrimmed === activeBaseline.map((s) => s.text).join("\n\n")
+  ) {
+    return {
+      manualBlocks: [],
       clearedCommitEdits: [],
     };
   }
@@ -451,34 +481,30 @@ export function reconcileEditedGroupManualBlocks(
       };
     }
   }
-  const baselineSegments = computeGroupMessageSegments(group.commits, bySha, commitEdits, []);
-  const activeBaseline = baselineSegments.filter((s) => s.text.length > 0);
-  if (
-    activeBaseline.length === group.commits.length &&
-    nextTrimmed === activeBaseline.map((s) => s.text).join("\n\n")
-  ) {
-    return {
-      manualBlocks: [],
-      clearedCommitEdits: [],
-    };
-  }
   const groupHadRedacted = Boolean(group.hadRedactedPreview);
-  const preservesDisputedText = Boolean(
-    group.needsReconciliation &&
-    group.manualBlocks?.some(
-      (b) =>
-        Boolean(b.needsReconciliation) &&
-        b.text.trim().length > 0 &&
-        normalizedNext.includes(normalizeLineEndings(b.text).trim()),
-    ),
-  );
+  const survivingDisputedSet = new Set<string>();
+  if (group.needsReconciliation) {
+    for (const b of group.manualBlocks ?? []) {
+      if (!b.needsReconciliation) {
+        continue;
+      }
+      for (const disputed of blockDisputedTexts(b)) {
+        if (disputed.length > 0 && normalizedNext.includes(disputed)) {
+          survivingDisputedSet.add(disputed);
+        }
+      }
+    }
+  }
+  const survivingDisputed = [...survivingDisputedSet];
   return {
     manualBlocks: [
       {
         shas: [...group.commits],
         text: normalizedNext,
         ...(groupHadRedacted ? { hadRedactedPreview: true } : {}),
-        ...(preservesDisputedText ? { needsReconciliation: true } : {}),
+        ...(survivingDisputed.length > 0
+          ? { needsReconciliation: true, disputedTexts: survivingDisputed }
+          : {}),
       },
     ],
     clearedCommitEdits: [],

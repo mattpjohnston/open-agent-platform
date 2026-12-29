@@ -307,8 +307,37 @@ export function RestackModal(props: RestackModalProps) {
                   ...g,
                   message,
                   originalSha: sha,
+                  hadRedactedPreview: Boolean(meta.message_redacted),
                   manualBlocks: [],
                   userEdited: false,
+                  needsReconciliation: false,
+                }
+              : g,
+          ),
+        );
+        return;
+      }
+      const keepsRedactedMarker =
+        Boolean(target.hadRedactedPreview) && message.includes("[REDACTED]");
+      if (keepsRedactedMarker) {
+        setCommitEdits((prev) => {
+          if (prev[sha] === undefined) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[sha];
+          return next;
+        });
+        setGroups((prev) =>
+          prev.map((g, idx) =>
+            idx === groupIndex
+              ? {
+                  ...g,
+                  message,
+                  originalSha: undefined,
+                  hadRedactedPreview: true,
+                  manualBlocks: [{ shas: [sha], text: message, hadRedactedPreview: true }],
+                  userEdited: true,
                   needsReconciliation: false,
                 }
               : g,
@@ -324,6 +353,7 @@ export function RestackModal(props: RestackModalProps) {
                 ...g,
                 message,
                 originalSha: undefined,
+                hadRedactedPreview: Boolean(meta?.message_redacted),
                 manualBlocks: [],
                 userEdited: false,
                 needsReconciliation: false,

@@ -3006,6 +3006,9 @@ describe("Wave 4 Round-6 regressions", () => {
     fireEvent.input(abdTa, { target: { value: "A modified\n\nUnified BC\n\nD modified" } });
     flush();
     expectReconcileBlocked();
+    fireEvent.input(abdTa, { target: { value: "A modified again\n\nUnified BC\n\nD modified" } });
+    flush();
+    expectReconcileBlocked();
     fireEvent.input(abdTa, { target: { value: "A modified\n\nUnified BC\n\nD modified " } });
     flush();
     expectReconcileBlocked();
@@ -3039,6 +3042,7 @@ describe("Wave 4 Round-6 regressions", () => {
       target: { value: "Unified AB\n\nfix: beta" },
     });
     flush();
+    expectReconcileBlocked();
     fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
     flush();
     expectReconcileBlocked();
@@ -3048,6 +3052,192 @@ describe("Wave 4 Round-6 regressions", () => {
       { message: "Unified AB\n\nfix: beta", commits: [cA.sha] },
       { message: "", commits: [cB.sha], preserve_original_message: true },
     ]);
+
+    // 6. Round-18 B1: disputedTexts survive space+undo, type+delete, repeated unrelated edits,
+    //    concrete Bob attribution, and merging two disputed blocks when only one is resolved.
+    await loadCommits("ws_r18_b1_ac", [cA, cB, cC]);
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[0]!);
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: "Unified AB" },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[0]!);
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    expectReconcileBlocked();
+    const acTa = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    fireEvent.input(acTa, { target: { value: "Unified AB \n\nchore: gamma" } });
+    flush();
+    expectReconcileBlocked();
+    fireEvent.input(acTa, { target: { value: "Unified AB\n\nchore: gamma" } });
+    flush();
+    expectReconcileBlocked();
+    fireEvent.input(acTa, { target: { value: "Unified AB\n\nchore: gammax" } });
+    flush();
+    expectReconcileBlocked();
+    fireEvent.input(acTa, { target: { value: "Unified AB\n\nchore: gamma" } });
+    flush();
+    expectReconcileBlocked();
+    fireEvent.input(acTa, { target: { value: "Unified AB\n\nchore: gamma v2" } });
+    flush();
+    expectReconcileBlocked();
+    fireEvent.input(acTa, { target: { value: "Unified AB\n\nchore: gamma v3" } });
+    flush();
+    expectReconcileBlocked();
+
+    await loadCommits("ws_r18_b1_bob", [cA, cB, cC]);
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[0]!);
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: "feat: alpha\n\nfix: beta v2\n\nReviewed-by: Bob" },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[0]!);
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    expectReconcileBlocked();
+    const bobTa = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    fireEvent.input(bobTa, {
+      target: { value: "feat: alpha\n\nfix: beta v2\n\nReviewed-by: Bob \n\nchore: gamma" },
+    });
+    flush();
+    fireEvent.input(bobTa, {
+      target: { value: "feat: alpha\n\nfix: beta v2\n\nReviewed-by: Bob\n\nchore: gamma" },
+    });
+    flush();
+    expectReconcileBlocked();
+
+    await loadCommits("ws_r18_b1_two_disputes", [cA, cB, cC, cD]);
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[1]!);
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 2 commit message"), {
+      target: { value: "Unified BC" },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    expectReconcileBlocked();
+    // Create second disputed block on C+D -> split D out so C holds "Unified CD".
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[2]!);
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 3 commit message"), {
+      target: { value: "Unified CD" },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    // Merge flagged B ("Unified BC") and flagged C ("Unified CD") into one card.
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[1]!);
+    flush();
+    const twoTa = screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement;
+    expect(twoTa.value).toBe("Unified BC\n\nUnified CD");
+    fireEvent.input(twoTa, { target: { value: "renamed B\n\nUnified CD" } });
+    flush();
+    expectReconcileBlocked();
+    fireEvent.input(twoTa, { target: { value: "renamed B again\n\nUnified CD" } });
+    flush();
+    expectReconcileBlocked();
+    fireEvent.input(twoTa, { target: { value: "renamed B again\n\nrenamed C" } });
+    flush();
+    expect(screen.queryByTestId("restack-reconcile-warning")).toBeNull();
+
+    // 7. Round-18 B2: moving a paragraph or trailer between adjacent commits via single edits,
+    //    then squashing, typing, deleting, and splitting preserves commitEdits (no revert).
+    for (const [id, msgA, msgB, editA, editB] of [
+      ["ws_r18_b2_para", "feat: alpha\n\nfix: beta", "wip", "feat: alpha", "fix: beta\n\nwip"],
+      [
+        "ws_r18_b2_trailer",
+        "feat: alpha\n\nFixes #10",
+        "fix: beta",
+        "feat: alpha",
+        "Fixes #10\n\nfix: beta",
+      ],
+    ] as const) {
+      const mA = mk(cA.sha, msgA, false, "Alice");
+      const mB = mk(cB.sha, msgB, false, "Bob");
+      await loadCommits(id, [mA, mB]);
+      fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+        target: { value: editA },
+      });
+      fireEvent.input(screen.getByLabelText("Group 2 commit message"), {
+        target: { value: editB },
+      });
+      flush();
+      fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+      flush();
+      const sqTa = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+      const joined = sqTa.value;
+      fireEvent.input(sqTa, { target: { value: `${joined}x` } });
+      flush();
+      fireEvent.input(sqTa, { target: { value: joined } });
+      flush();
+      fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+      flush();
+      await submitAndExpect([
+        { message: editA, commits: [mA.sha] },
+        { message: editB, commits: [mB.sha] },
+      ]);
+    }
+
+    // 8. Round-18 Astra NB: redacted-preview provenance survives direct edit, confirm+space,
+    //    merge into A, and split back out until [REDACTED] is removed.
+    const cSecret = mk(cC.sha, "secret\r\n\r\n[REDACTED]\r", true, "Carol");
+    await loadCommits("ws_r18_red_prov_edit", [cA, cB, cSecret]);
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[1]!);
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 2 commit message"), {
+      target: { value: "beta revised\n\nsecret v2\n\n[REDACTED]" },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    expect(screen.getByTestId("restack-reconcile-warning")).toBeTruthy();
+    expect(screen.getByTestId("restack-redacted-warning")).toBeTruthy();
+    fireEvent.input(screen.getByLabelText("Group 2 commit message"), {
+      target: { value: "beta revised\n\nsecret v2\n\n[REDACTED]!" },
+    });
+    flush();
+    expect(screen.queryByTestId("restack-reconcile-warning")).toBeNull();
+    expect(screen.getByTestId("restack-redacted-warning")).toBeTruthy();
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[0]!);
+    flush();
+    expect(screen.getByTestId("restack-redacted-warning")).toBeTruthy();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    expect(screen.getAllByTestId("restack-redacted-warning")).toHaveLength(1);
+    expect((screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement).value).toBe(
+      "beta revised\n\nsecret v2\n\n[REDACTED]!",
+    );
+    // Removing [REDACTED] clears the warning cleanly.
+    fireEvent.input(screen.getByLabelText("Group 2 commit message"), {
+      target: { value: "beta revised\n\nsecret v2" },
+    });
+    flush();
+    expect(screen.queryByTestId("restack-redacted-warning")).toBeNull();
+
+    await loadCommits("ws_r18_red_prov_confirm", [cA, cB, cSecret]);
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[1]!);
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 2 commit message"), {
+      target: { value: "beta revised\n\nsecret v2\n\n[REDACTED]" },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm message" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 2 commit message"), {
+      target: { value: "beta revised\n\nsecret v2\n\n[REDACTED] " },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[0]!);
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    expect(screen.getAllByTestId("restack-redacted-warning")).toHaveLength(1);
   });
 
   const runBlockedRestackAttacks = async (
@@ -3556,7 +3746,18 @@ describe("Wave 4 Round-6 regressions", () => {
           {},
           (group.manualBlocks ?? []).filter((b) => b.shas.length === 1 && b.shas[0] === splitSha),
         );
-        if (remAuto.needsReconciliation || splitAuto.needsReconciliation) {
+        const isOrigCombined =
+          group.message.trim() ===
+          commits.map((sha) => bySha.get(sha)!.message.trim()).join("\n\n");
+        const warned = Boolean(remAuto.needsReconciliation || splitAuto.needsReconciliation);
+        if (!isOrigCombined) {
+          if (!warned) {
+            wrongSamples.push(`${label} split=${splitIdx} expected reconciliation warning`);
+          }
+          continue;
+        }
+        if (warned) {
+          wrongSamples.push(`${label} split=${splitIdx} unexpected reconciliation warning`);
           continue;
         }
         const expRem = expected.filter((_, i) => i !== splitIdx).join("\n\n");
