@@ -13,14 +13,15 @@ use oap_protocol::{
     CommandOutputFrame, CommandOutputStream, ContextEditOp, DeliveryMode, DiffFile, DiffFileStatus,
     DiffGetParams, DiffGetResult, DiffHunkSummary, DiffScope, DomainEvent, EventEnvelope,
     EventLogId, ExportBundleError, FindSessionParams, ForeignSessionFormatWire, GitCommitParams,
-    GitCommitResult, GitOpenPrParams, GitOpenPrResult, GitRestackGroupParam, GitRestackParams,
-    GuidanceInspectParams, HarnessCapabilities, HarnessDescriptor, HarnessKind, HarnessListParams,
-    HarnessListResult, HealthResponse, HealthStatus, InteractionMode, MessageRole,
-    PROTOCOL_TS_FILENAME, Project, ProjectId, ProjectListParams, ProjectListResult,
-    ProjectRegisterParams, ProjectRegisterResult, PtyAttachParams, PtyAttachResult, PtyCloseParams,
-    PtyCloseResult, PtyErrorOp, PtyId, PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult,
-    PtyOutputFrame, PtySummary, QueueOp, QueuedTurn, QueuedTurnState, ReadSessionParams,
-    RpcErrorCode, RpcMethod, ServerFrame, SessionHandoffDraftParams, SessionImportParams,
+    GitCommitResult, GitCommitSummary, GitListCommitsParams, GitListCommitsResult, GitOpenPrParams,
+    GitOpenPrResult, GitRestackGroupParam, GitRestackParams, GuidanceInspectParams,
+    HarnessCapabilities, HarnessDescriptor, HarnessKind, HarnessListParams, HarnessListResult,
+    HealthResponse, HealthStatus, InteractionMode, MessageRole, PROTOCOL_TS_FILENAME, Project,
+    ProjectId, ProjectListParams, ProjectListResult, ProjectRegisterParams, ProjectRegisterResult,
+    PtyAttachParams, PtyAttachResult, PtyCloseParams, PtyCloseResult, PtyErrorOp, PtyId,
+    PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult, PtyOutputFrame, PtySummary,
+    QueueOp, QueuedTurn, QueuedTurnState, ReadSessionParams, RpcErrorCode, RpcMethod, ServerFrame,
+    SessionAttachParams, SessionAttachResult, SessionHandoffDraftParams, SessionImportParams,
     SystemHealthParams, SystemHealthResult, Thread, ThreadCreateParams, ThreadCreateResult,
     ThreadExportFormat, ThreadExportParams, ThreadExportResult, ThreadForkParams, ThreadForkResult,
     ThreadGetParams, ThreadGetResult, ThreadId, ThreadInterruptParams, ThreadInterruptResult,
@@ -536,16 +537,18 @@ fn all_22_domain_events_round_trip_with_exact_dot_namespaced_kind_tags() {
 
 #[test]
 fn all_24_rpc_methods_and_payloads_round_trip_cleanly() {
-    assert_eq!(RpcMethod::ALL.len(), 33);
-    assert_eq!(RpcMethod::MUTATING.len(), 19);
+    assert_eq!(RpcMethod::ALL.len(), 35);
+    assert_eq!(RpcMethod::MUTATING.len(), 20);
 
     let mutating_count = RpcMethod::ALL.iter().filter(|m| m.is_mutating()).count();
-    assert_eq!(mutating_count, 19);
+    assert_eq!(mutating_count, 20);
     assert!(RpcMethod::ThreadRetryCheckpoint.is_mutating());
     assert!(RpcMethod::ThreadFork.is_mutating());
     assert!(RpcMethod::ThreadRevert.is_mutating());
     assert!(RpcMethod::GitRestack.is_mutating());
     assert!(RpcMethod::SessionImport.is_mutating());
+    assert!(RpcMethod::SessionAttach.is_mutating());
+    assert!(!RpcMethod::GitListCommits.is_mutating());
     assert!(!RpcMethod::ThreadExport.is_mutating());
     assert!(!RpcMethod::PtyAttach.is_mutating());
     assert!(!RpcMethod::PtyList.is_mutating());
@@ -1390,5 +1393,69 @@ fn phase2_rpc_payloads_round_trip_cleanly() {
         serde_json::from_value::<SessionHandoffDraftParams>(serde_json::to_value(&draft).unwrap())
             .unwrap(),
         draft
+    );
+
+    // Wave 4 RPCs: session.attach (mutating) and git.list_commits (read-only).
+    assert!(
+        serde_json::from_value::<SessionAttachParams>(json!({
+            "workspace_id": "ws_1",
+            "harness": "claude",
+            "native_session_id": "sess_123"
+        }))
+        .is_err()
+    );
+    let attach = SessionAttachParams {
+        command_id: CommandId::new("cmd_attach_1").unwrap(),
+        workspace_id: WorkspaceId::new("ws_1").unwrap(),
+        harness: HarnessKind::Claude,
+        harness_id: Some("claude".to_owned()),
+        native_session_id: "claude-sess-42".to_owned(),
+        model: Some("sonnet-4".to_owned()),
+        title: Some("Attached".to_owned()),
+    };
+    assert_eq!(
+        serde_json::from_value::<SessionAttachParams>(serde_json::to_value(&attach).unwrap())
+            .unwrap(),
+        attach
+    );
+    let attach_res = SessionAttachResult {
+        thread: sample_thread(),
+    };
+    assert_eq!(
+        serde_json::from_value::<SessionAttachResult>(serde_json::to_value(&attach_res).unwrap())
+            .unwrap(),
+        attach_res
+    );
+
+    let list_params = GitListCommitsParams {
+        workspace_id: WorkspaceId::new("ws_1").unwrap(),
+        base_ref: Some("main".to_owned()),
+        limit: Some(25),
+    };
+    assert_eq!(
+        serde_json::from_value::<GitListCommitsParams>(serde_json::to_value(&list_params).unwrap())
+            .unwrap(),
+        list_params
+    );
+    let list_res = GitListCommitsResult {
+        workspace_id: WorkspaceId::new("ws_1").unwrap(),
+        base_ref: "main".to_owned(),
+        base_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        head_sha: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),
+        branch: Some("feat/wave4".to_owned()),
+        linear: true,
+        clean: true,
+        commits: vec![GitCommitSummary {
+            sha: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),
+            short_sha: "fedcba9".to_owned(),
+            subject: "feat: wire wave 4".to_owned(),
+            author_name: "Alice".to_owned(),
+            authored_at_iso: "2026-12-29T14:00:00Z".to_owned(),
+        }],
+    };
+    assert_eq!(
+        serde_json::from_value::<GitListCommitsResult>(serde_json::to_value(&list_res).unwrap())
+            .unwrap(),
+        list_res
     );
 }

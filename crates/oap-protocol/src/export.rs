@@ -22,19 +22,20 @@ use crate::frames::{
 };
 use crate::rpc::{
     ApprovalResolveParams, ApprovalResolveResult, DiffGetParams, DiffGetResult, FindSessionParams,
-    FindSessionResult, ForeignSessionFormatWire, GitCommitParams, GitCommitResult, GitOpenPrParams,
-    GitOpenPrResult, GitRestackGroupParam, GitRestackParams, GitRestackResult,
-    GuidanceInspectParams, GuidanceInspectResult, HarnessListParams, HarnessListResult,
-    ProjectListParams, ProjectListResult, ProjectRegisterParams, ProjectRegisterResult,
-    PtyAttachParams, PtyAttachResult, PtyCloseParams, PtyCloseResult, PtyListParams, PtyListResult,
-    PtyOpenParams, PtyOpenResult, PtySummary, ReadSessionParams, ReadSessionResult, RpcMethod,
-    SessionContextEditItem, SessionHandoffDraftParams, SessionHandoffDraftResult,
-    SessionImportParams, SessionImportResult, SessionRecordItem, SessionSearchHitItem,
-    SessionTurnItem, SystemHealthParams, SystemHealthResult, ThreadCreateParams,
-    ThreadCreateResult, ThreadExportFormat, ThreadExportParams, ThreadExportResult,
-    ThreadForkParams, ThreadForkResult, ThreadGetParams, ThreadGetResult, ThreadInterruptParams,
-    ThreadInterruptResult, ThreadListParams, ThreadListResult, ThreadQueueParams,
-    ThreadQueueResult, ThreadRetryCheckpointParams, ThreadRetryCheckpointResult,
+    FindSessionResult, ForeignSessionFormatWire, GitCommitParams, GitCommitResult,
+    GitCommitSummary, GitListCommitsParams, GitListCommitsResult, GitOpenPrParams, GitOpenPrResult,
+    GitRestackGroupParam, GitRestackParams, GitRestackResult, GuidanceInspectParams,
+    GuidanceInspectResult, HarnessListParams, HarnessListResult, ProjectListParams,
+    ProjectListResult, ProjectRegisterParams, ProjectRegisterResult, PtyAttachParams,
+    PtyAttachResult, PtyCloseParams, PtyCloseResult, PtyListParams, PtyListResult, PtyOpenParams,
+    PtyOpenResult, PtySummary, ReadSessionParams, ReadSessionResult, RpcMethod,
+    SessionAttachParams, SessionAttachResult, SessionContextEditItem, SessionHandoffDraftParams,
+    SessionHandoffDraftResult, SessionImportParams, SessionImportResult, SessionRecordItem,
+    SessionSearchHitItem, SessionTurnItem, SystemHealthParams, SystemHealthResult,
+    ThreadCreateParams, ThreadCreateResult, ThreadExportFormat, ThreadExportParams,
+    ThreadExportResult, ThreadForkParams, ThreadForkResult, ThreadGetParams, ThreadGetResult,
+    ThreadInterruptParams, ThreadInterruptResult, ThreadListParams, ThreadListResult,
+    ThreadQueueParams, ThreadQueueResult, ThreadRetryCheckpointParams, ThreadRetryCheckpointResult,
     ThreadRevertParams, ThreadRevertResult, ThreadSendDisposition, ThreadSendParams,
     ThreadSendResult, ThreadSetTriageParams, ThreadSetTriageResult, ThreadSteerParams,
     ThreadSteerResult, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceGrantTrustParams,
@@ -228,6 +229,11 @@ fn push_rpc_decls(out: &mut String, cfg: &Config) {
     push_decl::<WorkspaceTrustStatusResult>(out, cfg);
     push_decl::<WorkspaceGrantTrustParams>(out, cfg);
     push_decl::<WorkspaceGrantTrustResult>(out, cfg);
+    push_decl::<SessionAttachParams>(out, cfg);
+    push_decl::<SessionAttachResult>(out, cfg);
+    push_decl::<GitListCommitsParams>(out, cfg);
+    push_decl::<GitCommitSummary>(out, cfg);
+    push_decl::<GitListCommitsResult>(out, cfg);
 }
 
 /// Renders the complete, self-contained `protocol.ts` TypeScript contract from `ts-rs`.
@@ -276,6 +282,8 @@ pub fn render_typescript_bundle() -> String {
          \x20 \"guidance.inspect\": { params: GuidanceInspectParams; result: GuidanceInspectResult };\n\
          \x20 \"git.restack\": { params: GitRestackParams; result: GitRestackResult };\n\
          \x20 \"session.import\": { params: SessionImportParams; result: SessionImportResult };\n\
+         \x20 \"session.attach\": { params: SessionAttachParams; result: SessionAttachResult };\n\
+         \x20 \"git.list_commits\": { params: GitListCommitsParams; result: GitListCommitsResult };\n\
          \x20 \"session.handoff_draft\": { params: SessionHandoffDraftParams; result: SessionHandoffDraftResult };\n\
          \x20 \"harness.list\": { params: HarnessListParams; result: HarnessListResult };\n\
          \x20 \"workspace.trust_status\": { params: WorkspaceTrustStatusParams; result: WorkspaceTrustStatusResult };\n\

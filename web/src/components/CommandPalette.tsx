@@ -1,4 +1,6 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onSettled } from "solid-js";
+import type { SessionSearchHitItem } from "../generated/protocol";
+import { parseSearchSnippetSegments } from "../runtime/phase2";
 
 const LISTBOX_ID = "oap-command-palette-listbox";
 const FOCUSABLE_SELECTOR =
@@ -17,6 +19,23 @@ export interface CommandPaletteProps {
   readonly open: boolean;
   readonly items: readonly PaletteItem[];
   readonly onClose: () => void;
+  readonly onSearchSessions?: (query: string) => Promise<readonly SessionSearchHitItem[]>;
+  readonly onSelectSearchHit?: (hit: SessionSearchHitItem) => void;
+}
+
+const HISTORY_FILTER_RE = /(?:^|\s)(?:project|repo|commit|pr|after|file):|(?:^|\s)--file(?:\s|$)/;
+const HISTORY_DEBOUNCE_MS = 150;
+
+function shouldSearchHistory(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.length >= 2 || HISTORY_FILTER_RE.test(trimmed);
+}
+
+interface UnifiedPaletteEntry {
+  readonly key: string;
+  readonly kind: "local" | "history";
+  readonly local?: PaletteItem;
+  readonly hit?: SessionSearchHitItem;
 }
 
 function optionId(index: number): string {
@@ -26,12 +45,29 @@ function optionId(index: number): string {
 export function CommandPalette(props: CommandPaletteProps) {
   const [query, setQuery] = createSignal("");
   const [activeIndex, setActiveIndex] = createSignal(0);
+  const [historyHits, setHistoryHits] = createSignal<readonly SessionSearchHitItem[]>([]);
+  const [historyLoading, setHistoryLoading] = createSignal(false);
+  const [historyError, setHistoryError] = createSignal<string | null>(null);
   let dialogEl: HTMLDivElement | undefined;
   let inputEl: HTMLInputElement | undefined;
   let previousFocus: HTMLElement | null = null;
   let wasOpen = false;
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
+  let searchGen = 0;
 
-  const filtered = createMemo(() => {
+  const clearPendingSearch = (): void => {
+    if (searchTimer !== undefined) {
+      clearTimeout(searchTimer);
+      searchTimer = undefined;
+    }
+    searchGen += 1;
+  };
+
+  onSettled(() => () => {
+    clearPendingSearch();
+  });
+
+  const filteredLocal = createMemo(() => {
     const q = query().trim().toLowerCase();
     if (!q) {
       return props.items;
@@ -42,8 +78,26 @@ export function CommandPalette(props: CommandPaletteProps) {
     });
   });
 
+  const entries = createMemo<readonly UnifiedPaletteEntry[]>(() => {
+    const out: UnifiedPaletteEntry[] = filteredLocal().map((item) => ({
+      key: item.id,
+      kind: "local",
+      local: item,
+    }));
+    if (props.onSearchSessions && shouldSearchHistory(query())) {
+      for (const hit of historyHits()) {
+        out.push({
+          key: `history-${hit.thread_id}`,
+          kind: "history",
+          hit,
+        });
+      }
+    }
+    return out;
+  });
+
   const clampedIndex = createMemo(() => {
-    const len = filtered().length;
+    const len = entries().length;
     if (len === 0) {
       return 0;
     }
@@ -51,7 +105,7 @@ export function CommandPalette(props: CommandPaletteProps) {
   });
 
   const activeOptionId = createMemo(() =>
-    filtered().length > 0 ? optionId(clampedIndex()) : undefined,
+    entries().length > 0 ? optionId(clampedIndex()) : undefined,
   );
 
   createEffect(
@@ -63,6 +117,9 @@ export function CommandPalette(props: CommandPaletteProps) {
           document.activeElement instanceof HTMLElement ? document.activeElement : null;
         setQuery("");
         setActiveIndex(0);
+        setHistoryHits([]);
+        setHistoryError(null);
+        setHistoryLoading(false);
         if (inputEl) {
           inputEl.focus();
         } else {
@@ -70,6 +127,8 @@ export function CommandPalette(props: CommandPaletteProps) {
         }
       } else if (!isOpen && wasOpen) {
         wasOpen = false;
+        clearPendingSearch();
+        setHistoryLoading(false);
         const toRestore = previousFocus;
         previousFocus = null;
         if (
@@ -86,7 +145,57 @@ export function CommandPalette(props: CommandPaletteProps) {
   );
 
   createEffect(
-    () => ({ len: filtered().length, idx: activeIndex() }),
+    () => ({
+      open: props.open,
+      raw: query(),
+      hasSearcher: Boolean(props.onSearchSessions),
+    }),
+    ({ open, raw, hasSearcher }) => {
+      clearPendingSearch();
+      if (!open || !hasSearcher || !shouldSearchHistory(raw)) {
+        setHistoryHits([]);
+        setHistoryLoading(false);
+        setHistoryError(null);
+        return;
+      }
+      const trimmed = raw.trim();
+      const gen = searchGen;
+      setHistoryLoading(true);
+      setHistoryError(null);
+      searchTimer = setTimeout(() => {
+        searchTimer = undefined;
+        const searcher = props.onSearchSessions;
+        if (!searcher || gen !== searchGen) {
+          return;
+        }
+        void searcher(trimmed)
+          .then((hits) => {
+            if (gen !== searchGen) {
+              return;
+            }
+            setHistoryHits(hits);
+            setHistoryError(null);
+          })
+          .catch((err: unknown) => {
+            if (gen !== searchGen) {
+              return;
+            }
+            setHistoryHits([]);
+            setHistoryError(
+              err instanceof Error && err.message ? err.message : "Could not search history.",
+            );
+          })
+          .finally(() => {
+            if (gen === searchGen) {
+              setHistoryLoading(false);
+            }
+          });
+      }, HISTORY_DEBOUNCE_MS);
+    },
+  );
+
+  createEffect(
+    () => ({ len: entries().length, idx: activeIndex() }),
     ({ len, idx }) => {
       const maxIndex = Math.max(0, len - 1);
       if (idx > maxIndex) {
@@ -98,7 +207,7 @@ export function CommandPalette(props: CommandPaletteProps) {
   );
 
   createEffect(
-    () => ({ open: props.open, idx: clampedIndex(), len: filtered().length }),
+    () => ({ open: props.open, idx: clampedIndex(), len: entries().length }),
     ({ open, idx, len }) => {
       if (!open || len === 0 || !dialogEl) {
         return;
@@ -108,12 +217,16 @@ export function CommandPalette(props: CommandPaletteProps) {
     },
   );
 
-  const runItem = (item: PaletteItem | undefined): void => {
-    if (!item) {
+  const runEntry = (entry: UnifiedPaletteEntry | undefined): void => {
+    if (!entry) {
       return;
     }
     props.onClose();
-    item.onSelect();
+    if (entry.kind === "local" && entry.local) {
+      entry.local.onSelect();
+    } else if (entry.kind === "history" && entry.hit) {
+      props.onSelectSearchHit?.(entry.hit);
+    }
   };
 
   const trapTab = (ev: KeyboardEvent): void => {
@@ -138,7 +251,7 @@ export function CommandPalette(props: CommandPaletteProps) {
   };
 
   const handleKeyDown = (ev: KeyboardEvent): void => {
-    const list = filtered();
+    const list = entries();
     if (ev.key === "Escape") {
       ev.preventDefault();
       ev.stopPropagation();
@@ -184,13 +297,13 @@ export function CommandPalette(props: CommandPaletteProps) {
         ev.preventDefault();
         const optIndex = Number.parseInt(optionEl.dataset.optionIndex ?? "", 10);
         if (!Number.isNaN(optIndex)) {
-          runItem(list[optIndex]);
+          runEntry(list[optIndex]);
         }
         return;
       }
       if (targetEl === inputEl) {
         ev.preventDefault();
-        runItem(list[clampedIndex()]);
+        runEntry(list[clampedIndex()]);
       }
     }
   };
@@ -228,7 +341,11 @@ export function CommandPalette(props: CommandPaletteProps) {
               aria-controls={LISTBOX_ID}
               aria-activedescendant={activeOptionId()}
               class="palette-input"
-              placeholder="Jump to thread or run command..."
+              placeholder={
+                props.onSearchSessions
+                  ? "Jump to thread, run command, or search history (file:, commit:, pr:)..."
+                  : "Jump to thread or run command..."
+              }
               aria-label="Filter commands and threads"
               value={query()}
               onInput={(ev) => {
@@ -245,32 +362,70 @@ export function CommandPalette(props: CommandPaletteProps) {
               Esc
             </button>
           </div>
+          <Show when={props.onSearchSessions && (historyLoading() || historyError())}>
+            <div class="palette-search-status" role="status" data-testid="palette-search-status">
+              {historyError() ? `History search failed: ${historyError()}` : "Searching history..."}
+            </div>
+          </Show>
           <div id={LISTBOX_ID} class="palette-list" role="listbox" aria-label="Command results">
             <For
-              each={filtered()}
+              each={entries()}
               fallback={<div class="empty-state">No matching commands or threads.</div>}
             >
-              {(item, idx) => (
+              {(entry, idx) => (
                 <button
                   type="button"
                   id={optionId(idx())}
                   data-option-index={idx()}
+                  data-history-thread-id={entry.hit?.thread_id}
                   role="option"
                   aria-selected={idx() === clampedIndex() ? "true" : "false"}
                   class={["palette-item", { active: idx() === clampedIndex() }]}
                   onFocus={() => setActiveIndex(idx())}
                   onMouseEnter={() => setActiveIndex(idx())}
-                  onClick={() => runItem(item)}
+                  onClick={() => runEntry(entry)}
                 >
-                  <span class="palette-item-main">
-                    <span class="text-xs text-muted">{item.group} · </span>
-                    <span>{item.label}</span>
-                    <Show when={item.detail}>
-                      {(detail) => <span class="text-xs text-muted mono"> {detail()}</span>}
-                    </Show>
-                  </span>
-                  <Show when={item.shortcut}>
-                    {(shortcut) => <kbd class="badge mono">{shortcut()}</kbd>}
+                  <Show
+                    when={entry.kind === "history" && entry.hit}
+                    fallback={
+                      <>
+                        <span class="palette-item-main">
+                          <span class="text-xs text-muted">{entry.local?.group} · </span>
+                          <span>{entry.local?.label}</span>
+                          <Show when={entry.local?.detail}>
+                            {(detail) => <span class="text-xs text-muted mono"> {detail()}</span>}
+                          </Show>
+                        </span>
+                        <Show when={entry.local?.shortcut}>
+                          {(shortcut) => <kbd class="badge mono">{shortcut()}</kbd>}
+                        </Show>
+                      </>
+                    }
+                  >
+                    {(hit) => (
+                      <span class="palette-item-main">
+                        <span class="text-xs text-muted">History · </span>
+                        <span>{hit().title}</span>
+                        <Show when={hit().snippet}>
+                          {(snippet) => (
+                            <span class="palette-hit-snippet">
+                              <For each={parseSearchSnippetSegments(snippet())}>
+                                {(seg) => (
+                                  <Show when={seg.highlight} fallback={seg.text}>
+                                    <mark class="palette-hit-mark">{seg.text}</mark>
+                                  </Show>
+                                )}
+                              </For>
+                            </span>
+                          )}
+                        </Show>
+                        <Show when={hit().matched_paths.length > 0}>
+                          <span class="palette-hit-paths mono">
+                            {hit().matched_paths.slice(0, 2).join(", ")}
+                          </span>
+                        </Show>
+                      </span>
+                    )}
                   </Show>
                 </button>
               )}

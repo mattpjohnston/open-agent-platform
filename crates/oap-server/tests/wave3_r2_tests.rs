@@ -37,6 +37,30 @@ fn loopback_ephemeral() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
 }
 
+#[cfg(unix)]
+fn write_exec_script(path: &std::path::Path, body: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "--"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn script writer");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(body.as_bytes())
+        .unwrap();
+    let status = child.wait().expect("wait script writer");
+    assert!(
+        status.success(),
+        "write_exec_script failed for {}",
+        path.display()
+    );
+}
+
 async fn recv_frame(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -643,14 +667,12 @@ async fn transient_resume_error_preserves_native_session_id() {
 #[cfg(unix)]
 #[tokio::test]
 async fn claude_post_spawn_pre_init_resume_failure_retries_fresh_once() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = TempDir::new().unwrap();
     let script = dir.path().join("claude-stale.sh");
     let log_path = dir.path().join("claude_args.log");
-    fs::write(
+    write_exec_script(
         &script,
-        format!(
+        &format!(
             r#"#!/bin/sh
 printf '%s\n' "$*" >> '{}'
 case "$*" in
@@ -669,9 +691,7 @@ esac
 "#,
             log_path.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
     registry.register(Arc::new(ClaudeHarness::with_binary(
@@ -796,14 +816,12 @@ esac
 #[cfg(unix)]
 #[tokio::test]
 async fn claude_post_spawn_pre_init_transient_failure_preserves_native_session_id() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = TempDir::new().unwrap();
     let script = dir.path().join("claude-transient.sh");
     let log_path = dir.path().join("claude_transient.log");
-    fs::write(
+    write_exec_script(
         &script,
-        format!(
+        &format!(
             r#"#!/bin/sh
 printf '%s\n' "$*" >> '{}'
 read -r _line
@@ -812,9 +830,7 @@ exit 1
 "#,
             log_path.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
     registry.register(Arc::new(ClaudeHarness::with_binary(
@@ -1650,22 +1666,19 @@ async fn unauth_query_token_rejected_pty_purpose_exposed_and_truncated_trust_fai
 #[tokio::test]
 async fn slow_harness_list_never_blocks_ws_subscribe() {
     use oap_harness::CustomAcpConfig;
-    use std::os::unix::fs::PermissionsExt;
 
     let dir = TempDir::new().unwrap();
     let entered_path = dir.path().join("probe_entered");
     let release_path = dir.path().join("probe_release");
     let slow_bin = dir.path().join("slow-acp-probe.sh");
-    fs::write(
+    write_exec_script(
         &slow_bin,
-        format!(
+        &format!(
             "#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\necho 'slow-acp 1.0'\n",
             entered_path.display(),
             release_path.display(),
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&slow_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let registry = HarnessRegistry::with_mock_and_custom(
         MockHarnessConfig::default(),
@@ -2087,14 +2100,12 @@ async fn tool_call_never_resets_concurrent_item_open_pem_scanner() {
 #[cfg(unix)]
 #[tokio::test]
 async fn claude_immediate_pre_stdin_stale_resume_exit_retries_fresh_once() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = TempDir::new().unwrap();
     let script = dir.path().join("claude-early-exit.sh");
     let log_path = dir.path().join("claude_early.log");
-    fs::write(
+    write_exec_script(
         &script,
-        format!(
+        &format!(
             r#"#!/bin/sh
 printf '%s\n' "$*" >> '{}'
 case "$*" in
@@ -2112,9 +2123,7 @@ esac
 "#,
             log_path.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
     registry.register(Arc::new(ClaudeHarness::with_binary(
@@ -2542,14 +2551,12 @@ async fn stale_steer_bound_to_finished_turn_never_hits_later_turn() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_large_prompt_broken_pipe_stale_resume_retries_fresh_once() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = TempDir::new().unwrap();
     let script = dir.path().join("claude-big-stale.sh");
     let log_path = dir.path().join("claude_big.log");
-    fs::write(
+    write_exec_script(
         &script,
-        format!(
+        &format!(
             r#"#!/bin/sh
 printf '%s\n' "$*" >> '{}'
 case "$*" in
@@ -2567,9 +2574,7 @@ esac
 "#,
             log_path.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
     registry.register(Arc::new(ClaudeHarness::with_binary(
@@ -2889,14 +2894,12 @@ async fn trailing_hyphen_text_flushes_before_tool_call() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_stdout_only_stale_resume_with_broken_pipe_retries_fresh_once() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = TempDir::new().unwrap();
     let script = dir.path().join("claude-stdout-stale.sh");
     let log_path = dir.path().join("claude_stdout_stale.log");
-    fs::write(
+    write_exec_script(
         &script,
-        format!(
+        &format!(
             r#"#!/bin/sh
 printf '%s\n' "$*" >> '{}'
 case "$*" in
@@ -2914,9 +2917,7 @@ esac
 "#,
             log_path.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
     registry.register(Arc::new(ClaudeHarness::with_binary(
@@ -3030,14 +3031,12 @@ esac
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_stdout_stale_resume_with_lingering_stdout_and_broken_pipe_retries_fresh_once() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = TempDir::new().unwrap();
     let script = dir.path().join("claude-stdout-linger.sh");
     let log_path = dir.path().join("claude_stdout_linger.log");
-    fs::write(
+    write_exec_script(
         &script,
-        format!(
+        &format!(
             r#"#!/bin/sh
 printf '%s\n' "$*" >> '{}'
 case "$*" in
@@ -3057,9 +3056,7 @@ esac
 "#,
             log_path.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
     registry.register(Arc::new(ClaudeHarness::with_binary(
@@ -3427,5 +3424,284 @@ async fn pem_header_split_across_tool_call_still_redacts_while_flushing_dashes()
         "expected Intro --- ({pos_intro}) < ToolStarted ({pos_tool})"
     );
     assert_eq!(after_delta, "[REDACTED]\ndone");
+    server.shutdown().await;
+}
+
+#[derive(Debug)]
+struct SteerFalseHarness {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    steer_called: Arc<Notify>,
+}
+
+#[derive(Debug)]
+struct SteerFalseSession {
+    tx: broadcast::Sender<HarnessEvent>,
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    steer_called: Arc<Notify>,
+}
+
+#[async_trait]
+impl Harness for SteerFalseHarness {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::Mock
+    }
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessCapabilities {
+            supports_steer: true,
+            ..HarnessKind::Mock.capabilities()
+        }
+    }
+    async fn detect(&self) -> HarnessProbe {
+        HarnessProbe {
+            kind: HarnessKind::Mock,
+            binary_name: "steerfalse".to_owned(),
+            available: true,
+            binary_path: Some("builtin://steerfalse".to_owned()),
+            version: None,
+            capabilities: self.capabilities(),
+        }
+    }
+    async fn start(
+        &self,
+        _cfg: HarnessSessionConfig,
+    ) -> Result<Box<dyn HarnessSession>, HarnessError> {
+        let (tx, _) = broadcast::channel(64);
+        Ok(Box::new(SteerFalseSession {
+            tx,
+            started: Arc::clone(&self.started),
+            release: Arc::clone(&self.release),
+            steer_called: Arc::clone(&self.steer_called),
+        }))
+    }
+}
+
+#[async_trait]
+impl HarnessSession for SteerFalseSession {
+    fn native_session_id(&self) -> Option<String> {
+        Some("sf_sid".to_owned())
+    }
+    fn is_closed(&self) -> bool {
+        false
+    }
+    fn interaction_mode(&self) -> InteractionMode {
+        InteractionMode::Build
+    }
+    fn supports_steering(&self) -> bool {
+        true
+    }
+    async fn send_turn(&self, req: TurnRequest) -> Result<(), HarnessError> {
+        let tx = self.tx.clone();
+        let started = Arc::clone(&self.started);
+        let release = Arc::clone(&self.release);
+        let tid = req.turn_id;
+        tokio::spawn(async move {
+            let _ = tx.send(HarnessEvent::TurnStarted {
+                turn_id: tid.clone(),
+                native_session_id: Some("sf_sid".to_owned()),
+            });
+            started.notify_one();
+            release.notified().await;
+            let _ = tx.send(HarnessEvent::TurnCompleted {
+                turn_id: tid,
+                status: TurnCompletionStatus::Succeeded,
+                summary: None,
+                error_code: None,
+                quiet: false,
+                duration_ms: 5,
+            });
+        });
+        Ok(())
+    }
+    async fn steer(
+        &self,
+        _expected_turn_id: Option<&TurnId>,
+        _prompt: String,
+    ) -> Result<bool, HarnessError> {
+        self.steer_called.notify_one();
+        Ok(false)
+    }
+    async fn interrupt(&self, _t: &TurnId, _r: Option<String>) -> Result<bool, HarnessError> {
+        Ok(true)
+    }
+    async fn resolve_approval(
+        &self,
+        _a: ApprovalId,
+        _d: ApprovalDecision,
+        _f: Option<String>,
+    ) -> Result<(), HarnessError> {
+        Ok(())
+    }
+    fn events(&self) -> broadcast::Receiver<HarnessEvent> {
+        self.tx.subscribe()
+    }
+    async fn close(&self) -> Result<(), HarnessError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn worker_steer_ok_false_emits_skipped_notice_and_marks_outbox_failed() {
+    use oap_domain::{Decision, DecisionReceipt, OutboxEffect, OutboxEffectPayload, OutboxLane};
+    use oap_store::{CommitRequest, EventSink};
+
+    let dir = TempDir::new().unwrap();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let steer_called = Arc::new(Notify::new());
+    let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register(Arc::new(SteerFalseHarness {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        steer_called: Arc::clone(&steer_called),
+    }));
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws, "connected").await;
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientFrame::Subscribe {
+            last_seq: None,
+            event_log_id: None,
+            thread_id: None,
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_frame(&mut ws, "snapshot").await;
+
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_sf_reg").unwrap(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_sf_tc").unwrap(),
+                workspace_id: reg.default_workspace.id,
+                title: Some("Steer false worker".to_owned()),
+                harness: Some(HarnessKind::Mock),
+                harness_id: None,
+                model: None,
+                interaction_mode: Some(InteractionMode::Build),
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: Some("hold".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let turn_id = thr.turn_id.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+
+    {
+        let state = server.state();
+        let mut store = state.store.lock().unwrap();
+        store
+            .commit_decision(CommitRequest {
+                decision: Decision {
+                    command_id: CommandId::new("cmd_sf_steer_outbox").unwrap(),
+                    method: "thread.steer",
+                    events: Vec::new(),
+                    effects: vec![OutboxEffect {
+                        lane: OutboxLane::ProviderTurn,
+                        thread_id: Some(thr.thread.id.clone()),
+                        payload: OutboxEffectPayload::SteerTurn {
+                            thread_id: thr.thread.id.clone(),
+                            turn_id: Some(turn_id),
+                            prompt: "steer returning false".to_owned(),
+                        },
+                    }],
+                    receipt: DecisionReceipt::ThreadSteered {
+                        thread_id: thr.thread.id.clone(),
+                        accepted: true,
+                        promoted_queue_item_id: None,
+                    },
+                    replayed: false,
+                },
+                payload_sha256: "sf_steer_ok_false".to_owned(),
+                response_json: "{}".to_owned(),
+                now_ms: 10_000,
+            })
+            .unwrap();
+    }
+    server.state().provider_notify.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), steer_called.notified())
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let g: ThreadGetResult = serde_json::from_value(
+                rpc_call(
+                    &mut ws,
+                    "tg_sf",
+                    RpcMethod::ThreadGet,
+                    serde_json::to_value(ThreadGetParams {
+                        thread_id: thr.thread.id.clone(),
+                        after_seq: None,
+                        before_seq: None,
+                        tail: Some(true),
+                        limit: Some(100),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            if g.events.iter().any(|e| {
+                matches!(
+                    &e.event,
+                    DomainEvent::TurnMessage {
+                        role: MessageRole::System,
+                        content,
+                        ..
+                    } if content.contains("Steer skipped: target turn already finished before steer was dispatched.")
+                )
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    release.notify_waiters();
+    let _ = wait_for_checkpoints(&mut ws, &thr.thread.id, 1).await;
     server.shutdown().await;
 }

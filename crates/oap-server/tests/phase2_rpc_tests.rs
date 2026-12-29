@@ -20,11 +20,12 @@ use oap_domain::{
 use oap_harness::{MAX_HANDOFF_DRAFT_BYTES, MockHarnessConfig};
 use oap_protocol::{
     ClientFrame, FindSessionParams, FindSessionResult, ForeignSessionFormatWire,
-    GitRestackGroupParam, GitRestackParams, GitRestackResult, GuidanceInspectParams,
-    GuidanceInspectResult, ProjectRegisterParams, ProjectRegisterResult, ReadSessionParams,
-    ReadSessionResult, RpcMethod, ServerFrame, SessionHandoffDraftParams,
-    SessionHandoffDraftResult, SessionImportParams, SessionImportResult, ThreadCreateParams,
-    ThreadCreateResult, ThreadRevertParams, ThreadSendParams, ThreadSendResult,
+    GitListCommitsParams, GitListCommitsResult, GitRestackGroupParam, GitRestackParams,
+    GitRestackResult, GuidanceInspectParams, GuidanceInspectResult, ProjectRegisterParams,
+    ProjectRegisterResult, ReadSessionParams, ReadSessionResult, RpcMethod, ServerFrame,
+    SessionAttachParams, SessionAttachResult, SessionHandoffDraftParams, SessionHandoffDraftResult,
+    SessionImportParams, SessionImportResult, ThreadCreateParams, ThreadCreateResult,
+    ThreadRevertParams, ThreadSendParams, ThreadSendResult,
 };
 use oap_server::state::hash_rpc_payload;
 use oap_server::{
@@ -1643,6 +1644,241 @@ async fn astra_r2_fts5_snippet_matches_whole_tokens_and_unicode_folding() {
         "expected unicode-folded [café] highlight, got: {}",
         cafe_hits.hits[0].snippet
     );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_attach_validates_idempotency_persistence_and_canaries() {
+    let repo = init_temp_repo();
+    let db_path = repo.path().join("attach_test.sqlite");
+    let server = start_test_server(Some(db_path.clone())).await;
+    let state = server.state();
+    let mut ws = connect_ws(server.local_addr()).await;
+    let proj = register_project(&mut ws, "cmd_att_proj", repo.path()).await;
+
+    // Happy path: attach external Claude CLI session ID.
+    let attach_params = serde_json::to_value(SessionAttachParams {
+        command_id: CommandId::new("cmd_att_1").unwrap(),
+        workspace_id: proj.default_workspace.id.clone(),
+        harness: HarnessKind::Claude,
+        harness_id: None,
+        native_session_id: "claude-sess-attach-99".to_owned(),
+        model: Some("sonnet-4".to_owned()),
+        title: Some(format!("Resume me {FAKE_GH_SECRET}")),
+    })
+    .unwrap();
+    let attached: SessionAttachResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "att1",
+            RpcMethod::SessionAttach,
+            attach_params.clone(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(attached.thread.harness, HarnessKind::Claude);
+    assert_eq!(
+        attached.thread.native_session_id.as_deref(),
+        Some("claude-sess-attach-99")
+    );
+    assert_eq!(attached.thread.model.as_deref(), Some("sonnet-4"));
+    assert!(!attached.thread.title.contains(FAKE_GH_SECRET));
+    assert!(attached.thread.title.contains("[REDACTED]"));
+
+    // Idempotent replay returns identical result.
+    let replay: SessionAttachResult = serde_json::from_value(
+        rpc_call(&mut ws, "att1_re", RpcMethod::SessionAttach, attach_params)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(replay.thread.id, attached.thread.id);
+
+    // Same command_id with different payload conflicts.
+    let (conflict_code, _) = rpc_call(
+        &mut ws,
+        "att1_bad",
+        RpcMethod::SessionAttach,
+        serde_json::to_value(SessionAttachParams {
+            command_id: CommandId::new("cmd_att_1").unwrap(),
+            workspace_id: proj.default_workspace.id.clone(),
+            harness: HarnessKind::Codex,
+            harness_id: None,
+            native_session_id: "other-sid".to_owned(),
+            model: None,
+            title: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflict_code, RpcErrorCode::Conflict);
+
+    // Rejects leading dash, whitespace, and Mock/Native harnesses.
+    for (req_id, harness, sid) in [
+        ("att_dash", HarnessKind::Claude, "--evil-flag"),
+        ("att_ws", HarnessKind::Codex, "bad session id"),
+        ("att_mock", HarnessKind::Mock, "valid_sid"),
+        ("att_native", HarnessKind::Native, "valid_sid"),
+    ] {
+        let (code, _) = rpc_call(
+            &mut ws,
+            req_id,
+            RpcMethod::SessionAttach,
+            serde_json::to_value(SessionAttachParams {
+                command_id: CommandId::new(format!("cmd_{req_id}")).unwrap(),
+                workspace_id: proj.default_workspace.id.clone(),
+                harness,
+                harness_id: None,
+                native_session_id: sid.to_owned(),
+                model: None,
+                title: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(code, RpcErrorCode::InvalidParams, "case {req_id}");
+    }
+
+    // Rejects canary tokens fail-closed.
+    state.set_thread_canary(attached.thread.id.clone(), FAKE_CANARY.to_owned());
+    let (canary_code, _) = rpc_call(
+        &mut ws,
+        "att_canary",
+        RpcMethod::SessionAttach,
+        serde_json::to_value(SessionAttachParams {
+            command_id: CommandId::new("cmd_att_can").unwrap(),
+            workspace_id: proj.default_workspace.id.clone(),
+            harness: HarnessKind::Claude,
+            harness_id: None,
+            native_session_id: format!("sid_{FAKE_CANARY}"),
+            model: None,
+            title: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(canary_code, RpcErrorCode::Forbidden);
+
+    // Persists across server restart.
+    drop(ws);
+    drop(state);
+    server.shutdown().await;
+    let restarted = start_test_server(Some(db_path)).await;
+    let mut ws2 = connect_ws(restarted.local_addr()).await;
+    let list_val = rpc_call(
+        &mut ws2,
+        "tl_after",
+        RpcMethod::ThreadList,
+        serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    let list: oap_protocol::ThreadListResult = serde_json::from_value(list_val).unwrap();
+    let persisted = list
+        .threads
+        .iter()
+        .find(|t| t.id == attached.thread.id)
+        .expect("attached thread must survive restart");
+    assert_eq!(
+        persisted.native_session_id.as_deref(),
+        Some("claude-sess-attach-99")
+    );
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn git_list_commits_scrubs_secrets_blocks_canaries_and_reports_state() {
+    let repo = init_temp_repo();
+    let base_sha = git(repo.path(), &["rev-parse", "HEAD"]);
+    fs::write(repo.path().join("a.txt"), "alpha\n").unwrap();
+    git(repo.path(), &["add", "-A"]);
+    git(
+        repo.path(),
+        &["commit", "-m", &format!("add alpha {FAKE_GH_SECRET}")],
+    );
+    fs::write(repo.path().join("b.txt"), "beta\n").unwrap();
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-m", "add beta"]);
+
+    let server = start_test_server(None).await;
+    let state = server.state();
+    let mut ws = connect_ws(server.local_addr()).await;
+    let proj = register_project(&mut ws, "cmd_glc_proj", repo.path()).await;
+
+    let res: GitListCommitsResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "glc1",
+            RpcMethod::GitListCommits,
+            serde_json::to_value(GitListCommitsParams {
+                workspace_id: proj.default_workspace.id.clone(),
+                base_ref: Some(base_sha.clone()),
+                limit: Some(50),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(res.linear);
+    assert!(res.clean);
+    assert_eq!(res.commits.len(), 2);
+    assert!(!res.commits[0].subject.contains(FAKE_GH_SECRET));
+    assert!(res.commits[0].subject.contains("[REDACTED]"));
+    assert_eq!(res.commits[1].subject, "add beta");
+
+    // Dirty worktree sets clean = false.
+    fs::write(repo.path().join("dirty.tmp"), "untracked\n").unwrap();
+    let dirty: GitListCommitsResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "glc_dirty",
+            RpcMethod::GitListCommits,
+            serde_json::to_value(GitListCommitsParams {
+                workspace_id: proj.default_workspace.id.clone(),
+                base_ref: Some(base_sha.clone()),
+                limit: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(dirty.linear);
+    assert!(!dirty.clean);
+    fs::remove_file(repo.path().join("dirty.tmp")).unwrap();
+
+    // Canary inside commit message blocks response fail-closed.
+    let thr = create_thread(&mut ws, "cmd_glc_thr", &proj.default_workspace.id, None).await;
+    state.set_thread_canary(thr.thread.id, FAKE_CANARY.to_owned());
+    fs::write(repo.path().join("c.txt"), "gamma\n").unwrap();
+    git(repo.path(), &["add", "-A"]);
+    git(
+        repo.path(),
+        &["commit", "-m", &format!("leak {FAKE_CANARY}")],
+    );
+    let (canary_code, _) = rpc_call(
+        &mut ws,
+        "glc_can",
+        RpcMethod::GitListCommits,
+        serde_json::to_value(GitListCommitsParams {
+            workspace_id: proj.default_workspace.id,
+            base_ref: Some(base_sha),
+            limit: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(canary_code, RpcErrorCode::Forbidden);
 
     server.shutdown().await;
 }

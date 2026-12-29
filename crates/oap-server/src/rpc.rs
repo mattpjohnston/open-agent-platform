@@ -1,4 +1,4 @@
-//! Dispatcher for all 30 RPC methods (24 Phase 1 + 6 Phase 2) backed by durable `SQLite`
+//! Dispatcher for all 35 RPC methods backed by durable `SQLite`
 //! receipts/reservations, `Orchestrator::decide`, `oap-guidance`, `oap-worktree`, `oap-harness`,
 //! and `oap-pty`.
 
@@ -24,12 +24,13 @@ use oap_harness::{
 };
 use oap_protocol::{
     ApprovalResolveParams, ApprovalResolveResult, DiffGetParams, DiffGetResult, FindSessionParams,
-    FindSessionResult, ForeignSessionFormatWire, GitCommitParams, GitCommitResult, GitOpenPrParams,
-    GitOpenPrResult, GitRestackParams, GitRestackResult, GuidanceInspectParams,
-    GuidanceInspectResult, HarnessListResult, HealthStatus, ProjectListResult,
-    ProjectRegisterParams, ProjectRegisterResult, PtyAttachParams, PtyAttachResult, PtyCloseParams,
-    PtyCloseResult, PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult, PtySummary,
-    ReadSessionParams, ReadSessionResult, RpcMethod, SessionContextEditItem,
+    FindSessionResult, ForeignSessionFormatWire, GitCommitParams, GitCommitResult,
+    GitCommitSummary, GitListCommitsParams, GitListCommitsResult, GitOpenPrParams, GitOpenPrResult,
+    GitRestackParams, GitRestackResult, GuidanceInspectParams, GuidanceInspectResult,
+    HarnessListResult, HealthStatus, ProjectListResult, ProjectRegisterParams,
+    ProjectRegisterResult, PtyAttachParams, PtyAttachResult, PtyCloseParams, PtyCloseResult,
+    PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult, PtySummary, ReadSessionParams,
+    ReadSessionResult, RpcMethod, SessionAttachParams, SessionAttachResult, SessionContextEditItem,
     SessionHandoffDraftParams, SessionHandoffDraftResult, SessionImportParams, SessionImportResult,
     SessionRecordItem, SessionSearchHitItem, SessionTurnItem, SystemHealthResult,
     ThreadCreateParams, ThreadCreateResult, ThreadExportParams, ThreadForkParams, ThreadForkResult,
@@ -53,9 +54,9 @@ use oap_worktree::{
     CommitOptions, DEFAULT_MAX_PATCH_BYTES, DiffOptions, GitWorktreeRuntime, LocalDirRuntime,
     OpenPrOptions, OpenPrResult, RestackGroup, RestackOptions, WorkspaceRuntime, WorkspaceSpec,
     WorktreeError, apply_prepared_restack, apply_restack_recovery_cas, checkpoint_ref_name,
-    commit_local_changes, current_branch, current_head, extract_diff, open_pull_request,
-    prepare_restack_plan, push_commit_sha, rollback_worktree, scan_outgoing_push_bytes,
-    scan_workspace_candidate_bytes,
+    commit_local_changes, current_branch, current_head, extract_diff, list_restack_commits,
+    open_pull_request, prepare_restack_plan, push_commit_sha, rollback_worktree,
+    scan_outgoing_push_bytes, scan_workspace_candidate_bytes,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -111,7 +112,7 @@ impl From<CommandDispatchError> for RpcCallError {
     }
 }
 
-/// Dispatches any of the 30 RPC methods (24 Phase 1 + 6 Phase 2) for a WebSocket client.
+/// Dispatches any of the 35 RPC methods for a WebSocket client.
 pub async fn dispatch_rpc(
     state: &Arc<AppState>,
     client_id: u64,
@@ -148,6 +149,8 @@ pub async fn dispatch_rpc(
         RpcMethod::GuidanceInspect => handle_guidance_inspect(state, params).await,
         RpcMethod::GitRestack => handle_git_restack(state, params).await,
         RpcMethod::SessionImport => handle_session_import(state, params),
+        RpcMethod::SessionAttach => handle_session_attach(state, params),
+        RpcMethod::GitListCommits => handle_git_list_commits(state, params).await,
         RpcMethod::SessionHandoffDraft => handle_session_handoff_draft(state, params),
         RpcMethod::HarnessList => handle_harness_list(state).await,
         RpcMethod::WorkspaceTrustStatus => handle_workspace_trust_status(state, params).await,
@@ -2880,6 +2883,28 @@ fn lookup_thread_workspace(
     }))
 }
 
+fn validate_native_session_id(raw: &str, reject_whitespace: bool) -> Result<String, RpcCallError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RpcCallError::new(
+            RpcErrorCode::InvalidParams,
+            "native_session_id must not be empty",
+        ));
+    }
+    if trimmed.starts_with('-')
+        || trimmed.len() > 256
+        || trimmed.bytes().any(|b| {
+            b == 0 || b.is_ascii_control() || (reject_whitespace && b.is_ascii_whitespace())
+        })
+    {
+        return Err(RpcCallError::new(
+            RpcErrorCode::InvalidParams,
+            "native_session_id is not safe for CLI invocation",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn build_safe_thread_terminal_argv(
     state: &Arc<AppState>,
     expected_workspace_id: &WorkspaceId,
@@ -2940,23 +2965,20 @@ fn build_safe_thread_terminal_argv(
     };
 
     let mut args = Vec::new();
-    if resume_native_session && let Some(ref sid) = native_session_id {
-        let trimmed = sid.trim();
-        if !trimmed.is_empty() {
-            if trimmed.starts_with('-')
-                || trimmed.len() > 256
-                || trimmed.bytes().any(|b| b == 0 || b.is_ascii_control())
-            {
-                return Err(RpcCallError::new(
-                    RpcErrorCode::InvalidParams,
-                    "persisted native_session_id is not safe for CLI invocation",
-                ));
-            }
-            for flag in resume_args {
-                args.push((*flag).to_owned());
-            }
-            args.push(trimmed.to_owned());
+    if resume_native_session
+        && let Some(ref sid) = native_session_id
+        && !sid.trim().is_empty()
+    {
+        let safe_sid = validate_native_session_id(sid, false).map_err(|_| {
+            RpcCallError::new(
+                RpcErrorCode::InvalidParams,
+                "persisted native_session_id is not safe for CLI invocation",
+            )
+        })?;
+        for flag in resume_args {
+            args.push((*flag).to_owned());
         }
+        args.push(safe_sid);
     }
     Ok((program, args))
 }
@@ -4735,5 +4757,361 @@ fn handle_session_handoff_draft(
         omitted_messages: u32::try_from(built.omitted_messages).unwrap_or(u32::MAX),
         context_truncated: built.context_truncated,
         goal_exceeds_budget: built.goal_exceeds_budget,
+    })
+}
+
+fn harness_display_label(kind: HarnessKind, harness_id: Option<&str>) -> &str {
+    if let Some(id) = harness_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return id;
+    }
+    match kind {
+        HarnessKind::Claude => "claude",
+        HarnessKind::Codex => "codex",
+        HarnessKind::Pi => "pi",
+        HarnessKind::Acp => "acp",
+        HarnessKind::Mock => "mock",
+        HarnessKind::Native => "native",
+    }
+}
+
+struct PreparedSessionAttach {
+    native_session_id: String,
+    harness: HarnessKind,
+    harness_id: Option<String>,
+    title: String,
+    model: Option<String>,
+}
+
+fn prepare_session_attach(
+    state: &Arc<AppState>,
+    req: &SessionAttachParams,
+) -> Result<PreparedSessionAttach, RpcCallError> {
+    let validated_sid = validate_native_session_id(&req.native_session_id, true)?;
+    if matches!(req.harness, HarnessKind::Mock | HarnessKind::Native) {
+        return Err(RpcCallError::new(
+            RpcErrorCode::InvalidParams,
+            "cannot attach external CLI session to mock or native harness",
+        ));
+    }
+
+    let normalized_harness_id = req
+        .harness_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    if let Some(ref hid) = normalized_harness_id {
+        let resolved = state
+            .harnesses
+            .resolve(req.harness, Some(hid))
+            .map_err(|err| RpcCallError::new(RpcErrorCode::InvalidParams, err.to_string()))?;
+        if resolved.kind() != req.harness {
+            return Err(RpcCallError::new(
+                RpcErrorCode::InvalidParams,
+                "harness_id does not match requested harness kind",
+            ));
+        }
+    }
+
+    let canaries = state.all_active_canaries();
+    let canary_hit = state
+        .secret_backstop
+        .scan_bytes_for_canary(validated_sid.as_bytes(), &canaries)
+        .is_some()
+        || req.title.as_deref().is_some_and(|t| {
+            state
+                .secret_backstop
+                .scan_bytes_for_canary(t.as_bytes(), &canaries)
+                .is_some()
+        })
+        || req.model.as_deref().is_some_and(|m| {
+            state
+                .secret_backstop
+                .scan_bytes_for_canary(m.as_bytes(), &canaries)
+                .is_some()
+        })
+        || normalized_harness_id.as_deref().is_some_and(|h| {
+            state
+                .secret_backstop
+                .scan_bytes_for_canary(h.as_bytes(), &canaries)
+                .is_some()
+        });
+    if canary_hit {
+        return Err(RpcCallError::new(
+            RpcErrorCode::Forbidden,
+            "session attach request blocked by canary guard",
+        ));
+    }
+
+    let short_sid: String = validated_sid.chars().take(36).collect();
+    let default_title = format!(
+        "Attached ({}): {short_sid}",
+        harness_display_label(req.harness, normalized_harness_id.as_deref())
+    );
+    let raw_title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(default_title.as_str());
+    let scrubbed_title = scrub_string(raw_title, &state.secret_backstop, None)?;
+    let title: String = scrubbed_title
+        .chars()
+        .take(MAX_IMPORT_TITLE_CHARS)
+        .collect();
+    let model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| scrub_string(m, &state.secret_backstop, None))
+        .transpose()?;
+
+    Ok(PreparedSessionAttach {
+        native_session_id: validated_sid,
+        harness: req.harness,
+        harness_id: normalized_harness_id,
+        title,
+        model,
+    })
+}
+
+fn commit_attached_thread(
+    state: &Arc<AppState>,
+    command_id: &CommandId,
+    workspace_id: &WorkspaceId,
+    payload_sha256: String,
+    prepared: PreparedSessionAttach,
+) -> Result<(SessionAttachResult, Vec<oap_domain::EventEnvelope>), RpcCallError> {
+    let thread_id = new_thread_id()?;
+    let now_ms = AppState::now_ms();
+    let mut store = state
+        .store
+        .lock()
+        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+    let Ok(snap) = store.load_domain_snapshot() else {
+        return Err(RpcCallError::new(
+            RpcErrorCode::InternalError,
+            "failed to load domain snapshot",
+        ));
+    };
+    let Some(workspace) = snap.workspaces.get(workspace_id).cloned() else {
+        return Err(RpcCallError::new(
+            RpcErrorCode::NotFound,
+            "workspace not found",
+        ));
+    };
+    let thread = Thread {
+        id: thread_id,
+        project_id: workspace.project_id,
+        workspace_id: workspace.id,
+        parent_thread_id: None,
+        group_id: None,
+        title: prepared.title,
+        harness: prepared.harness,
+        harness_id: prepared.harness_id,
+        native_session_id: Some(prepared.native_session_id),
+        model: prepared.model,
+        trust_mode: workspace.trust_mode,
+        status: ThreadStatus::Ready,
+        section: oap_domain::ThreadSection::Active,
+        interaction_mode: InteractionMode::Build,
+        activity_verbosity: ActivityVerbosity::HideSuccessful,
+        pinned: false,
+        settled: false,
+        archived: false,
+        snoozed: false,
+        snoozed_until_ms: None,
+        woke: false,
+        has_pending_approval: false,
+        has_unseen_completion: false,
+        has_unseen_failure: false,
+        latest_turn_quiet: false,
+        latest_turn_id: None,
+        turn_count: 0,
+        queue: Vec::new(),
+        last_visited_at_ms: Some(now_ms),
+        last_completed_at_ms: None,
+        last_failure_at_ms: None,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    };
+    let wire_res = SessionAttachResult {
+        thread: thread.clone(),
+    };
+    let Ok(response_json) = serde_json::to_string(&wire_res) else {
+        return Err(RpcCallError::new(
+            RpcErrorCode::InternalError,
+            "serialization failed",
+        ));
+    };
+    let decision = Decision {
+        command_id: command_id.clone(),
+        method: RpcMethod::SessionAttach.as_str(),
+        events: vec![DomainEvent::ThreadCreated {
+            thread: thread.clone(),
+        }],
+        effects: Vec::new(),
+        receipt: DecisionReceipt::ThreadCreated {
+            thread,
+            turn_id: None,
+        },
+        replayed: false,
+    };
+    let outcome = store
+        .commit_decision(CommitRequest {
+            decision,
+            payload_sha256,
+            response_json,
+            now_ms,
+        })
+        .map_err(|err| RpcCallError::from(CommandDispatchError::from(err)))?;
+    Ok((wire_res, outcome.committed_events))
+}
+
+fn handle_session_attach(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCallError> {
+    let payload_sha256 = hash_rpc_payload(RpcMethod::SessionAttach.as_str(), &params);
+    let req: SessionAttachParams = parse_params(params)?;
+
+    match reserve_durable_command(
+        state,
+        &req.command_id,
+        RpcMethod::SessionAttach,
+        &payload_sha256,
+    )? {
+        CommandReservationOutcome::AlreadyCompleted { response_json } => {
+            return parse_stored_json(&response_json);
+        }
+        CommandReservationOutcome::AlreadyFailed { error_json } => {
+            return Err(RpcCallError::from_stored_error(error_json));
+        }
+        CommandReservationOutcome::AlreadyInFlight { .. } => {
+            return Err(RpcCallError::new(
+                RpcErrorCode::Conflict,
+                "session.attach command_id is already in flight",
+            ));
+        }
+        CommandReservationOutcome::Reserved => {}
+    }
+
+    let prepared = match prepare_session_attach(state, &req) {
+        Ok(p) => p,
+        Err(err) => {
+            mark_reservation_failed(state, &req.command_id, &err);
+            return Err(err);
+        }
+    };
+    let (result, committed_events) = match commit_attached_thread(
+        state,
+        &req.command_id,
+        &req.workspace_id,
+        payload_sha256,
+        prepared,
+    ) {
+        Ok(out) => out,
+        Err(err) => {
+            mark_reservation_failed(state, &req.command_id, &err);
+            return Err(err);
+        }
+    };
+
+    for ev in &committed_events {
+        state.hub.broadcast_event(ev);
+    }
+    to_value(&result)
+}
+
+async fn handle_git_list_commits(
+    state: &Arc<AppState>,
+    params: Value,
+) -> Result<Value, RpcCallError> {
+    let req: GitListCommitsParams = parse_params(params)?;
+    let (workspace_path, base_ref) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+        let snap = store.load_domain_snapshot().map_err(|_| {
+            RpcCallError::new(
+                RpcErrorCode::InternalError,
+                "failed to load domain snapshot",
+            )
+        })?;
+        let workspace = snap
+            .workspaces
+            .get(&req.workspace_id)
+            .ok_or_else(|| RpcCallError::new(RpcErrorCode::NotFound, "workspace not found"))?;
+        let project = snap.projects.get(&workspace.project_id);
+        let chosen_base = req
+            .base_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                workspace
+                    .base_ref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                project
+                    .and_then(|p| p.default_branch.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("main")
+            .to_owned();
+        (PathBuf::from(&workspace.path), chosen_base)
+    };
+
+    let limit = req
+        .limit
+        .map_or(50, |n| usize::try_from(n).unwrap_or(100).clamp(1, 100));
+    let base_for_task = base_ref.clone();
+    let list = tokio::task::spawn_blocking(move || {
+        list_restack_commits(&workspace_path, &base_for_task, limit)
+    })
+    .await
+    .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "git list commits task failed"))?
+    .map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string()))?;
+
+    let canaries = state.all_active_canaries();
+    let mut commits = Vec::with_capacity(list.commits.len());
+    for c in list.commits {
+        let hit = state
+            .secret_backstop
+            .scan_bytes_for_canary(c.subject.as_bytes(), &canaries)
+            .is_some()
+            || state
+                .secret_backstop
+                .scan_bytes_for_canary(c.author_name.as_bytes(), &canaries)
+                .is_some();
+        if hit {
+            return Err(RpcCallError::new(
+                RpcErrorCode::Forbidden,
+                "commit listing blocked by canary guard",
+            ));
+        }
+        let subject = scrub_string(&c.subject, &state.secret_backstop, None)?;
+        let author_name = scrub_string(&c.author_name, &state.secret_backstop, None)?;
+        commits.push(GitCommitSummary {
+            sha: c.sha,
+            short_sha: c.short_sha,
+            subject,
+            author_name,
+            authored_at_iso: c.authored_at_iso,
+        });
+    }
+
+    to_value(&GitListCommitsResult {
+        workspace_id: req.workspace_id,
+        base_ref,
+        base_sha: list.base_sha,
+        head_sha: list.head_sha,
+        branch: list.branch,
+        linear: list.linear,
+        clean: list.clean,
+        commits,
     })
 }

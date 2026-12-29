@@ -40,6 +40,167 @@ pub struct RestackOptions {
     pub groups: Vec<RestackGroup>,
 }
 
+/// One commit summary returned by [`list_restack_commits`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestackCommitSummary {
+    /// Full commit SHA.
+    pub sha: String,
+    /// Abbreviated commit SHA.
+    pub short_sha: String,
+    /// Commit subject line.
+    pub subject: String,
+    /// Author display name.
+    pub author_name: String,
+    /// Author timestamp in strict ISO 8601 format.
+    pub authored_at_iso: String,
+}
+
+/// Read-only inspection result for a restackable range `base_ref..HEAD`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestackCommitList {
+    /// Resolved base commit SHA.
+    pub base_sha: String,
+    /// Current `HEAD` commit SHA.
+    pub head_sha: String,
+    /// Checked-out branch name (`None` when detached).
+    pub branch: Option<String>,
+    /// `true` when `base_ref..HEAD` is a complete, un-truncated, single-parent linear chain.
+    pub linear: bool,
+    /// `true` when the working tree and index have zero uncommitted or untracked changes.
+    pub clean: bool,
+    /// Ordered commits from oldest to newest within `base_ref..HEAD`.
+    pub commits: Vec<RestackCommitSummary>,
+}
+
+/// Lists commits in `base_ref..HEAD` (oldest first) along with linearity and clean-worktree flags
+/// without modifying the repository.
+pub fn list_restack_commits(
+    workspace_dir: &Path,
+    base_ref: &str,
+    limit: usize,
+) -> Result<RestackCommitList, WorktreeError> {
+    let clamped_limit = limit.clamp(1, 100);
+    let repo_root = ensure_git_repo_root(workspace_dir)?;
+    validate_ref_name(base_ref)?;
+    let base_sha = resolve_rev(&repo_root, &format!("{base_ref}^{{commit}}"))?;
+    let head_sha = current_head(&repo_root)?.ok_or(WorktreeError::InvalidRef("HEAD is unborn"))?;
+    let branch = current_branch(&repo_root)?;
+    let clean = ensure_worktree_clean(&repo_root).is_ok();
+
+    if base_sha == head_sha {
+        return Ok(RestackCommitList {
+            base_sha,
+            head_sha,
+            branch,
+            linear: true,
+            clean,
+            commits: Vec::new(),
+        });
+    }
+
+    if !is_ancestor(&repo_root, &base_sha, &head_sha)? {
+        return Ok(RestackCommitList {
+            base_sha,
+            head_sha,
+            branch,
+            linear: false,
+            clean,
+            commits: Vec::new(),
+        });
+    }
+
+    let range = format!("{base_sha}..{head_sha}");
+    let max_count_arg = format!("--max-count={}", clamped_limit + 1);
+    let rev_out = git_output(
+        &repo_root,
+        "rev-list",
+        &["--reverse", "--parents", &max_count_arg, &range],
+    )?;
+    let mut lines: Vec<&str> = rev_out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let truncated = lines.len() > clamped_limit;
+    if truncated {
+        // Keep the newest `clamped_limit` entries when truncated so the UI sees recent commits,
+        // while marking `linear = false` so restack refuses to run on an incomplete range.
+        let drop_count = lines.len() - clamped_limit;
+        lines.drain(..drop_count);
+    }
+
+    let mut linear = !truncated;
+    let mut expected_parent = base_sha.clone();
+    let mut ordered_shas = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let mut parts = line.split_whitespace();
+        let Some(sha) = parts.next() else {
+            continue;
+        };
+        let parents: Vec<&str> = parts.collect();
+        validate_commit_sha(sha)?;
+        if linear {
+            if parents.len() != 1 || parents[0] != expected_parent {
+                linear = false;
+            } else {
+                sha.clone_into(&mut expected_parent);
+            }
+        }
+        ordered_shas.push(sha.to_owned());
+    }
+    if linear && (ordered_shas.is_empty() || expected_parent != head_sha) {
+        linear = false;
+    }
+
+    let commits = read_commit_summaries(&repo_root, &ordered_shas)?;
+
+    Ok(RestackCommitList {
+        base_sha,
+        head_sha,
+        branch,
+        linear,
+        clean,
+        commits,
+    })
+}
+
+fn read_commit_summaries(
+    repo_root: &Path,
+    ordered_shas: &[String],
+) -> Result<Vec<RestackCommitSummary>, WorktreeError> {
+    let mut commits = Vec::with_capacity(ordered_shas.len());
+    for sha in ordered_shas {
+        let raw = git_output(
+            repo_root,
+            "show",
+            &[
+                "-s",
+                "--no-show-signature",
+                "--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI",
+                sha,
+            ],
+        )?;
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        let mut parts = trimmed.splitn(5, '\x1f');
+        let full_sha = parts.next().unwrap_or(sha).to_owned();
+        let short_sha = parts
+            .next()
+            .unwrap_or_else(|| &sha[..sha.len().min(7)])
+            .to_owned();
+        let subject = parts.next().unwrap_or("").to_owned();
+        let author_name = parts.next().unwrap_or("").to_owned();
+        let authored_at_iso = parts.next().unwrap_or("").to_owned();
+        commits.push(RestackCommitSummary {
+            sha: full_sha,
+            short_sha,
+            subject,
+            author_name,
+            authored_at_iso,
+        });
+    }
+    Ok(commits)
+}
+
 /// Verified outcome returned by [`restack_commits`] after advancing `HEAD`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestackResult {

@@ -162,6 +162,12 @@ describe("stylesheet layout contracts", () => {
     expect(declarationsFor(DIFF, ".pty-terminal-host")).toContain(
       "background: var(--terminal-bg);",
     );
+    expect(declarationsFor(DIFF, ".pty-terminal-host .xterm")).toContain(
+      "background-color: var(--terminal-bg);",
+    );
+    expect(declarationsFor(DIFF, ".pty-terminal-host .xterm .xterm-viewport")).toContain(
+      "background-color: var(--terminal-bg);",
+    );
   });
 
   it("keeps horizontal-fold modals in Segment 0 from @layer components and sizes vertical-fold + short landscape cleanly (R1)", () => {

@@ -103,6 +103,12 @@ pub enum RpcMethod {
     /// Mutating: import a foreign CLI JSONL session rollout as a scrubbed thread record.
     #[serde(rename = "session.import")]
     SessionImport,
+    /// Mutating: attach an existing external CLI session by native session ID into a thread.
+    #[serde(rename = "session.attach")]
+    SessionAttach,
+    /// Read-only: list commits in `base_ref..HEAD` with linearity and cleanliness metadata.
+    #[serde(rename = "git.list_commits")]
+    GitListCommits,
     /// Read-only: build an editable, secret-scrubbed handoff synthesis draft prompt.
     #[serde(rename = "session.handoff_draft")]
     SessionHandoffDraft,
@@ -118,8 +124,8 @@ pub enum RpcMethod {
 }
 
 impl RpcMethod {
-    /// All 33 RPC methods in canonical catalog order.
-    pub const ALL: [Self; 33] = [
+    /// All 35 RPC methods in canonical catalog order.
+    pub const ALL: [Self; 35] = [
         Self::SystemHealth,
         Self::ProjectRegister,
         Self::ProjectList,
@@ -149,14 +155,16 @@ impl RpcMethod {
         Self::GuidanceInspect,
         Self::GitRestack,
         Self::SessionImport,
+        Self::SessionAttach,
+        Self::GitListCommits,
         Self::SessionHandoffDraft,
         Self::HarnessList,
         Self::WorkspaceTrustStatus,
         Self::WorkspaceGrantTrust,
     ];
 
-    /// All 19 mutating RPC methods requiring `command_id` and forbidden from auto-replay.
-    pub const MUTATING: [Self; 19] = [
+    /// All 20 mutating RPC methods requiring `command_id` and forbidden from auto-replay.
+    pub const MUTATING: [Self; 20] = [
         Self::ProjectRegister,
         Self::WorkspaceCreate,
         Self::ThreadCreate,
@@ -175,6 +183,7 @@ impl RpcMethod {
         Self::GitOpenPr,
         Self::GitRestack,
         Self::SessionImport,
+        Self::SessionAttach,
         Self::WorkspaceGrantTrust,
     ];
 
@@ -210,6 +219,8 @@ impl RpcMethod {
             Self::GuidanceInspect => "guidance.inspect",
             Self::GitRestack => "git.restack",
             Self::SessionImport => "session.import",
+            Self::SessionAttach => "session.attach",
+            Self::GitListCommits => "git.list_commits",
             Self::SessionHandoffDraft => "session.handoff_draft",
             Self::HarnessList => "harness.list",
             Self::WorkspaceTrustStatus => "workspace.trust_status",
@@ -217,7 +228,7 @@ impl RpcMethod {
         }
     }
 
-    /// Returns `true` for the 19 mutating RPC methods requiring `command_id`.
+    /// Returns `true` for the 20 mutating RPC methods requiring `command_id`.
     pub const fn is_mutating(self) -> bool {
         !matches!(
             self,
@@ -232,6 +243,7 @@ impl RpcMethod {
                 | Self::SessionFind
                 | Self::SessionRead
                 | Self::GuidanceInspect
+                | Self::GitListCommits
                 | Self::SessionHandoffDraft
                 | Self::HarnessList
                 | Self::WorkspaceTrustStatus
@@ -1581,4 +1593,89 @@ pub struct WorkspaceGrantTrustResult {
     /// Timestamp when trust was granted in Unix milliseconds.
     #[ts(type = "number")]
     pub granted_at_ms: u64,
+}
+
+/// 34. Params for `session.attach` (mutating).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionAttachParams {
+    /// Durable client idempotency key.
+    pub command_id: CommandId,
+    /// Target workspace that will own the attached thread record.
+    pub workspace_id: WorkspaceId,
+    /// External CLI harness kind backing `native_session_id` (must not be `mock` or `native`).
+    pub harness: HarnessKind,
+    /// Optional explicit harness descriptor ID matching `harness`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness_id: Option<String>,
+    /// Existing native CLI session identifier to resume on future turns or terminal attach.
+    pub native_session_id: String,
+    /// Optional model override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model: Option<String>,
+    /// Optional thread title override (scrubbed before persistence).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub title: Option<String>,
+}
+
+/// 34. Result for `session.attach`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionAttachResult {
+    /// Newly created thread projection bound to `native_session_id`.
+    pub thread: Thread,
+}
+
+/// 35. Params for `git.list_commits` (read-only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitListCommitsParams {
+    /// Target workspace identifier.
+    pub workspace_id: WorkspaceId,
+    /// Optional base Git ref or commit SHA bounding `base_ref..HEAD`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub base_ref: Option<String>,
+    /// Optional maximum number of commits returned (server clamps to `1..=100`, default `50`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub limit: Option<u32>,
+}
+
+/// Summary of one commit in `base_ref..HEAD` returned by `git.list_commits`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitCommitSummary {
+    /// Full commit SHA.
+    pub sha: String,
+    /// Abbreviated commit SHA.
+    pub short_sha: String,
+    /// Secret-scrubbed commit subject line.
+    pub subject: String,
+    /// Secret-scrubbed author display name.
+    pub author_name: String,
+    /// Author timestamp formatted as strict ISO 8601.
+    pub authored_at_iso: String,
+}
+
+/// 35. Result for `git.list_commits`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitListCommitsResult {
+    /// Target workspace identifier.
+    pub workspace_id: WorkspaceId,
+    /// Effective base ref evaluated.
+    pub base_ref: String,
+    /// Resolved base commit SHA.
+    pub base_sha: String,
+    /// Current `HEAD` commit SHA.
+    pub head_sha: String,
+    /// Current checked-out branch name (`None` when detached).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub branch: Option<String>,
+    /// `true` when `base_ref..HEAD` is a complete, un-truncated, linear single-parent chain.
+    pub linear: bool,
+    /// `true` when the working tree and index have zero uncommitted or untracked changes.
+    pub clean: bool,
+    /// Ordered commits from oldest to newest within `base_ref..HEAD`.
+    pub commits: Vec<GitCommitSummary>,
 }

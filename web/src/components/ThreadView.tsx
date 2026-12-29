@@ -94,6 +94,10 @@ export interface ThreadViewProps {
   readonly onForkThread?: (atTurnId?: TurnId) => void;
   readonly onRequestRevert?: (turnId: TurnId) => void;
   readonly onOpenHandoff?: () => void;
+  readonly onOpenSessionInspector?: () => void;
+  readonly onOpenGuidanceInspector?: () => void;
+  readonly onOpenSessionImport?: () => void;
+  readonly onOpenRestack?: () => void;
   readonly pendingCommentCount?: number;
   readonly onInsertReviewComments?: () => void;
 }
@@ -284,6 +288,7 @@ export function ThreadView(props: ThreadViewProps) {
   const [clipboardFeedback, setClipboardFeedback] = createSignal<string | null>(null);
 
   let scrollEl: HTMLDivElement | undefined;
+  let moreMenuEl: HTMLDetailsElement | undefined;
   let lastAppliedThreadId: string | null = null;
   let pendingPrepend: PendingPrependAnchor | null = null;
   let workingTimer: ReturnType<typeof setInterval> | undefined;
@@ -757,6 +762,94 @@ export function ThreadView(props: ThreadViewProps) {
                   >
                     Handoff
                   </button>
+                </Show>
+                <Show
+                  when={
+                    props.onOpenSessionInspector ||
+                    props.onOpenGuidanceInspector ||
+                    props.onOpenSessionImport ||
+                    props.onOpenRestack
+                  }
+                >
+                  <details
+                    ref={(el) => {
+                      moreMenuEl = el;
+                    }}
+                    class="thread-more-menu"
+                    data-testid="thread-more-menu"
+                    onKeyDown={(ev) => {
+                      if (ev.key === "Escape" && moreMenuEl?.open) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        moreMenuEl.open = false;
+                        moreMenuEl.querySelector("summary")?.focus();
+                      }
+                    }}
+                  >
+                    <summary class="btn btn-ghost btn-sm">More</summary>
+                    <div class="thread-more-popover" role="menu" aria-label="More thread tools">
+                      <Show when={props.onOpenSessionInspector}>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="btn btn-ghost btn-sm thread-more-item"
+                          onClick={() => {
+                            if (moreMenuEl) {
+                              moreMenuEl.open = false;
+                            }
+                            props.onOpenSessionInspector?.();
+                          }}
+                        >
+                          Session history &amp; edits
+                        </button>
+                      </Show>
+                      <Show when={props.onOpenGuidanceInspector}>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="btn btn-ghost btn-sm thread-more-item"
+                          onClick={() => {
+                            if (moreMenuEl) {
+                              moreMenuEl.open = false;
+                            }
+                            props.onOpenGuidanceInspector?.();
+                          }}
+                        >
+                          Guidance &amp; skills
+                        </button>
+                      </Show>
+                      <Show when={props.onOpenSessionImport}>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="btn btn-ghost btn-sm thread-more-item"
+                          onClick={() => {
+                            if (moreMenuEl) {
+                              moreMenuEl.open = false;
+                            }
+                            props.onOpenSessionImport?.();
+                          }}
+                        >
+                          Import / attach session
+                        </button>
+                      </Show>
+                      <Show when={props.onOpenRestack}>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="btn btn-ghost btn-sm thread-more-item"
+                          onClick={() => {
+                            if (moreMenuEl) {
+                              moreMenuEl.open = false;
+                            }
+                            props.onOpenRestack?.();
+                          }}
+                        >
+                          Restack commits (Advanced)
+                        </button>
+                      </Show>
+                    </div>
+                  </details>
                 </Show>
                 <div class="verbosity-bar" role="group" aria-label="Activity verbosity">
                   <For each={VERBOSITY_OPTIONS}>

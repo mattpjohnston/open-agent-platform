@@ -32,9 +32,9 @@ pub use oap_harness::{
 pub use oap_protocol::ThreadExportFormat;
 pub use oap_store::StartupReconciliation;
 pub use oap_worktree::{
-    PreparedRestack, RestackGroup, RestackOptions, RestackResult, ValidatedRestackPlan,
-    WorktreeError, apply_prepared_restack, prepare_restack_plan, restack_commits,
-    validate_restack_plan,
+    PreparedRestack, RestackCommitList, RestackCommitSummary, RestackGroup, RestackOptions,
+    RestackResult, ValidatedRestackPlan, WorktreeError, apply_prepared_restack,
+    list_restack_commits, prepare_restack_plan, restack_commits, validate_restack_plan,
 };
 pub use rpc::{
     ImportSessionOutcome, ImportSessionRequest, MAX_SESSION_IMPORT_BYTES, build_scrubbed_snippet,

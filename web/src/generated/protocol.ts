@@ -1043,7 +1043,7 @@ delta: string,
  */
 created_at_ms: number, };
 
-export type RpcMethod = "system.health" | "project.register" | "project.list" | "workspace.create" | "thread.create" | "thread.list" | "thread.get" | "thread.send" | "thread.steer" | "thread.queue" | "thread.interrupt" | "thread.set_triage" | "thread.retry_checkpoint" | "thread.fork" | "thread.revert" | "thread.export" | "approval.resolve" | "pty.open" | "pty.close" | "pty.attach" | "pty.list" | "diff.get" | "git.commit" | "git.open_pr" | "session.find" | "session.read" | "guidance.inspect" | "git.restack" | "session.import" | "session.handoff_draft" | "harness.list" | "workspace.trust_status" | "workspace.grant_trust";
+export type RpcMethod = "system.health" | "project.register" | "project.list" | "workspace.create" | "thread.create" | "thread.list" | "thread.get" | "thread.send" | "thread.steer" | "thread.queue" | "thread.interrupt" | "thread.set_triage" | "thread.retry_checkpoint" | "thread.fork" | "thread.revert" | "thread.export" | "approval.resolve" | "pty.open" | "pty.close" | "pty.attach" | "pty.list" | "diff.get" | "git.commit" | "git.open_pr" | "session.find" | "session.read" | "guidance.inspect" | "git.restack" | "session.import" | "session.attach" | "git.list_commits" | "session.handoff_draft" | "harness.list" | "workspace.trust_status" | "workspace.grant_trust";
 
 export type ClientFrame = { "type": "rpc", 
 /**
@@ -2698,6 +2698,112 @@ trusted: boolean,
  */
 granted_at_ms: number, };
 
+export type SessionAttachParams = { 
+/**
+ * Durable client idempotency key.
+ */
+command_id: CommandId, 
+/**
+ * Target workspace that will own the attached thread record.
+ */
+workspace_id: WorkspaceId, 
+/**
+ * External CLI harness kind backing `native_session_id` (must not be `mock` or `native`).
+ */
+harness: HarnessKind, 
+/**
+ * Optional explicit harness descriptor ID matching `harness`.
+ */
+harness_id?: string, 
+/**
+ * Existing native CLI session identifier to resume on future turns or terminal attach.
+ */
+native_session_id: string, 
+/**
+ * Optional model override.
+ */
+model?: string, 
+/**
+ * Optional thread title override (scrubbed before persistence).
+ */
+title?: string, };
+
+export type SessionAttachResult = { 
+/**
+ * Newly created thread projection bound to `native_session_id`.
+ */
+thread: Thread, };
+
+export type GitListCommitsParams = { 
+/**
+ * Target workspace identifier.
+ */
+workspace_id: WorkspaceId, 
+/**
+ * Optional base Git ref or commit SHA bounding `base_ref..HEAD`.
+ */
+base_ref?: string, 
+/**
+ * Optional maximum number of commits returned (server clamps to `1..=100`, default `50`).
+ */
+limit?: number, };
+
+export type GitCommitSummary = { 
+/**
+ * Full commit SHA.
+ */
+sha: string, 
+/**
+ * Abbreviated commit SHA.
+ */
+short_sha: string, 
+/**
+ * Secret-scrubbed commit subject line.
+ */
+subject: string, 
+/**
+ * Secret-scrubbed author display name.
+ */
+author_name: string, 
+/**
+ * Author timestamp formatted as strict ISO 8601.
+ */
+authored_at_iso: string, };
+
+export type GitListCommitsResult = { 
+/**
+ * Target workspace identifier.
+ */
+workspace_id: WorkspaceId, 
+/**
+ * Effective base ref evaluated.
+ */
+base_ref: string, 
+/**
+ * Resolved base commit SHA.
+ */
+base_sha: string, 
+/**
+ * Current `HEAD` commit SHA.
+ */
+head_sha: string, 
+/**
+ * Current checked-out branch name (`None` when detached).
+ */
+branch?: string, 
+/**
+ * `true` when `base_ref..HEAD` is a complete, un-truncated, linear single-parent chain.
+ */
+linear: boolean, 
+/**
+ * `true` when the working tree and index have zero uncommitted or untracked changes.
+ */
+clean: boolean, 
+/**
+ * Ordered commits from oldest to newest within `base_ref..HEAD`.
+ */
+commits: Array<GitCommitSummary>, };
+
 export interface RpcMethodMap {
   "system.health": { params: SystemHealthParams; result: SystemHealthResult };
   "project.register": { params: ProjectRegisterParams; result: ProjectRegisterResult };
@@ -2728,6 +2834,8 @@ export interface RpcMethodMap {
   "guidance.inspect": { params: GuidanceInspectParams; result: GuidanceInspectResult };
   "git.restack": { params: GitRestackParams; result: GitRestackResult };
   "session.import": { params: SessionImportParams; result: SessionImportResult };
+  "session.attach": { params: SessionAttachParams; result: SessionAttachResult };
+  "git.list_commits": { params: GitListCommitsParams; result: GitListCommitsResult };
   "session.handoff_draft": { params: SessionHandoffDraftParams; result: SessionHandoffDraftResult };
   "harness.list": { params: HarnessListParams; result: HarnessListResult };
   "workspace.trust_status": { params: WorkspaceTrustStatusParams; result: WorkspaceTrustStatusResult };
@@ -2753,5 +2861,6 @@ export const MUTATING_RPC_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "git.open_pr",
   "git.restack",
   "session.import",
+  "session.attach",
   "workspace.grant_trust",
 ]);

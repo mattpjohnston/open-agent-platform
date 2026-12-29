@@ -1637,6 +1637,201 @@
     max-height: 320px;
   }
 
+  /* Wave 4 Phase 2 UI: More menu, FTS5 search snippets, tabbed inspectors & restack editor.
+     Declared strictly before foldable Segment-0 modal overrides. */
+  .thread-more-menu {
+    position: relative;
+    flex-shrink: 0;
+  }
+
+  .thread-more-menu > summary {
+    list-style: none;
+  }
+
+  .thread-more-menu > summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .thread-more-popover {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 4px);
+    z-index: 30;
+    min-width: 210px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 4px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    background: var(--surface);
+  }
+
+  .thread-more-item {
+    justify-content: flex-start;
+    width: 100%;
+    text-align: left;
+  }
+
+  .palette-hit-mark {
+    background: var(--accent-bg);
+    color: var(--accent);
+    border-radius: 2px;
+    padding: 0 2px;
+    font-weight: 600;
+  }
+
+  .palette-hit-snippet {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11.5px;
+    color: var(--ink-muted);
+  }
+
+  .palette-hit-paths {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    color: var(--ink-faint);
+  }
+
+  .palette-search-status {
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-subtle);
+    font-size: 11.5px;
+    color: var(--ink-muted);
+  }
+
+  .phase2-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 8px;
+  }
+
+  .phase2-tab-btn {
+    padding: 4px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    color: var(--ink-muted);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+
+    &.active {
+      background: var(--accent-bg);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+  }
+
+  .phase2-metrics {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+    gap: 8px;
+  }
+
+  .phase2-metric-card {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-subtle);
+  }
+
+  .phase2-card-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .phase2-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 9px 11px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    min-width: 0;
+  }
+
+  .phase2-card-superseded {
+    border-color: var(--warn);
+    background: var(--warn-bg);
+  }
+
+  .phase2-card-body {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .phase2-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .phase2-jsonl-editor {
+    min-height: 140px;
+    max-height: 280px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+
+  .restack-group-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+  }
+
+  .restack-commit-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 6px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+  }
+
+  .restack-commit-info {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1 1 200px;
+  }
+
+  .restack-commit-subject {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12.5px;
+  }
+
   /* Keep every modal and command palette inside Segment 0 on side-by-side foldables.
      Declared in @layer components AFTER base modal rules so it is never overridden. */
   @media (horizontal-viewport-segments: 2) {
@@ -1781,6 +1976,7 @@
   @media (pointer: coarse) {
     .btn,
     .verbosity-btn,
+    .phase2-tab-btn,
     .thread-row,
     .attention-chip,
     .palette-item,

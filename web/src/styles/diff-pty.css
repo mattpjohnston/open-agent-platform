@@ -562,8 +562,10 @@
 .pty-terminal-host .xterm {
   height: 100%;
   width: 100%;
+  background-color: var(--terminal-bg);
 }
 
-.pty-terminal-host .xterm-viewport {
+.pty-terminal-host .xterm .xterm-viewport {
   overflow-y: auto;
+  background-color: var(--terminal-bg);
 }

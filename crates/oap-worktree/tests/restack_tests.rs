@@ -6,7 +6,7 @@ use std::process::Command;
 
 use oap_worktree::{
     CommitOptions, RestackGroup, RestackOptions, WorktreeError, commit_local_changes, current_head,
-    restack_commits, verify_restack_tree_equal,
+    list_restack_commits, restack_commits, verify_restack_tree_equal,
 };
 
 fn init_repo(root: &Path) -> Result<String, Box<dyn std::error::Error>> {
@@ -589,5 +589,74 @@ fn restack_appends_coauthors_as_real_git_trailers_for_conventional_and_prose_mes
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn list_restack_commits_reports_linear_dirty_merge_and_empty_states()
+-> Result<(), Box<dyn std::error::Error>> {
+    let repo = tempfile::tempdir()?;
+    let root = repo.path();
+    let base = init_repo(root)?;
+
+    // Empty range (base == HEAD), clean worktree.
+    let empty = list_restack_commits(root, &base, 50)?;
+    assert_eq!(empty.base_sha, base);
+    assert_eq!(empty.head_sha, base);
+    assert!(empty.linear);
+    assert!(empty.clean);
+    assert_eq!(empty.commits, []);
+
+    // Two linear commits, clean.
+    fs::write(root.join("a.txt"), "alpha\n")?;
+    let c1 = commit_file(root, "first commit")?;
+    fs::write(root.join("b.txt"), "beta\n")?;
+    let c2 = commit_file(root, "second commit")?;
+    let linear = list_restack_commits(root, &base, 50)?;
+    assert!(linear.linear);
+    assert!(linear.clean);
+    assert_eq!(linear.branch.as_deref(), Some("main"));
+    assert_eq!(linear.commits.len(), 2);
+    assert_eq!(linear.commits[0].sha, c1);
+    assert_eq!(linear.commits[0].subject, "first commit");
+    assert_eq!(linear.commits[1].sha, c2);
+    assert_eq!(linear.commits[1].subject, "second commit");
+
+    // Truncated limit forces linear = false so callers never restack a partial range.
+    let truncated = list_restack_commits(root, &base, 1)?;
+    assert!(!truncated.linear);
+    assert_eq!(truncated.commits.len(), 1);
+    assert_eq!(truncated.commits[0].sha, c2);
+
+    // Dirty worktree is reported without erroring.
+    fs::write(root.join("untracked.txt"), "dirty\n")?;
+    let dirty = list_restack_commits(root, &base, 50)?;
+    assert!(dirty.linear);
+    assert!(!dirty.clean);
+    fs::remove_file(root.join("untracked.txt"))?;
+
+    // Merge commit marks range non-linear.
+    let create_branch = Command::new("git")
+        .current_dir(root)
+        .args(["checkout", "-q", "-b", "side", &base])
+        .output()?;
+    assert!(create_branch.status.success());
+    fs::write(root.join("side.txt"), "side\n")?;
+    let _side = commit_file(root, "side commit")?;
+    let back = Command::new("git")
+        .current_dir(root)
+        .args(["checkout", "-q", "main"])
+        .output()?;
+    assert!(back.status.success());
+    let merge = Command::new("git")
+        .current_dir(root)
+        .args(["merge", "-q", "--no-ff", "side", "-m", "merge side"])
+        .output()?;
+    assert!(merge.status.success());
+
+    let merged = list_restack_commits(root, &base, 50)?;
+    assert!(!merged.linear);
+    assert!(merged.clean);
+    assert!(merged.commits.len() >= 3);
     Ok(())
 }

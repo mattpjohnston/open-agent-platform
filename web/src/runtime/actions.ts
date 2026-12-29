@@ -7,14 +7,26 @@ import type {
   CommandId,
   DiffGetResult,
   DiffScope,
+  FindSessionParams,
+  FindSessionResult,
+  GitListCommitsResult,
+  GitRestackParams,
+  GitRestackResult,
+  GuidanceInspectParams,
+  GuidanceInspectResult,
   HarnessDescriptor,
   HarnessKind,
   InteractionMode,
   ProjectId,
   ProjectRegisterResult,
   PtyId,
+  ReadSessionResult,
+  SessionAttachParams,
+  SessionAttachResult,
   SessionHandoffDraftParams,
   SessionHandoffDraftResult,
+  SessionImportParams,
+  SessionImportResult,
   Thread,
   ThreadId,
   TurnId,
@@ -1550,6 +1562,89 @@ export function createCockpitActions(deps: CockpitActionDeps) {
   const draftHandoff = (params: SessionHandoffDraftParams): Promise<SessionHandoffDraftResult> =>
     deps.connection.rpc("session.handoff_draft", params);
 
+  const findSessions = (params: FindSessionParams): Promise<FindSessionResult> =>
+    deps.connection.rpc("session.find", params);
+
+  const readSession = (threadId: ThreadId, branchId?: string): Promise<ReadSessionResult> =>
+    deps.connection.rpc("session.read", {
+      thread_id: threadId,
+      ...(branchId?.trim() ? { branch_id: branchId.trim() } : {}),
+    });
+
+  const importSession = (
+    params: Omit<SessionImportParams, "command_id">,
+  ): Promise<SessionImportResult> =>
+    deps.connection
+      .rpc("session.import", {
+        command_id: generateCommandId(),
+        ...params,
+      })
+      .then((res) => {
+        deps.store.upsertThread(res.thread);
+        return res;
+      });
+
+  const attachCliSession = (
+    params: Omit<SessionAttachParams, "command_id">,
+  ): Promise<SessionAttachResult> =>
+    deps.connection
+      .rpc("session.attach", {
+        command_id: generateCommandId(),
+        ...params,
+      })
+      .then((res) => {
+        deps.store.upsertThread(res.thread);
+        selectThread(res.thread.id, undefined, {
+          workspaceId: res.thread.workspace_id,
+          latestTurnId: res.thread.latest_turn_id,
+          freshnessKey: buildDiffFreshnessKey(
+            res.thread,
+            deps.store.getThreadDiffVersion(res.thread.id),
+          ),
+        });
+        setNotice(res.thread.id, {
+          kind: "info",
+          text: `Attached CLI session ${res.thread.native_session_id ?? ""}.`.replace(" .", "."),
+        });
+        return res;
+      });
+
+  const inspectGuidance = (params: GuidanceInspectParams): Promise<GuidanceInspectResult> =>
+    deps.connection.rpc("guidance.inspect", params);
+
+  const listRestackCommits = (
+    workspaceId: WorkspaceId,
+    baseRef?: string,
+    limit?: number,
+  ): Promise<GitListCommitsResult> =>
+    deps.connection.rpc("git.list_commits", {
+      workspace_id: workspaceId,
+      ...(baseRef?.trim() ? { base_ref: baseRef.trim() } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+
+  const restackCommits = (
+    params: Omit<GitRestackParams, "command_id">,
+  ): Promise<GitRestackResult> =>
+    deps.connection
+      .rpc("git.restack", {
+        command_id: generateCommandId(),
+        ...params,
+      })
+      .then((res) => {
+        const selectedTid = deps.getSelectedThreadId();
+        const selected = selectedTid ? deps.store.getThread(selectedTid) : undefined;
+        if (selectedTid && selected && selected.workspace_id === params.workspace_id) {
+          refreshDiff(selectedTid, deps.getDiffScope());
+          setNotice(selectedTid, {
+            source: "git",
+            kind: "info",
+            text: `Restacked to ${res.new_head.slice(0, 7)} (tree ${res.tree_sha.slice(0, 7)} verified).`,
+          });
+        }
+        return res;
+      });
+
   const listHarnesses = (): Promise<readonly HarnessDescriptor[]> =>
     deps.connection.rpc("harness.list", {}).then((res) => res.harnesses);
 
@@ -2351,6 +2446,13 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     forkThread,
     revertThread,
     draftHandoff,
+    findSessions,
+    readSession,
+    importSession,
+    attachCliSession,
+    inspectGuidance,
+    listRestackCommits,
+    restackCommits,
     listHarnesses,
     getWorkspaceTrustStatus,
     grantWorkspaceTrust,

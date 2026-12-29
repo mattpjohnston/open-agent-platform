@@ -527,7 +527,6 @@ impl ScriptFixtures {
 #[cfg(unix)]
 fn script_fixtures() -> &'static ScriptFixtures {
     use std::collections::HashMap;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::OnceLock;
 
     static FIXTURES: OnceLock<ScriptFixtures> = OnceLock::new();
@@ -1090,14 +1089,35 @@ done
         let mut scripts = HashMap::with_capacity(defs.len());
         for (name, body) in defs {
             let path = dir.path().join(name);
-            std::fs::write(&path, body).unwrap();
-            let mut perms = std::fs::metadata(&path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&path, perms).unwrap();
+            write_exec_script(&path, body);
             scripts.insert(*name, path);
         }
         ScriptFixtures { _dir: dir, scripts }
     })
+}
+
+#[cfg(unix)]
+fn write_exec_script(path: &std::path::Path, body: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "--"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn script writer");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(body.as_bytes())
+        .unwrap();
+    let status = child.wait().expect("wait script writer");
+    assert!(
+        status.success(),
+        "write_exec_script failed for {}",
+        path.display()
+    );
 }
 
 #[cfg(unix)]
@@ -3247,12 +3267,7 @@ printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_de
 printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"recovered"}]}}'
 printf '%s\n' '{"type":"agent_settled","stopReason":"stop"}'
 "#;
-    std::fs::write(&script, body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_exec_script(&script, body);
     let harness = oap_harness::PiHarness::with_binary(script.to_string_lossy().into_owned());
     let session = harness
         .start(HarnessSessionConfig {
@@ -3499,14 +3514,13 @@ fn registry_normalizes_custom_acp_ids_and_rejects_builtin_collisions() {
 #[tokio::test]
 async fn acp_sets_model_via_config_options_and_classifies_session_not_found() {
     use oap_harness::{AcpHarness, CodexHarness};
-    use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::TempDir::new().unwrap();
     let acp_script = tmp.path().join("acp-cfg-opt.sh");
     let log_path = tmp.path().join("acp_cfg_opt.log");
-    std::fs::write(
+    write_exec_script(
         &acp_script,
-        format!(
+        &format!(
             r#"#!/bin/sh
 while IFS= read -r line; do
   printf '%s\n' "$line" >> '{}'
@@ -3525,9 +3539,7 @@ done
 "#,
             log_path.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&acp_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let sess = AcpHarness::with_binary(AcpAgentVariant::OpenCode, acp_script.to_string_lossy())
         .start(HarnessSessionConfig {
@@ -3552,7 +3564,7 @@ done
 
     // ACP session/load "session not found" maps to SessionNotFound; other errors stay Protocol.
     let not_found_script = tmp.path().join("acp-nf.sh");
-    std::fs::write(
+    write_exec_script(
         &not_found_script,
         r#"#!/bin/sh
 while IFS= read -r line; do
@@ -3562,9 +3574,7 @@ while IFS= read -r line; do
   esac
 done
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&not_found_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let err = AcpHarness::with_binary(
         AcpAgentVariant::OpenCode,
         not_found_script.to_string_lossy(),
@@ -3587,7 +3597,7 @@ done
 
     // Codex non-not-found resume error (e.g. bad model) MUST remain Protocol, not SessionNotFound.
     let codex_err = tmp.path().join("codex-bad-model.sh");
-    std::fs::write(
+    write_exec_script(
         &codex_err,
         r#"#!/bin/sh
 while IFS= read -r line; do
@@ -3597,9 +3607,7 @@ while IFS= read -r line; do
   esac
 done
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&codex_err, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let c_err = CodexHarness::with_binary(codex_err.to_string_lossy())
         .start(HarnessSessionConfig {
             thread_id: ThreadId::new("thr_cdx_err").unwrap(),
@@ -3619,7 +3627,7 @@ done
 
     // Codex 0.180.0 missing-session string ("no rollout found for thread id ...") maps to SessionNotFound.
     let codex_nf = tmp.path().join("codex-no-rollout.sh");
-    std::fs::write(
+    write_exec_script(
         &codex_nf,
         r#"#!/bin/sh
 while IFS= read -r line; do
@@ -3629,9 +3637,7 @@ while IFS= read -r line; do
   esac
 done
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&codex_nf, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let c_nf_err = CodexHarness::with_binary(codex_nf.to_string_lossy())
         .start(HarnessSessionConfig {
             thread_id: ThreadId::new("thr_cdx_nf").unwrap(),
@@ -3654,11 +3660,10 @@ done
 #[tokio::test]
 async fn acp_session_load_drains_replay_updates_and_surfaces_rpc_error() {
     use oap_harness::AcpHarness;
-    use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::TempDir::new().unwrap();
     let replay_script = tmp.path().join("acp-replay.sh");
-    std::fs::write(
+    write_exec_script(
         &replay_script,
         r#"#!/bin/sh
 while IFS= read -r line; do
@@ -3678,9 +3683,7 @@ while IFS= read -r line; do
   esac
 done
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&replay_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let sess = AcpHarness::with_binary(AcpAgentVariant::OpenCode, replay_script.to_string_lossy())
         .start(HarnessSessionConfig {
@@ -3728,7 +3731,7 @@ done
 
     // Error returned after replay notifications must fail `start()`.
     let err_script = tmp.path().join("acp-load-err.sh");
-    std::fs::write(
+    write_exec_script(
         &err_script,
         r#"#!/bin/sh
 while IFS= read -r line; do
@@ -3743,9 +3746,7 @@ while IFS= read -r line; do
   esac
 done
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&err_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let err = AcpHarness::with_binary(AcpAgentVariant::OpenCode, err_script.to_string_lossy())
         .start(HarnessSessionConfig {
             thread_id: ThreadId::new("thr_acp_err").unwrap(),
@@ -3768,11 +3769,10 @@ done
 #[tokio::test]
 async fn pi_startup_get_state_populates_native_session_id_and_acp_propagates_model() {
     use oap_harness::{AcpHarness, PiHarness};
-    use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::TempDir::new().unwrap();
     let pi_script = tmp.path().join("pi-state.sh");
-    std::fs::write(
+    write_exec_script(
         &pi_script,
         r#"#!/bin/sh
 while IFS= read -r line; do
@@ -3787,9 +3787,7 @@ while IFS= read -r line; do
   esac
 done
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&pi_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let p_sess = PiHarness::with_binary(pi_script.to_string_lossy())
         .start(HarnessSessionConfig {
             thread_id: ThreadId::new("thr_pi_state").unwrap(),
@@ -3811,9 +3809,9 @@ done
     // ACP model propagation across session/new (_meta.model), session/set_model, and session/prompt.
     let acp_script = tmp.path().join("acp-model.sh");
     let log_path = tmp.path().join("acp_model.log");
-    std::fs::write(
+    write_exec_script(
         &acp_script,
-        format!(
+        &format!(
             r#"#!/bin/sh
 while IFS= read -r line; do
   printf '%s\n' "$line" >> '{}'
@@ -3835,9 +3833,7 @@ done
 "#,
             log_path.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&acp_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let a_sess = AcpHarness::with_binary(AcpAgentVariant::OpenCode, acp_script.to_string_lossy())
         .start(HarnessSessionConfig {
             thread_id: ThreadId::new("thr_acp_model").unwrap(),
@@ -3885,14 +3881,13 @@ done
 #[tokio::test]
 async fn codex_steer_checks_expected_turn_id_under_adapter_lock() {
     use oap_harness::CodexHarness;
-    use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::TempDir::new().unwrap();
     let script = tmp.path().join("codex-steer-check.sh");
     let log_path = tmp.path().join("codex_steer.log");
-    std::fs::write(
+    write_exec_script(
         &script,
-        format!(
+        &format!(
             r#"#!/bin/sh
 while IFS= read -r line; do
   printf '%s\n' "$line" >> '{}'
@@ -3906,9 +3901,7 @@ done
 "#,
             log_path.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let sess = CodexHarness::with_binary(script.to_string_lossy())
         .start(HarnessSessionConfig {
@@ -3981,20 +3974,17 @@ done
 #[tokio::test]
 async fn claude_unrelated_stdout_never_latches_stale_resume() {
     use oap_harness::ClaudeHarness;
-    use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::TempDir::new().unwrap();
     let script = tmp.path().join("claude-unrelated-stdout.sh");
-    std::fs::write(
+    write_exec_script(
         &script,
         r#"#!/bin/sh
 IFS= read -r _line
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"No conversation found in your notes."}]}}'
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"No conversation found","duration_ms":1}'
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let sess = ClaudeHarness::with_binary(script.to_string_lossy())
         .start(HarnessSessionConfig {
@@ -4037,16 +4027,14 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"N
     // Also verify an assistant frame mentioning "No conversation found" followed by exit 1
     // (no error result frame and empty stderr) is classified InternalError, not NotFound.
     let fail_script = tmp.path().join("claude-unrelated-exit.sh");
-    std::fs::write(
+    write_exec_script(
         &fail_script,
         r#"#!/bin/sh
 IFS= read -r _line
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"No conversation found in your notes."}]}}'
 exit 1
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let fail_sess = ClaudeHarness::with_binary(fail_script.to_string_lossy())
         .start(HarnessSessionConfig {
@@ -4095,4 +4083,199 @@ exit 1
         Some("keep_me_sid_2")
     );
     fail_sess.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn mock_steer_checks_expected_turn_id() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let sess = oap_harness::MockHarness::new(MockHarnessConfig {
+        step_delay: Duration::from_millis(400),
+        ..MockHarnessConfig::default()
+    })
+    .start(HarnessSessionConfig {
+        thread_id: ThreadId::new("thr_mock_steer").unwrap(),
+        workspace_path: tmp.path().to_path_buf(),
+        trust_mode: TrustMode::NativeLocal,
+        interaction_mode: InteractionMode::Build,
+        model: None,
+        native_session_id: None,
+        canary_token: None,
+    })
+    .await
+    .unwrap();
+
+    let active_tid = turn_id("trn_mock_active");
+    let wrong_tid = turn_id("trn_mock_wrong");
+    sess.send_turn(TurnRequest {
+        turn_id: active_tid.clone(),
+        prompt: "go".to_owned(),
+        interaction_mode: InteractionMode::Build,
+        model: None,
+    })
+    .await
+    .unwrap();
+
+    let rejected = sess
+        .steer(Some(&wrong_tid), "stale".to_owned())
+        .await
+        .unwrap();
+    assert!(!rejected);
+    let accepted = sess
+        .steer(Some(&active_tid), "fresh".to_owned())
+        .await
+        .unwrap();
+    assert!(accepted);
+    sess.close().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_and_acp_steer_check_expected_turn_id_under_adapter_lock() {
+    use oap_harness::{AcpHarness, PiHarness};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let pi_script = tmp.path().join("pi-steer-check.sh");
+    let pi_log = tmp.path().join("pi_steer.log");
+    write_exec_script(
+        &pi_script,
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '%s\n' '{{"type":"response","command":"get_state","success":true,"data":{{"sessionId":"pi_steer_1"}}}}'
+      ;;
+    *'"type":"prompt"'*)
+      printf '%s\n' '{{"type":"agent_start"}}'
+      ;;
+  esac
+done
+"#,
+            pi_log.display()
+        ),
+    );
+    let p_sess = PiHarness::with_binary(pi_script.to_string_lossy())
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_pi_steer").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let active_tid = turn_id("trn_pi_active");
+    let wrong_tid = turn_id("trn_pi_wrong");
+    p_sess
+        .send_turn(TurnRequest {
+            turn_id: active_tid.clone(),
+            prompt: "go".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !p_sess
+            .steer(Some(&wrong_tid), "stale_pi".to_owned())
+            .await
+            .unwrap()
+    );
+    assert!(
+        p_sess
+            .steer(Some(&active_tid), "fresh_pi".to_owned())
+            .await
+            .unwrap()
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = std::fs::read_to_string(&pi_log).unwrap_or_default();
+        if log.contains("fresh_pi") {
+            assert!(!log.contains("stale_pi"), "stale steer leaked to Pi: {log}");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Pi steer log timeout: {log}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    p_sess.close().await.unwrap();
+
+    let acp_script = tmp.path().join("acp-steer-check.sh");
+    let acp_log = tmp.path().join("acp_steer.log");
+    write_exec_script(
+        &acp_script,
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true,"_meta":{{"steering":{{"supported":true}}}}}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"acp_steer_1"}}}}'
+      ;;
+  esac
+done
+"#,
+            acp_log.display()
+        ),
+    );
+    let a_sess = AcpHarness::with_binary(AcpAgentVariant::OpenCode, acp_script.to_string_lossy())
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_acp_steer").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let a_active = turn_id("trn_acp_active");
+    let a_wrong = turn_id("trn_acp_wrong");
+    a_sess
+        .send_turn(TurnRequest {
+            turn_id: a_active.clone(),
+            prompt: "go".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !a_sess
+            .steer(Some(&a_wrong), "stale_acp".to_owned())
+            .await
+            .unwrap()
+    );
+    assert!(
+        a_sess
+            .steer(Some(&a_active), "fresh_acp".to_owned())
+            .await
+            .unwrap()
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = std::fs::read_to_string(&acp_log).unwrap_or_default();
+        if log.contains("fresh_acp") {
+            assert!(
+                !log.contains("stale_acp"),
+                "stale steer leaked to ACP: {log}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "ACP steer log timeout: {log}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    a_sess.close().await.unwrap();
 }

@@ -1,0 +1,345 @@
+import type { GitCommitSummary, SessionRecordItem } from "../generated/protocol";
+
+export const MAX_SESSION_IMPORT_BYTES = 512 * 1024;
+
+const utf8Encoder = new TextEncoder();
+
+export function utf8ByteLength(text: string): number {
+  return utf8Encoder.encode(text).byteLength;
+}
+
+export interface SearchSnippetSegment {
+  readonly text: string;
+  readonly highlight: boolean;
+}
+
+/**
+ * Splits FTS5 `[match]` bracket markers into plain JSX segments so search snippets
+ * never rely on `innerHTML`.
+ */
+export function parseSearchSnippetSegments(snippet: string): readonly SearchSnippetSegment[] {
+  if (!snippet) {
+    return [];
+  }
+  const segments: SearchSnippetSegment[] = [];
+  let cursor = 0;
+  while (cursor < snippet.length) {
+    const open = snippet.indexOf("[", cursor);
+    if (open < 0) {
+      segments.push({ text: snippet.slice(cursor), highlight: false });
+      break;
+    }
+    const close = snippet.indexOf("]", open + 1);
+    if (close < 0) {
+      segments.push({ text: snippet.slice(cursor), highlight: false });
+      break;
+    }
+    if (open > cursor) {
+      segments.push({ text: snippet.slice(cursor, open), highlight: false });
+    }
+    const inner = snippet.slice(open + 1, close);
+    if (inner === "REDACTED") {
+      segments.push({ text: "[REDACTED]", highlight: false });
+    } else if (inner.length > 0) {
+      segments.push({ text: inner, highlight: true });
+    } else {
+      segments.push({ text: "[]", highlight: false });
+    }
+    cursor = close + 1;
+  }
+  return segments;
+}
+
+export type GuidanceTriggerKind = "always" | "glob" | "subtree" | "skill";
+
+export interface ParsedGuidanceEntry {
+  readonly source: string;
+  readonly tier: string;
+  readonly trigger: GuidanceTriggerKind;
+  readonly bytes: number;
+  readonly projectedTokens: number;
+  readonly deduplicated: boolean;
+  readonly loaded: boolean;
+  readonly matchedBy?: string;
+  readonly shadowedBy?: string;
+}
+
+export interface ParsedSkippedGuidance {
+  readonly source: string;
+  readonly reason: string;
+}
+
+export interface ParsedGuidanceInspection {
+  readonly isolated: boolean;
+  readonly isolationEnv: string;
+  readonly isolationReason?: string;
+  readonly basePromptBytes: number;
+  readonly basePromptProjectedTokens: number;
+  readonly lazyEmittedBytes: number;
+  readonly lazyEmittedProjectedTokens: number;
+  readonly skillIndexBytes: number;
+  readonly skillIndexProjectedTokens: number;
+  readonly skillBodyLoadedBytes: number;
+  readonly skillBodyLoadedProjectedTokens: number;
+  readonly mcpDetected: boolean;
+  readonly mcpPolicy: string;
+  readonly entries: readonly ParsedGuidanceEntry[];
+  readonly skipped: readonly ParsedSkippedGuidance[];
+}
+
+function asString(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function asOptionalString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function asNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function asBoolean(value: unknown): boolean {
+  return value === true;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function parseTrigger(value: unknown): GuidanceTriggerKind {
+  if (value === "always" || value === "glob" || value === "subtree" || value === "skill") {
+    return value;
+  }
+  return "always";
+}
+
+export function parseGuidanceInspection(raw: Record<string, unknown>): ParsedGuidanceInspection {
+  const entriesRaw = Array.isArray(raw.entries) ? raw.entries : [];
+  const entries: ParsedGuidanceEntry[] = [];
+  for (const item of entriesRaw) {
+    const rec = asRecord(item);
+    if (!rec) {
+      continue;
+    }
+    entries.push({
+      source: asString(rec.source, "(unknown)"),
+      tier: asString(rec.tier, "unknown"),
+      trigger: parseTrigger(rec.trigger),
+      bytes: asNumber(rec.bytes),
+      projectedTokens: asNumber(rec.projected_tokens),
+      deduplicated: asBoolean(rec.deduplicated),
+      loaded: asBoolean(rec.loaded),
+      matchedBy: asOptionalString(rec.matched_by),
+      shadowedBy: asOptionalString(rec.shadowed_by),
+    });
+  }
+
+  const skippedRaw = Array.isArray(raw.skipped) ? raw.skipped : [];
+  const skipped: ParsedSkippedGuidance[] = [];
+  for (const item of skippedRaw) {
+    const rec = asRecord(item);
+    if (!rec) {
+      continue;
+    }
+    skipped.push({
+      source: asString(rec.source, "(unknown)"),
+      reason: asString(rec.reason, "unknown"),
+    });
+  }
+
+  const mcp = asRecord(raw.mcp_policy);
+  return {
+    isolated: asBoolean(raw.isolated),
+    isolationEnv: asString(raw.isolation_env, "OAP_IGNORE_GUIDANCE_FILES"),
+    isolationReason: asOptionalString(raw.isolation_reason),
+    basePromptBytes: asNumber(raw.base_prompt_bytes),
+    basePromptProjectedTokens: asNumber(raw.base_prompt_projected_tokens),
+    lazyEmittedBytes: asNumber(raw.lazy_emitted_bytes),
+    lazyEmittedProjectedTokens: asNumber(raw.lazy_emitted_projected_tokens),
+    skillIndexBytes: asNumber(raw.skill_index_bytes),
+    skillIndexProjectedTokens: asNumber(raw.skill_index_projected_tokens),
+    skillBodyLoadedBytes: asNumber(raw.skill_body_loaded_bytes),
+    skillBodyLoadedProjectedTokens: asNumber(raw.skill_body_loaded_projected_tokens),
+    mcpDetected: mcp ? asBoolean(mcp.detected) : false,
+    mcpPolicy: mcp ? asString(mcp.policy, "absent") : "absent",
+    entries,
+    skipped,
+  };
+}
+
+export interface FormattedSessionRecordSummary {
+  readonly kindLabel: string;
+  readonly itemId?: string;
+  readonly role?: string;
+  readonly body: string;
+}
+
+export function formatSessionRecordSummary(
+  record: SessionRecordItem,
+): FormattedSessionRecordSummary {
+  const ev = record.event;
+  switch (ev.kind) {
+    case "turn.started":
+      return {
+        kindLabel: "Turn started",
+        itemId: ev.turn_id,
+        role: "user",
+        body: ev.prompt,
+      };
+    case "turn.message":
+      return {
+        kindLabel: "Message",
+        itemId: ev.item_id,
+        role: ev.role,
+        body: ev.content,
+      };
+    case "turn.delta":
+      return {
+        kindLabel: `Delta (${ev.channel})`,
+        itemId: ev.item_id,
+        body: ev.delta,
+      };
+    case "tool.started":
+      return {
+        kindLabel: `Tool started: ${ev.tool_name}`,
+        itemId: ev.item_id,
+        body: ev.summary,
+      };
+    case "tool.completed":
+      return {
+        kindLabel: `Tool ${ev.status}: ${ev.tool_name}`,
+        itemId: ev.item_id,
+        body: ev.summary,
+      };
+    case "turn.completed":
+      return {
+        kindLabel: `Turn ${ev.status}`,
+        itemId: ev.turn_id,
+        body: ev.summary ?? "(no summary)",
+      };
+    case "context_edit.appended":
+      return {
+        kindLabel: `Context edit (${ev.op})`,
+        itemId: ev.target_item_id,
+        body: ev.replacement_text ?? "Omitted from effective context.",
+      };
+    case "security.redacted":
+      return {
+        kindLabel: "Security redacted",
+        body: `${ev.reason_code}: ${ev.detail_summary}`,
+      };
+    case "security.blocked":
+      return {
+        kindLabel: "Security blocked",
+        body: `${ev.reason_code}: ${ev.detail_summary}`,
+      };
+    case "checkpoint.captured":
+      return {
+        kindLabel: "Checkpoint captured",
+        itemId: ev.turn_id,
+        body: `${ev.git_ref} (${ev.diff_sha256.slice(0, 12)})`,
+      };
+    case "checkpoint.failed":
+      return {
+        kindLabel: "Checkpoint failed",
+        itemId: ev.turn_id,
+        body: ev.message,
+      };
+    case "approval.requested":
+      return {
+        kindLabel: "Approval requested",
+        itemId: ev.approval.id,
+        body: ev.approval.title,
+      };
+    case "approval.resolved":
+      return {
+        kindLabel: `Approval ${ev.decision}`,
+        itemId: ev.approval_id,
+        body: ev.feedback ?? "",
+      };
+    case "turn.queued":
+      return {
+        kindLabel: `Queued (${ev.delivery_mode})`,
+        itemId: ev.queue_item_id,
+        body: ev.prompt,
+      };
+    case "turn.queue_updated":
+      return {
+        kindLabel: "Queue updated",
+        body: `${ev.queue.length} queued`,
+      };
+    case "git.committed":
+      return {
+        kindLabel: "Git commit",
+        body: `${ev.commit_sha.slice(0, 7)} on ${ev.branch}`,
+      };
+    case "git.pr_opened":
+      return {
+        kindLabel: "Pull request opened",
+        body: `#${ev.pr_number} (${ev.branch} -> ${ev.base_branch})`,
+      };
+    case "thread.created":
+      return { kindLabel: "Thread created", body: ev.thread.title };
+    case "thread.updated":
+      return { kindLabel: "Thread updated", body: `${ev.thread.title} (${ev.thread.status})` };
+    case "project.registered":
+      return { kindLabel: "Project registered", body: ev.project.name };
+    case "workspace.created":
+      return { kindLabel: "Workspace created", body: ev.workspace.name };
+    case "workspace.updated":
+      return { kindLabel: "Workspace updated", body: ev.workspace.name };
+  }
+}
+
+export interface RestackDraftGroup {
+  readonly id: string;
+  readonly message: string;
+  readonly commits: readonly string[];
+}
+
+export interface RestackDraftValidation {
+  readonly valid: boolean;
+  readonly reason: string | null;
+}
+
+export function validateRestackDraft(
+  commits: readonly GitCommitSummary[],
+  groups: readonly RestackDraftGroup[],
+): RestackDraftValidation {
+  if (commits.length === 0) {
+    return { valid: false, reason: "No commits in range to restack." };
+  }
+  if (groups.length === 0) {
+    return { valid: false, reason: "Add at least one commit group." };
+  }
+  const allowed = new Set(commits.map((c) => c.sha));
+  const seen = new Set<string>();
+  for (let i = 0; i < groups.length; i += 1) {
+    const group = groups[i]!;
+    if (group.message.trim().length === 0) {
+      return { valid: false, reason: `Group ${i + 1} needs a commit message.` };
+    }
+    if (group.commits.length === 0) {
+      return { valid: false, reason: `Group ${i + 1} must contain at least one commit.` };
+    }
+    for (const sha of group.commits) {
+      if (!allowed.has(sha)) {
+        return { valid: false, reason: `Unknown commit ${sha.slice(0, 7)} in group ${i + 1}.` };
+      }
+      if (seen.has(sha)) {
+        return { valid: false, reason: `Duplicate commit ${sha.slice(0, 7)} across groups.` };
+      }
+      seen.add(sha);
+    }
+  }
+  if (seen.size !== allowed.size) {
+    return {
+      valid: false,
+      reason: `Every commit must appear exactly once (${seen.size}/${allowed.size} assigned).`,
+    };
+  }
+  return { valid: true, reason: null };
+}

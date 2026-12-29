@@ -9,9 +9,13 @@ import {
 } from "./components/CockpitChrome";
 import { CommandPalette } from "./components/CommandPalette";
 import { DiffPane, type ReviewCommentMeta } from "./components/DiffPane";
+import { GuidanceInspectorModal } from "./components/GuidanceInspectorModal";
 import { HandoffModal, type HandoffLaunchOptions } from "./components/HandoffModal";
 import { PtyDrawer } from "./components/PtyDrawer";
+import { RestackModal } from "./components/RestackModal";
 import { RevertDialog } from "./components/RevertDialog";
+import { SessionImportModal } from "./components/SessionImportModal";
+import { SessionInspectorModal } from "./components/SessionInspectorModal";
 import { QuitGuardDialog, TauriConnectCard } from "./components/TauriOverlays";
 import { ThreadView } from "./components/ThreadView";
 import { TrustConfigModal } from "./components/TrustConfigModal";
@@ -226,6 +230,14 @@ export function App(props: AppProps) {
   const [trustBusy, setTrustBusy] = createSignal(false);
   const [trustError, setTrustError] = createSignal<string | null>(null);
   const [handoffOpen, setHandoffOpen] = createSignal(false);
+  const [sessionInspectorThreadId, setSessionInspectorThreadId] = createSignal<ThreadId | null>(
+    null,
+  );
+  const [sessionInspectorTitle, setSessionInspectorTitle] = createSignal("");
+  const [guidanceOpen, setGuidanceOpen] = createSignal(false);
+  const [importOpen, setImportOpen] = createSignal(false);
+  const [restackOpen, setRestackOpen] = createSignal(false);
+  const [deepLinkNotice, setDeepLinkNotice] = createSignal<string | null>(null);
   const [revertTargetTurnId, setRevertTargetTurnId] = createSignal<TurnId | null>(null);
   const [revertBusy, setRevertBusy] = createSignal(false);
   const [authRequired, setAuthRequired] = createSignal(false);
@@ -317,6 +329,7 @@ export function App(props: AppProps) {
     onThreadSelected: (threadId) => {
       if (threadId !== null) {
         skipComposeUntilThreadSelected = false;
+        setDeepLinkNotice(null);
       }
       latestSelectedThreadId = threadId;
       setSelectedThreadId(threadId);
@@ -854,6 +867,14 @@ export function App(props: AppProps) {
               // Target thread absent after snapshot hydration: never dump its draft elsewhere
               // and never stall subsequent valid links.
               skipComposeUntilNextThread = true;
+              if (currentTid) {
+                store.setThreadNotice(currentTid, {
+                  kind: "warn",
+                  text: "Deep-link thread was not found in this workspace.",
+                });
+              } else {
+                setDeepLinkNotice("Deep-link thread was not found in this workspace.");
+              }
             }
           } else if (ev.kind === "prefill_compose") {
             if (skipComposeUntilNextThread) {
@@ -996,6 +1017,8 @@ export function App(props: AppProps) {
                 kind: "warn",
                 text: "Deep-link thread was not found in this workspace.",
               });
+            } else {
+              setDeepLinkNotice("Deep-link thread was not found in this workspace.");
             }
           }
         } else if (payload.kind === "prefill_compose") {
@@ -1153,6 +1176,20 @@ export function App(props: AppProps) {
     };
   });
 
+  const openSessionInspector = (threadId: ThreadId, title?: string): void => {
+    setSessionInspectorThreadId(threadId);
+    setSessionInspectorTitle(title ?? store.getThread(threadId)?.title ?? threadId);
+  };
+
+  const defaultRestackBaseRef = createMemo(() => {
+    const ws = selectedWorkspace();
+    if (ws?.base_ref?.trim()) {
+      return ws.base_ref.trim();
+    }
+    const project = ws ? store.getProject(ws.project_id) : undefined;
+    return project?.default_branch?.trim() || "main";
+  });
+
   const paletteItems = createMemo(() => {
     const base = buildPaletteItems({
       diffOpen: diffOpen(),
@@ -1163,6 +1200,9 @@ export function App(props: AppProps) {
       onToggleMode: actions.toggleMode,
       onSelectThread: (id) => actions.selectThread(id),
     });
+    const tid = selectedThreadId();
+    const tTitle = selectedThread()?.title;
+    const wsId = activeWorkspaceId();
     return [
       {
         id: "cmd-toggle-rail",
@@ -1177,6 +1217,38 @@ export function App(props: AppProps) {
         label: theme() === "dark" ? "Switch to light theme" : "Switch to dark theme",
         onSelect: toggleTheme,
       },
+      ...(tid
+        ? [
+            {
+              id: "cmd-session-inspector",
+              group: "Session",
+              label: "Inspect session history & context edits",
+              onSelect: () => openSessionInspector(tid, tTitle),
+            },
+          ]
+        : []),
+      ...(wsId
+        ? [
+            {
+              id: "cmd-guidance-inspector",
+              group: "Session",
+              label: "Inspect guidance & skills",
+              onSelect: () => setGuidanceOpen(true),
+            },
+            {
+              id: "cmd-session-import",
+              group: "Session",
+              label: "Import or attach CLI session",
+              onSelect: () => setImportOpen(true),
+            },
+            {
+              id: "cmd-git-restack",
+              group: "Git (Advanced)",
+              label: "Restack commits",
+              onSelect: () => setRestackOpen(true),
+            },
+          ]
+        : []),
       {
         id: "cmd-hotkeys",
         group: "Help",
@@ -1237,6 +1309,21 @@ export function App(props: AppProps) {
               type="button"
               class="btn btn-ghost btn-sm"
               onClick={() => setDesktopStartupNote(null)}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+      </Show>
+
+      <Show when={deepLinkNotice()}>
+        {(note) => (
+          <div class="redirect-notice" role="alert" data-testid="deep-link-notice">
+            <span>{note()}</span>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              onClick={() => setDeepLinkNotice(null)}
             >
               Dismiss
             </button>
@@ -1429,6 +1516,12 @@ export function App(props: AppProps) {
               }
               onRequestRevert={(turnId) => setRevertTargetTurnId(turnId)}
               onOpenHandoff={() => setHandoffOpen(true)}
+              onOpenSessionInspector={() =>
+                withThread((tid) => openSessionInspector(tid, selectedThread()?.title))
+              }
+              onOpenGuidanceInspector={() => setGuidanceOpen(true)}
+              onOpenSessionImport={() => setImportOpen(true)}
+              onOpenRestack={() => setRestackOpen(true)}
               pendingCommentCount={activeComments().length}
               onInsertReviewComments={handleInsertReviewComments}
               onResolveApproval={actions.resolveApproval}
@@ -1534,9 +1627,59 @@ export function App(props: AppProps) {
         open={paletteOpen()}
         items={paletteItems()}
         onClose={() => setPaletteOpen(false)}
+        onSearchSessions={
+          isOnline()
+            ? (q) => actions.findSessions({ query: q, limit: 12 }).then((res) => res.hits)
+            : undefined
+        }
+        onSelectSearchHit={(hit) => {
+          if (store.getThread(hit.thread_id)) {
+            actions.selectThread(hit.thread_id);
+          } else {
+            openSessionInspector(hit.thread_id, hit.title);
+          }
+        }}
       />
 
       <HotkeysModal open={hotkeysOpen()} onClose={() => setHotkeysOpen(false)} />
+
+      <SessionInspectorModal
+        open={sessionInspectorThreadId() !== null}
+        threadId={sessionInspectorThreadId()}
+        threadTitle={sessionInspectorTitle()}
+        onClose={() => setSessionInspectorThreadId(null)}
+        onLoad={actions.readSession}
+      />
+
+      <SessionImportModal
+        open={importOpen()}
+        workspaces={store.state.workspaces}
+        activeWorkspaceId={activeWorkspaceId()}
+        harnesses={harnesses()}
+        onClose={() => setImportOpen(false)}
+        onImport={actions.importSession}
+        onAttach={actions.attachCliSession}
+        onOpenThread={(tid) => actions.selectThread(tid)}
+      />
+
+      <GuidanceInspectorModal
+        open={guidanceOpen()}
+        workspaceId={activeWorkspaceId()}
+        workspaceName={activeWorkspaceName()}
+        onClose={() => setGuidanceOpen(false)}
+        onInspect={actions.inspectGuidance}
+      />
+
+      <RestackModal
+        open={restackOpen()}
+        workspaceId={activeWorkspaceId()}
+        workspaceName={activeWorkspaceName()}
+        defaultBaseRef={defaultRestackBaseRef()}
+        threadId={selectedThreadId()}
+        onClose={() => setRestackOpen(false)}
+        onListCommits={actions.listRestackCommits}
+        onRestack={actions.restackCommits}
+      />
 
       <TrustConfigModal
         open={trustModalOpen()}

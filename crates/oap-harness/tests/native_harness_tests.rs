@@ -1903,3 +1903,81 @@ async fn gemini_null_usage_metadata_on_error_frame_preserves_prior_usage() {
     assert_eq!(completion.usage.input, 100);
     assert_eq!(completion.usage.output, 10);
 }
+
+#[tokio::test]
+async fn native_harness_steer_checks_expected_turn_id() {
+    use oap_domain::{InteractionMode, ThreadId, TrustMode, TurnId};
+    use oap_harness::native::NativeHarness;
+    use oap_harness::{Harness, HarnessSessionConfig, TurnRequest};
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let entered_srv = Arc::clone(&entered);
+    let release_srv = Arc::clone(&release);
+    let stub = Stub::start(move |_num, req, mut socket| {
+        let entered_srv = Arc::clone(&entered_srv);
+        let release_srv = Arc::clone(&release_srv);
+        async move {
+            if req.body.to_string().contains("first prompt") {
+                entered_srv.notify_one();
+                release_srv.notified().await;
+            }
+            let _ = socket.write_all(anthropic_text("done").as_bytes()).await;
+        }
+    })
+    .await;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = config(ProviderKind::AnthropicMessages, &stub.url, OPUS);
+    let harness = NativeHarness::new(cfg);
+    let session = harness
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_nat_steer").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: Some(OPUS.to_owned()),
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+
+    let active_tid = TurnId::new("trn_nat_active").unwrap();
+    let wrong_tid = TurnId::new("trn_nat_wrong").unwrap();
+    session
+        .send_turn(TurnRequest {
+            turn_id: active_tid.clone(),
+            prompt: "first prompt".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+
+    let rejected = session
+        .steer(Some(&wrong_tid), "stale native steer".to_owned())
+        .await
+        .unwrap();
+    assert!(
+        !rejected,
+        "mismatched expected_turn_id must return Ok(false)"
+    );
+    let accepted = session
+        .steer(Some(&active_tid), "fresh native steer".to_owned())
+        .await
+        .unwrap();
+    assert!(accepted, "matching expected_turn_id must return Ok(true)");
+
+    release.notify_waiters();
+    session.close().await.unwrap();
+    let seen = stub.requests.lock().unwrap();
+    assert!(
+        seen.iter()
+            .all(|r| !r.body.to_string().contains("stale native steer")),
+        "stale steer must never be delivered to provider"
+    );
+}
