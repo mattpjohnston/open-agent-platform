@@ -381,13 +381,16 @@ pub fn current_head(dir: &Path) -> Result<Option<String>, WorktreeError> {
 pub fn current_branch(dir: &Path) -> Result<Option<String>, WorktreeError> {
     ensure_git_repo(dir)?;
     let out = git_cmd(dir)?
-        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .args(["symbolic-ref", "--quiet", "HEAD"])
         .output()?;
     if out.status.success() {
         let raw = std::str::from_utf8(&out.stdout)
             .map_err(|_| WorktreeError::InvalidRef("branch name is not valid UTF-8"))?;
         let without_lf = raw.strip_suffix('\n').unwrap_or(raw);
-        let name = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+        let full = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+        let Some(name) = full.strip_prefix("refs/heads/") else {
+            return Ok(None);
+        };
         if name.is_empty() {
             Ok(None)
         } else {

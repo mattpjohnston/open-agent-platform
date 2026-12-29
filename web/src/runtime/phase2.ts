@@ -313,17 +313,29 @@ export interface RestackDraftValidation {
 export function buildAutoGroupState(
   commits: readonly string[],
   bySha: ReadonlyMap<string, GitCommitSummary>,
+  commitEdits?: Readonly<Record<string, string>>,
 ): Pick<RestackDraftGroup, "message" | "originalSha" | "hadRedactedPreview"> {
-  const message =
-    commits.length === 1
-      ? (bySha.get(commits[0]!)?.message ?? bySha.get(commits[0]!)?.subject ?? "")
-      : commits
-          .map((sha) => (bySha.get(sha)?.message ?? bySha.get(sha)?.subject ?? "").trim())
-          .filter((m) => m.length > 0)
-          .join("\n\n");
+  if (commits.length === 1) {
+    const sha = commits[0]!;
+    const meta = bySha.get(sha);
+    const editedMsg = commitEdits?.[sha];
+    return {
+      message: editedMsg !== undefined ? editedMsg : (meta?.message ?? meta?.subject ?? ""),
+      originalSha: editedMsg !== undefined ? undefined : sha,
+      hadRedactedPreview: Boolean(meta?.message_redacted),
+    };
+  }
+  const message = commits
+    .map((sha) => {
+      const meta = bySha.get(sha);
+      const raw = commitEdits?.[sha] ?? meta?.message ?? meta?.subject ?? "";
+      return raw.trim();
+    })
+    .filter((m) => m.length > 0)
+    .join("\n\n");
   return {
     message,
-    originalSha: commits.length === 1 ? commits[0] : undefined,
+    originalSha: undefined,
     hadRedactedPreview: commits.some((sha) => Boolean(bySha.get(sha)?.message_redacted)),
   };
 }

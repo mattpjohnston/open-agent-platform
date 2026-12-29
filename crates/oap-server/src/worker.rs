@@ -613,15 +613,24 @@ async fn handle_start_turn(
     )
     .then(|| ws_ctx.persisted_native_session_id.clone())
     .flatten();
-    let retry_ctx = ResumeRetryContext::maybe_new(
-        matching_native_sid.as_deref(),
-        &prompt,
-        harness_kind,
-        harness_id.as_deref(),
-        &ws_ctx,
-        interaction_mode,
-        model.as_deref(),
-    );
+    let is_attached_resume = matching_native_sid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|sid| is_explicitly_attached_session(&state, &thread_id, sid));
+    let retry_ctx = if is_attached_resume {
+        None
+    } else {
+        ResumeRetryContext::maybe_new(
+            matching_native_sid.as_deref(),
+            &prompt,
+            harness_kind,
+            harness_id.as_deref(),
+            &ws_ctx,
+            interaction_mode,
+            model.as_deref(),
+        )
+    };
 
     let (session, canary, resumed_fresh) = match acquire_or_replace_session(
         &state,
@@ -824,6 +833,7 @@ async fn check_untrusted_workspace_before_turn(
 }
 
 struct ResumeRetryContext {
+    resume_session_id: String,
     prompt: String,
     harness_kind: HarnessKind,
     harness_id: Option<String>,
@@ -844,8 +854,10 @@ impl ResumeRetryContext {
         model: Option<&str>,
     ) -> Option<Self> {
         native_session_id
-            .is_some_and(|s| !s.trim().is_empty())
-            .then(|| Self {
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|sid| Self {
+                resume_session_id: sid.to_owned(),
                 prompt: prompt.to_owned(),
                 harness_kind,
                 harness_id: harness_id.map(ToOwned::to_owned),
@@ -855,6 +867,23 @@ impl ResumeRetryContext {
                 model: model.map(ToOwned::to_owned),
             })
     }
+}
+
+fn is_explicitly_attached_session(
+    state: &Arc<AppState>,
+    thread_id: &ThreadId,
+    resume_id: &str,
+) -> bool {
+    state
+        .store
+        .lock()
+        .ok()
+        .and_then(|store| {
+            store
+                .is_thread_explicitly_attached(thread_id, resume_id)
+                .ok()
+        })
+        .unwrap_or(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1247,23 +1276,12 @@ async fn start_with_resume_fallback(
                     HarnessError::SessionNotFound(_) | HarnessError::Unsupported(_)
                 ) =>
         {
-            if matches!(err, HarnessError::Unsupported(_)) {
-                let explicitly_attached = match resume_id_for_check.as_deref() {
-                    Some(resume_id) => state
-                        .store
-                        .lock()
-                        .ok()
-                        .and_then(|store| {
-                            store
-                                .is_thread_explicitly_attached(thread_id, resume_id)
-                                .ok()
-                        })
-                        .unwrap_or(true),
-                    None => true,
-                };
-                if explicitly_attached {
-                    return Err(err.rpc_code());
-                }
+            let explicitly_attached = match resume_id_for_check.as_deref() {
+                Some(resume_id) => is_explicitly_attached_session(state, thread_id, resume_id),
+                None => true,
+            };
+            if explicitly_attached {
+                return Err(err.rpc_code());
             }
             if let Ok(mut store) = state.store.lock() {
                 let _ = store.clear_thread_native_session_id(thread_id);
@@ -2084,6 +2102,9 @@ async fn retry_turn_with_fresh_session(
     dead_session: &Arc<dyn HarnessSession>,
     ctx: ResumeRetryContext,
 ) -> Result<RetryFreshOutcome, RpcErrorCode> {
+    if is_explicitly_attached_session(state, thread_id, &ctx.resume_session_id) {
+        return Err(RpcErrorCode::NotFound);
+    }
     if let Ok(mut store) = state.store.lock() {
         let _ = store.clear_thread_native_session_id(thread_id);
     }

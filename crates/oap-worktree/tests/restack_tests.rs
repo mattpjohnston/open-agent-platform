@@ -1067,3 +1067,150 @@ fn restack_preserves_iso8859_encoding_and_utf16_author() -> Result<(), Box<dyn s
     }
     Ok(())
 }
+
+#[test]
+fn restack_handles_tag_colliding_with_current_branch() -> Result<(), Box<dyn std::error::Error>> {
+    let repo = tempfile::tempdir()?;
+    let root = repo.path();
+    let base = init_repo(root)?;
+    assert!(
+        Command::new("git")
+            .current_dir(root)
+            .args(["checkout", "-q", "-b", "release"])
+            .output()?
+            .status
+            .success()
+    );
+    fs::write(root.join("rel.txt"), "release\n")?;
+    let c1 = commit_file(root, "feat: release note")?;
+    assert!(
+        Command::new("git")
+            .current_dir(root)
+            .args(["tag", "release", &c1])
+            .output()?
+            .status
+            .success()
+    );
+
+    assert_eq!(
+        oap_worktree::current_branch(root)?.as_deref(),
+        Some("release")
+    );
+    let res = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base,
+            expected_head: Some(c1.clone()),
+            expected_branch: Some("release".to_owned()),
+            groups: vec![RestackGroup {
+                message: "feat: release note edited".to_owned(),
+                commits: vec![c1.clone()],
+                preserve_original_message: false,
+            }],
+        },
+    )?;
+    assert_eq!(
+        git_stdout(root, &["rev-parse", "refs/heads/release"])?,
+        res.new_head
+    );
+    assert_eq!(git_stdout(root, &["rev-parse", "refs/tags/release"])?, c1);
+    Ok(())
+}
+
+#[test]
+fn restack_preserves_empty_email_epoch_author_and_utf8_encoding_header()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let repo = tempfile::tempdir()?;
+    let root = repo.path();
+    let base = init_repo(root)?;
+    let tree = git_stdout(root, &["rev-parse", "HEAD^{tree}"])?;
+    let write_obj = |raw: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let mut child = Command::new("git")
+            .current_dir(root)
+            .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(raw.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        assert!(out.status.success());
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    };
+    let c1 = write_obj(&format!(
+        "tree {tree}\nparent {base}\nauthor Original Author <> 0 +0000\ncommitter T <t@t> 1700000000 +0000\n\nfeat: epoch empty email\n"
+    ))?;
+    let c2 = write_obj(&format!(
+        "tree {tree}\nparent {c1}\nauthor Utf8 Author <u@t> 1700000001 +0000\ncommitter T <t@t> 1700000001 +0000\nencoding UTF-8\n\nfeat: explicit utf8 header\n"
+    ))?;
+    assert!(
+        Command::new("git")
+            .current_dir(root)
+            .args(["reset", "-q", "--hard", &c2])
+            .output()?
+            .status
+            .success()
+    );
+    let res = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base.clone(),
+            expected_head: Some(c2.clone()),
+            expected_branch: Some("main".to_owned()),
+            groups: vec![
+                RestackGroup {
+                    message: String::new(),
+                    commits: vec![c1],
+                    preserve_original_message: true,
+                },
+                RestackGroup {
+                    message: String::new(),
+                    commits: vec![c2],
+                    preserve_original_message: true,
+                },
+            ],
+        },
+    )?;
+    let cat1 = String::from_utf8(
+        Command::new("git")
+            .current_dir(root)
+            .args(["cat-file", "commit", &res.new_commits[0]])
+            .output()?
+            .stdout,
+    )?;
+    assert!(
+        cat1.lines()
+            .any(|l| l == "author Original Author <> 0 +0000"),
+        "got:\n{cat1}"
+    );
+    // Also verify preserve_original_message: false keeps the empty-email author name.
+    let reworded = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base,
+            expected_head: Some(res.new_head),
+            expected_branch: Some("main".to_owned()),
+            groups: vec![
+                RestackGroup {
+                    message: "feat: reworded epoch".to_owned(),
+                    commits: vec![res.new_commits[0].clone()],
+                    preserve_original_message: false,
+                },
+                RestackGroup {
+                    message: String::new(),
+                    commits: vec![res.new_commits[1].clone()],
+                    preserve_original_message: true,
+                },
+            ],
+        },
+    )?;
+    let author_name = git_stdout(
+        root,
+        &["show", "-s", "--format=%an", &reworded.new_commits[0]],
+    )?;
+    assert_eq!(author_name, "Original Author");
+    Ok(())
+}

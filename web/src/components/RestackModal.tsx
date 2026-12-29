@@ -49,6 +49,7 @@ export function RestackModal(props: RestackModalProps) {
   const [baseRef, setBaseRef] = createSignal(untrack(() => props.defaultBaseRef) || "main");
   const [listing, setListing] = createSignal<GitListCommitsResult | null>(null);
   const [groups, setGroups] = createSignal<RestackDraftGroup[]>([]);
+  const [commitEdits, setCommitEdits] = createSignal<Record<string, string>>({});
   const [loading, setLoading] = createSignal(false);
   const [submitting, setSubmitting] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
@@ -81,6 +82,7 @@ export function RestackModal(props: RestackModalProps) {
         if (untrack(baseRef).trim() === requestedRef) {
           setBaseRef(effectiveBaseRef);
         }
+        setCommitEdits({});
         setGroups(buildOnePerCommit(res.commits));
       })
       .catch((err: unknown) => {
@@ -88,6 +90,7 @@ export function RestackModal(props: RestackModalProps) {
           return;
         }
         setListing(null);
+        setCommitEdits({});
         setGroups([]);
         setError(err instanceof Error && err.message ? err.message : "Could not list commits.");
       })
@@ -118,6 +121,7 @@ export function RestackModal(props: RestackModalProps) {
           submitGen += 1;
           setSubmitting(false);
           setListing(null);
+          setCommitEdits({});
           setGroups([]);
           setReceipt(null);
           setError(null);
@@ -239,7 +243,23 @@ export function RestackModal(props: RestackModalProps) {
     ),
   );
 
+  const draftControlsDisabled = () => submitting() || loading();
+
   const updateGroupMessage = (groupIndex: number, message: string): void => {
+    const target = untrack(groups)[groupIndex];
+    if (!target) {
+      return;
+    }
+    if (target.commits.length === 1) {
+      const sha = target.commits[0]!;
+      setCommitEdits((prev) => ({ ...prev, [sha]: message }));
+      setGroups((prev) =>
+        prev.map((g, idx) =>
+          idx === groupIndex ? { ...g, message, originalSha: undefined, userEdited: false } : g,
+        ),
+      );
+      return;
+    }
     setGroups((prev) =>
       prev.map((g, idx) =>
         idx === groupIndex ? { ...g, message, originalSha: undefined, userEdited: true } : g,
@@ -248,20 +268,38 @@ export function RestackModal(props: RestackModalProps) {
   };
 
   const squashAll = (): void => {
-    const commits = listing()?.commits ?? [];
-    if (commits.length === 0) {
+    const currentGroups = groups();
+    const shas = currentGroups.flatMap((g) => g.commits);
+    if (shas.length === 0) {
       return;
     }
-    const shas = commits.map((c) => c.sha);
-    const auto = buildAutoGroupState(shas, commitsBySha());
+    const anyMultiEdited = currentGroups.some((g) => g.userEdited);
+    if (!anyMultiEdited) {
+      const auto = buildAutoGroupState(shas, commitsBySha(), commitEdits());
+      setGroups([
+        {
+          id: `grp_squash_${Date.now()}`,
+          message: auto.message,
+          commits: shas,
+          originalSha: auto.originalSha,
+          userEdited: false,
+          hadRedactedPreview: auto.hadRedactedPreview,
+        },
+      ]);
+      return;
+    }
+    const combined = currentGroups
+      .map((g) => g.message.trim())
+      .filter((m) => m.length > 0)
+      .join("\n\n");
     setGroups([
       {
         id: `grp_squash_${Date.now()}`,
-        message: auto.message,
+        message: combined,
         commits: shas,
-        originalSha: auto.originalSha,
-        userEdited: false,
-        hadRedactedPreview: auto.hadRedactedPreview,
+        originalSha: undefined,
+        userEdited: true,
+        hadRedactedPreview: currentGroups.some((g) => Boolean(g.hadRedactedPreview)),
       },
     ]);
   };
@@ -271,6 +309,7 @@ export function RestackModal(props: RestackModalProps) {
       return;
     }
     const bySha = commitsBySha();
+    const edits = commitEdits();
     setGroups((prev) => {
       const target = prev[groupIndex - 1];
       const current = prev[groupIndex];
@@ -280,7 +319,7 @@ export function RestackModal(props: RestackModalProps) {
       const mergedCommits = [...target.commits, ...current.commits];
       const next = [...prev];
       if (!target.userEdited && !current.userEdited) {
-        const auto = buildAutoGroupState(mergedCommits, bySha);
+        const auto = buildAutoGroupState(mergedCommits, bySha, edits);
         next[groupIndex - 1] = {
           id: target.id,
           message: auto.message,
@@ -309,6 +348,7 @@ export function RestackModal(props: RestackModalProps) {
 
   const splitCommitOut = (groupIndex: number, commitIndex: number): void => {
     const bySha = commitsBySha();
+    const edits = commitEdits();
     setGroups((prev) => {
       const grp = prev[groupIndex];
       if (!grp || grp.commits.length <= 1) {
@@ -321,7 +361,7 @@ export function RestackModal(props: RestackModalProps) {
       const remaining = grp.commits.filter((_, i) => i !== commitIndex);
       const next = [...prev];
       if (!grp.userEdited) {
-        const remAuto = buildAutoGroupState(remaining, bySha);
+        const remAuto = buildAutoGroupState(remaining, bySha, edits);
         next[groupIndex] = {
           id: grp.id,
           message: remAuto.message,
@@ -340,7 +380,7 @@ export function RestackModal(props: RestackModalProps) {
           hadRedactedPreview: grp.hadRedactedPreview,
         };
       }
-      const splitAuto = buildAutoGroupState([sha], bySha);
+      const splitAuto = buildAutoGroupState([sha], bySha, edits);
       next.splice(groupIndex + 1, 0, {
         id: `grp_split_${sha.slice(0, 7)}_${Date.now()}`,
         message: splitAuto.message || `Restacked ${sha.slice(0, 7)}`,
@@ -355,6 +395,7 @@ export function RestackModal(props: RestackModalProps) {
 
   const moveCommit = (groupIndex: number, commitIndex: number, delta: -1 | 1): void => {
     const bySha = commitsBySha();
+    const edits = commitEdits();
     setGroups((prev) => {
       const grp = prev[groupIndex];
       if (!grp) {
@@ -371,7 +412,7 @@ export function RestackModal(props: RestackModalProps) {
         reordered[targetCommitIdx] = sha;
         reordered[commitIndex] = swap;
         if (!grp.userEdited) {
-          const auto = buildAutoGroupState(reordered, bySha);
+          const auto = buildAutoGroupState(reordered, bySha, edits);
           return prev.map((g, i) =>
             i === groupIndex
               ? {
@@ -398,7 +439,7 @@ export function RestackModal(props: RestackModalProps) {
       const next = prev.map((g, i) => {
         if (i === groupIndex) {
           if (!g.userEdited) {
-            const srcAuto = buildAutoGroupState(srcCommits, bySha);
+            const srcAuto = buildAutoGroupState(srcCommits, bySha, edits);
             return {
               id: g.id,
               message: srcAuto.message,
@@ -419,7 +460,7 @@ export function RestackModal(props: RestackModalProps) {
         }
         if (i === destGroupIdx) {
           if (!g.userEdited && (!grp.userEdited || srcCommits.length > 0)) {
-            const destAuto = buildAutoGroupState(destCommits, bySha);
+            const destAuto = buildAutoGroupState(destCommits, bySha, edits);
             return {
               id: g.id,
               message: destAuto.message,
@@ -430,7 +471,9 @@ export function RestackModal(props: RestackModalProps) {
             };
           }
           const movedText = (
-            srcCommits.length === 0 ? grp.message : (meta?.message ?? meta?.subject ?? "")
+            srcCommits.length === 0
+              ? grp.message
+              : (edits[sha] ?? meta?.message ?? meta?.subject ?? "")
           ).trim();
           const destText = g.message.trim();
           const orderedMsgs = delta < 0 ? [destText, movedText] : [movedText, destText];
@@ -658,7 +701,7 @@ export function RestackModal(props: RestackModalProps) {
                       <button
                         type="button"
                         class="btn btn-sm"
-                        disabled={submitting()}
+                        disabled={draftControlsDisabled()}
                         onClick={squashAll}
                       >
                         Squash all into 1 group
@@ -666,8 +709,11 @@ export function RestackModal(props: RestackModalProps) {
                       <button
                         type="button"
                         class="btn btn-ghost btn-sm"
-                        disabled={submitting()}
-                        onClick={() => setGroups(buildOnePerCommit(res().commits))}
+                        disabled={draftControlsDisabled()}
+                        onClick={() => {
+                          setCommitEdits({});
+                          setGroups(buildOnePerCommit(res().commits));
+                        }}
                       >
                         Reset 1 per commit
                       </button>
@@ -690,7 +736,7 @@ export function RestackModal(props: RestackModalProps) {
                                   <button
                                     type="button"
                                     class="btn btn-ghost btn-sm"
-                                    disabled={submitting()}
+                                    disabled={draftControlsDisabled()}
                                     onClick={() => mergeWithPrevious(gIdx())}
                                   >
                                     Merge with previous
@@ -702,7 +748,7 @@ export function RestackModal(props: RestackModalProps) {
                                 rows={3}
                                 class="text-input"
                                 value={group().message}
-                                disabled={submitting()}
+                                disabled={draftControlsDisabled()}
                                 onInput={(ev) => updateGroupMessage(gIdx(), ev.currentTarget.value)}
                               />
                               <Show when={hasRedactedDraft()}>
@@ -740,7 +786,8 @@ export function RestackModal(props: RestackModalProps) {
                                             class="btn btn-ghost btn-sm"
                                             aria-label={`Move commit ${meta()?.short_sha ?? sha.slice(0, 7)} up`}
                                             disabled={
-                                              submitting() || (gIdx() === 0 && cIdx() === 0)
+                                              draftControlsDisabled() ||
+                                              (gIdx() === 0 && cIdx() === 0)
                                             }
                                             onClick={() => moveCommit(gIdx(), cIdx(), -1)}
                                           >
@@ -751,7 +798,7 @@ export function RestackModal(props: RestackModalProps) {
                                             class="btn btn-ghost btn-sm"
                                             aria-label={`Move commit ${meta()?.short_sha ?? sha.slice(0, 7)} down`}
                                             disabled={
-                                              submitting() ||
+                                              draftControlsDisabled() ||
                                               (gIdx() === groups().length - 1 &&
                                                 cIdx() === group().commits.length - 1)
                                             }
@@ -763,7 +810,7 @@ export function RestackModal(props: RestackModalProps) {
                                             <button
                                               type="button"
                                               class="btn btn-ghost btn-sm"
-                                              disabled={submitting()}
+                                              disabled={draftControlsDisabled()}
                                               onClick={() => splitCommitOut(gIdx(), cIdx())}
                                             >
                                               Split

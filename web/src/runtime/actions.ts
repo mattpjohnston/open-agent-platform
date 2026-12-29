@@ -1588,11 +1588,15 @@ export function createCockpitActions(deps: CockpitActionDeps) {
   const MAX_PENDING_COMMANDS = 32;
   const HARD_PENDING_COMMANDS_CAP = 256;
   const createPendingCommandTracker = () => {
-    const entries = new Map<string, { commandId: CommandId; uncertain: boolean }>();
+    const entries = new Map<
+      string,
+      { commandId: CommandId; inFlight: boolean; uncertain: boolean }
+    >();
     return {
       commandIdFor(fingerprint: string): CommandId {
         const existing = entries.get(fingerprint);
         if (existing) {
+          existing.inFlight = true;
           entries.delete(fingerprint);
           entries.set(fingerprint, existing);
           return existing.commandId;
@@ -1601,7 +1605,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         if (entries.size >= MAX_PENDING_COMMANDS) {
           let evictKey: string | undefined;
           for (const [k, v] of entries) {
-            if (!v.uncertain) {
+            if (!v.inFlight && !v.uncertain) {
               evictKey = k;
               break;
             }
@@ -1609,13 +1613,19 @@ export function createCockpitActions(deps: CockpitActionDeps) {
           if (evictKey !== undefined) {
             entries.delete(evictKey);
           } else if (entries.size >= HARD_PENDING_COMMANDS_CAP) {
-            const oldestKey = entries.keys().next().value;
-            if (oldestKey !== undefined) {
-              entries.delete(oldestKey);
+            for (const [k, v] of entries) {
+              if (!v.inFlight) {
+                evictKey = k;
+                break;
+              }
+            }
+            const dropKey = evictKey ?? entries.keys().next().value;
+            if (dropKey !== undefined) {
+              entries.delete(dropKey);
             }
           }
         }
-        entries.set(fingerprint, { commandId, uncertain: false });
+        entries.set(fingerprint, { commandId, inFlight: true, uncertain: false });
         return commandId;
       },
       settleSuccess(fingerprint: string, commandId: CommandId): void {
@@ -1628,6 +1638,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         if (!entry || entry.commandId !== commandId) {
           return;
         }
+        entry.inFlight = false;
         if (err instanceof RpcError) {
           if (err.code === "conflict" && err.message.toLowerCase().includes("in flight")) {
             entry.uncertain = true;

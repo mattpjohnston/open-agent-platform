@@ -235,6 +235,7 @@ struct RawCommitMeta {
     message: Vec<u8>,
     encoding: Option<String>,
     raw_author: Option<RawCommitAuthor>,
+    raw_author_line: Option<Vec<u8>>,
 }
 
 fn parse_raw_commit_author(rest: &[u8]) -> Option<RawCommitAuthor> {
@@ -245,7 +246,6 @@ fn parse_raw_commit_author(rest: &[u8]) -> Option<RawCommitAuthor> {
     let email = &after_lt[..gt];
     let date = after_lt[gt + 1..].strip_prefix(b" ")?;
     if name.is_empty()
-        || email.is_empty()
         || date.is_empty()
         || name.contains(&0)
         || email.contains(&0)
@@ -260,6 +260,27 @@ fn parse_raw_commit_author(rest: &[u8]) -> Option<RawCommitAuthor> {
     })
 }
 
+fn normalize_commit_encoding(enc: Option<&str>) -> Option<&str> {
+    match enc {
+        Some(e) if e.eq_ignore_ascii_case("utf-8") || e.eq_ignore_ascii_case("utf8") => None,
+        other => other,
+    }
+}
+
+fn format_raw_git_date(raw: &[u8]) -> std::ffi::OsString {
+    let needs_at = !raw.starts_with(b"@")
+        && (raw.first().is_some_and(u8::is_ascii_digit)
+            || (raw.starts_with(b"-") && raw.get(1).is_some_and(u8::is_ascii_digit)));
+    if needs_at {
+        let mut prefixed = Vec::with_capacity(raw.len() + 1);
+        prefixed.push(b'@');
+        prefixed.extend_from_slice(raw);
+        bytes_to_os_string(&prefixed)
+    } else {
+        bytes_to_os_string(raw)
+    }
+}
+
 fn read_raw_commit_meta(repo_root: &Path, sha: &str) -> Result<RawCommitMeta, WorktreeError> {
     let raw = git_output_bytes(repo_root, "cat-file", &["commit", sha])?;
     let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") else {
@@ -270,17 +291,22 @@ fn read_raw_commit_meta(repo_root: &Path, sha: &str) -> Result<RawCommitMeta, Wo
     let headers = &raw[..pos];
     let mut encoding = None;
     let mut raw_author = None;
+    let mut raw_author_line = None;
     for line in headers.split(|b| *b == b'\n') {
-        if encoding.is_none()
-            && let Some(rest) = line.strip_prefix(b"encoding ")
-        {
+        if let Some(rest) = line.strip_prefix(b"encoding ") {
+            if encoding.is_some() {
+                return Err(WorktreeError::InvalidRef(
+                    "duplicate commit encoding header",
+                ));
+            }
             if rest.is_empty() || !rest.iter().all(u8::is_ascii_graphic) {
                 return Err(WorktreeError::InvalidRef("invalid commit encoding header"));
             }
             encoding = Some(String::from_utf8_lossy(rest).into_owned());
-        } else if raw_author.is_none()
+        } else if raw_author_line.is_none()
             && let Some(rest) = line.strip_prefix(b"author ")
         {
+            raw_author_line = Some(rest.to_vec());
             raw_author = parse_raw_commit_author(rest);
         }
     }
@@ -288,6 +314,7 @@ fn read_raw_commit_meta(repo_root: &Path, sha: &str) -> Result<RawCommitMeta, Wo
         message: raw[pos + 2..].to_vec(),
         encoding,
         raw_author,
+        raw_author_line,
     })
 }
 
@@ -813,9 +840,17 @@ fn build_restack_commits(
         )?;
         if let Some(meta) = &preserved_meta {
             let written = read_raw_commit_meta(repo_root, &group_commit)?;
-            if written.message != meta.message || written.encoding != meta.encoding {
+            if written.message != meta.message
+                || normalize_commit_encoding(written.encoding.as_deref())
+                    != normalize_commit_encoding(meta.encoding.as_deref())
+            {
                 return Err(WorktreeError::InvalidRef(
-                    "preserved commit message bytes changed during commit-tree",
+                    "preserved commit message bytes changed during commit-tree; edit the message to restack",
+                ));
+            }
+            if meta.raw_author_line.is_some() && written.raw_author_line != meta.raw_author_line {
+                return Err(WorktreeError::InvalidRef(
+                    "preserved commit author header changed during commit-tree",
                 ));
             }
         }
@@ -898,7 +933,7 @@ fn collect_group_authors(
         let name = String::from_utf8_lossy(parts[0]).into_owned();
         let email = String::from_utf8_lossy(parts[1]).into_owned();
         let date = String::from_utf8_lossy(parts[2]).into_owned();
-        if !name.is_empty() && !email.is_empty() && !date.is_empty() {
+        if !name.is_empty() && !date.is_empty() {
             authors.push(CommitAuthor { name, email, date });
         }
     }
@@ -996,7 +1031,7 @@ fn commit_tree_with_message(
         Some(CommitAuthorSpec::Raw(a)) => {
             cmd.env("GIT_AUTHOR_NAME", bytes_to_os_string(&a.name))
                 .env("GIT_AUTHOR_EMAIL", bytes_to_os_string(&a.email))
-                .env("GIT_AUTHOR_DATE", bytes_to_os_string(&a.date));
+                .env("GIT_AUTHOR_DATE", format_raw_git_date(&a.date));
         }
         None => {}
     }

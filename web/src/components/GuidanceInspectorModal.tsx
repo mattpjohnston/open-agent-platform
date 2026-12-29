@@ -101,7 +101,8 @@ export function GuidanceInspectorModal(props: GuidanceInspectorModalProps) {
           setError(null);
         }
         runInspect(wsId, nextSubpath);
-      } else if (!open) {
+      } else {
+        loadGen += 1;
         lastWorkspaceId = null;
         setResult(null);
         setError(null);

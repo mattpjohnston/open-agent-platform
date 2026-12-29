@@ -1655,3 +1655,459 @@ describe("Wave 4 Round-4 regressions", () => {
     resolveSecond({ thread_id: "thr_2", turns: [], records: [], context_edits: [] });
   });
 });
+
+describe("Wave 4 Round-5 regressions", () => {
+  it("preserves single-commit edits across Down/Down/Split, Squash All, and disables draft during reload", async () => {
+    const c1 = {
+      sha: "1111111111111111111111111111111111111111",
+      short_sha: "1111111",
+      subject: "feat: alpha",
+      message: "feat: alpha\n\nBody A.\n\nSigned-off-by: Alice <a@x>",
+      message_redacted: false,
+      author_name: "Alice",
+      authored_at_iso: "",
+    };
+    const c2 = {
+      sha: "2222222222222222222222222222222222222222",
+      short_sha: "2222222",
+      subject: "fix: beta",
+      message: "fix: beta\n\nBody B.\n\nSigned-off-by: Bob <b@x>",
+      message_redacted: false,
+      author_name: "Bob",
+      authored_at_iso: "",
+    };
+    const c3 = {
+      sha: "3333333333333333333333333333333333333333",
+      short_sha: "3333333",
+      subject: "chore: gamma",
+      message: "chore: gamma",
+      message_redacted: false,
+      author_name: "Carol",
+      authored_at_iso: "",
+    };
+    let listCallCount = 0;
+    let resolveReload!: (v: GitListCommitsResult) => void;
+    const baseList: GitListCommitsResult = {
+      workspace_id: "ws_r5",
+      base_ref: "main",
+      base_sha: "0000000000000000000000000000000000000000",
+      head_sha: c3.sha,
+      branch: "feat/r5",
+      linear: true,
+      clean: true,
+      commits: [c1, c2, c3],
+    };
+    const restackCalls: unknown[] = [];
+    render(() => (
+      <RestackModal
+        open={true}
+        workspaceId="ws_r5"
+        workspaceName="r5"
+        defaultBaseRef="main"
+        onClose={() => undefined}
+        onListCommits={() => {
+          listCallCount += 1;
+          if (listCallCount === 1) {
+            return Promise.resolve(baseList);
+          }
+          return new Promise<GitListCommitsResult>((resolve) => {
+            resolveReload = resolve;
+          });
+        }}
+        onRestack={async (params) => {
+          restackCalls.push(params);
+          return {
+            workspace_id: "ws_r5",
+            base_sha: baseList.base_sha,
+            original_head: c3.sha,
+            new_head: c3.sha,
+            tree_sha: "4444444444444444444444444444444444444444",
+            new_commits: [c2.sha, c1.sha, c3.sha],
+          };
+        }}
+      />
+    ));
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByLabelText("Group 3 commit message")).toBeTruthy();
+    });
+
+    // Edit B -> Down A, Down A, Split A keeps Edited B on B and preserves untouched A and C.
+    fireEvent.input(screen.getByLabelText("Group 2 commit message"), {
+      target: { value: "Edited B" },
+    });
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Move commit 1111111 down" }));
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Move commit 1111111 down" }));
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    expect((screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement).value).toBe(
+      "Edited B",
+    );
+    expect((screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement).value).toBe(
+      c1.message,
+    );
+    expect((screen.getByLabelText("Group 3 commit message") as HTMLTextAreaElement).value).toBe(
+      c3.message,
+    );
+
+    // Edit A -> Squash All preserves current draft order (B, A, C) and both edits.
+    fireEvent.input(screen.getByLabelText("Group 2 commit message"), {
+      target: { value: "Edited A" },
+    });
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    expect((screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement).value).toBe(
+      `Edited B\n\nEdited A\n\n${c3.message}`,
+    );
+
+    // Reset -> edit A -> Down A, Down A, Split A keeps Edited A on A and leaves B/C untouched.
+    fireEvent.click(screen.getByRole("button", { name: "Reset 1 per commit" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: "Edited A" },
+    });
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Move commit 1111111 down" }));
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Move commit 1111111 down" }));
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    expect((screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement).value).toBe(
+      c2.message,
+    );
+    expect((screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement).value).toBe(
+      "Edited A",
+    );
+    expect((screen.getByLabelText("Group 3 commit message") as HTMLTextAreaElement).value).toBe(
+      c3.message,
+    );
+
+    // Submit -> during post-success reload, textareas stay disabled until reload finishes.
+    fireEvent.click(screen.getByRole("button", { name: "Restack & verify tree" }));
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByTestId("restack-receipt")).toBeTruthy();
+    });
+    expect(restackCalls[0]).toMatchObject({
+      groups: [
+        { message: "", commits: [c2.sha], preserve_original_message: true },
+        { message: "Edited A", commits: [c1.sha] },
+        { message: "", commits: [c3.sha], preserve_original_message: true },
+      ],
+    });
+    expect((screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement).disabled).toBe(
+      true,
+    );
+    resolveReload(baseList);
+    await vi.waitFor(() => {
+      flush();
+      expect(
+        (screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement).disabled,
+      ).toBe(false);
+    });
+  });
+
+  it("keeps attach command_id stable across harness discovery, clears readingFile on handoff, and names 900 KiB budget", async () => {
+    const commandIds: string[] = [];
+    let attempt = 0;
+    const store = createCockpitStore();
+    const fakeConn = {
+      subscribe: () => undefined,
+      unsubscribe: () => undefined,
+      rpc: vi.fn(async (method: string, params: { command_id?: string }) => {
+        if (method === "session.attach") {
+          commandIds.push(params.command_id ?? "");
+          attempt += 1;
+          if (attempt === 1) {
+            throw new RpcTransportError("session.attach", "lost reply", "uncertain");
+          }
+          return { thread: SAMPLE_THREAD };
+        }
+        return {};
+      }),
+    } as unknown as OapConnection;
+    const actions = createCockpitActions({
+      connection: fakeConn,
+      store,
+      drafts: {
+        getDraft: () => ({
+          text: "",
+          delivery: "steer" as const,
+          interactionMode: "build" as const,
+          attachedCommentIds: [],
+          updatedAt: 0,
+        }),
+        getRevision: () => 0,
+        setText: () => undefined,
+        setDelivery: () => undefined,
+        clearIfRevision: () => undefined,
+        pushHistory: () => undefined,
+      } as never,
+      getSelectedThreadId: () => null,
+      getDiffScope: () => "turn",
+      getDiffState: () => EMPTY_DIFF_STATE,
+      getPtyForWorkspace: () => undefined,
+      onDiffState: () => undefined,
+      onTranscriptLoading: () => undefined,
+      onBusyGitAction: () => undefined,
+      onPtySessionChanged: () => undefined,
+      onThreadSelected: () => undefined,
+    });
+
+    const [harnesses, setHarnesses] = createSignal<readonly HarnessDescriptor[]>([]);
+    render(() => (
+      <SessionImportModal
+        open={true}
+        workspaces={[SAMPLE_WORKSPACE]}
+        activeWorkspaceId={SAMPLE_WORKSPACE.id}
+        harnesses={harnesses()}
+        onClose={() => undefined}
+        onImport={async () => ({
+          thread: SAMPLE_THREAD,
+          source_format: "codex",
+          source_session_id: "codex-r5",
+          dedup_id: "dedup_r5",
+          imported_message_count: 1,
+          already_imported: false,
+          touched_files: [],
+        })}
+        onAttach={(params) => actions.attachCliSession(params)}
+        onOpenThread={() => undefined}
+      />
+    ));
+    flush();
+
+    // Frame budget alert mentions 900 KiB budget explicitly.
+    const heavyQuotes = '"'.repeat(480 * 1024);
+    fireEvent.input(screen.getByLabelText("Raw JSONL rollout"), { target: { value: heavyQuotes } });
+    flush();
+    expect(screen.getByRole("alert").textContent).toContain("900 KiB");
+
+    // Import -> start slow file read -> click Attach handoff -> return to Import: readingFile is cleared.
+    fireEvent.input(screen.getByLabelText("Raw JSONL rollout"), {
+      target: { value: '{"type":"user","message":{"role":"user","content":"ok"}}' },
+    });
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Import session" }));
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByRole("button", { name: "Attach this CLI session ID" })).toBeTruthy();
+    });
+    const fileInput = screen.getByLabelText(
+      "Pick JSONL rollout file (optional)",
+    ) as HTMLInputElement;
+    Object.defineProperty(fileInput, "files", {
+      value: [{ size: 12, text: () => new Promise<string>(() => undefined) }],
+      configurable: true,
+    });
+    fireEvent.change(fileInput);
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Attach this CLI session ID" }));
+    flush();
+    fireEvent.click(screen.getByRole("tab", { name: "Import JSONL" }));
+    flush();
+    expect(screen.queryByRole("button", { name: "Reading file…" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Import session" })).toBeTruthy();
+
+    // Attach before harnesses list populates, fail uncertain, populate harnesses, retry -> same command_id.
+    fireEvent.click(screen.getByRole("tab", { name: "Attach CLI session" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Native CLI session ID"), {
+      target: { value: "sid-discovery-1" },
+    });
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Attach session" }));
+    await vi.waitFor(() => {
+      flush();
+      expect(commandIds).toHaveLength(1);
+      expect(screen.getByRole("button", { name: "Attach session" })).toBeTruthy();
+    });
+    setHarnesses([
+      ...SAMPLE_HARNESSES,
+      {
+        ...SAMPLE_HARNESSES[0]!,
+        id: "codex",
+        kind: "codex",
+        display_name: "Codex",
+        binary_name: "codex",
+        models: [],
+      },
+    ]);
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Attach session" }));
+    await vi.waitFor(() => {
+      flush();
+      expect(commandIds).toHaveLength(2);
+    });
+    expect(commandIds[0]).toBe(commandIds[1]);
+  });
+
+  it("never evicts unresolved in-flight commands at 32 when 31 uncertain entries exist", async () => {
+    const commandIds: string[] = [];
+    const resolvers = new Map<
+      string,
+      { reject: (e: Error) => void; resolve: (v: unknown) => void }
+    >();
+    const store = createCockpitStore();
+    const fakeConn = {
+      subscribe: () => undefined,
+      unsubscribe: () => undefined,
+      rpc: vi.fn((method: string, params: { command_id?: string; native_session_id?: string }) => {
+        if (method === "session.attach") {
+          const sid = params.native_session_id ?? "";
+          commandIds.push(`${sid}:${params.command_id ?? ""}`);
+          return new Promise((resolve, reject) => {
+            resolvers.set(`${sid}#${commandIds.length}`, { resolve, reject });
+          });
+        }
+        return Promise.resolve({});
+      }),
+    } as unknown as OapConnection;
+    const actions = createCockpitActions({
+      connection: fakeConn,
+      store,
+      drafts: {
+        getDraft: () => ({
+          text: "",
+          delivery: "steer" as const,
+          interactionMode: "build" as const,
+          attachedCommentIds: [],
+          updatedAt: 0,
+        }),
+        getRevision: () => 0,
+        setText: () => undefined,
+        setDelivery: () => undefined,
+        clearIfRevision: () => undefined,
+        pushHistory: () => undefined,
+      } as never,
+      getSelectedThreadId: () => null,
+      getDiffScope: () => "turn",
+      getDiffState: () => EMPTY_DIFF_STATE,
+      getPtyForWorkspace: () => undefined,
+      onDiffState: () => undefined,
+      onTranscriptLoading: () => undefined,
+      onBusyGitAction: () => undefined,
+      onPtySessionChanged: () => undefined,
+      onThreadSelected: () => undefined,
+    });
+
+    for (let i = 0; i < 31; i += 1) {
+      const p = actions.attachCliSession({
+        workspace_id: "ws_1",
+        harness: "claude",
+        harness_id: "claude",
+        native_session_id: `u-${i}`,
+      });
+      resolvers
+        .get(`u-${i}#${i + 1}`)!
+        .reject(new RpcTransportError("session.attach", "dropped", "uncertain"));
+      await expect(p).rejects.toThrow("dropped");
+    }
+    const pA = actions.attachCliSession({
+      workspace_id: "ws_1",
+      harness: "claude",
+      harness_id: "claude",
+      native_session_id: "inflight-A",
+    });
+    const pB = actions.attachCliSession({
+      workspace_id: "ws_1",
+      harness: "claude",
+      harness_id: "claude",
+      native_session_id: "inflight-B",
+    });
+    resolvers
+      .get("inflight-A#32")!
+      .reject(new RpcTransportError("session.attach", "dropped A", "uncertain"));
+    resolvers
+      .get("inflight-B#33")!
+      .reject(new RpcTransportError("session.attach", "dropped B", "uncertain"));
+    await expect(pA).rejects.toThrow("dropped A");
+    await expect(pB).rejects.toThrow("dropped B");
+
+    const pARetry = actions.attachCliSession({
+      workspace_id: "ws_1",
+      harness: "claude",
+      harness_id: "claude",
+      native_session_id: "inflight-A",
+    });
+    resolvers.get("inflight-A#34")!.resolve({ thread: SAMPLE_THREAD });
+    await pARetry;
+    const firstA = commandIds[31]!.split(":")[1];
+    const retryA = commandIds[33]!.split(":")[1];
+    expect(retryA).toBe(firstA);
+  });
+
+  it("clears GuidanceInspectorModal and SessionInspectorModal when target becomes null while open", async () => {
+    const [wsId, setWsId] = createSignal<string | null>("ws_1");
+    render(() => (
+      <GuidanceInspectorModal
+        open={true}
+        workspaceId={wsId()}
+        workspaceName="W"
+        onClose={() => undefined}
+        onInspect={async () => ({
+          repo_root: "/repo-old",
+          target_path: "/repo-old",
+          inspection: {
+            repo_root: "/repo-old",
+            target_path: "/repo-old",
+            mcp_detected: false,
+            mcp_policy: "none",
+            base_prompt_bytes: 12,
+            base_prompt_tokens: 3,
+            entries: [],
+            skipped: [],
+          },
+        })}
+      />
+    ));
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getAllByText("/repo-old").length).toBeGreaterThan(0);
+    });
+    setWsId(null);
+    flush();
+    expect(screen.queryAllByText("/repo-old")).toHaveLength(0);
+
+    cleanup();
+    const [tid, setTid] = createSignal<string | null>("thr_1");
+    render(() => (
+      <SessionInspectorModal
+        open={true}
+        threadId={tid()}
+        threadTitle="T"
+        onClose={() => undefined}
+        onLoad={async (t) => ({
+          thread_id: t,
+          turns: [
+            {
+              id: "trn_old",
+              thread_id: t,
+              status: "succeeded",
+              prompt: "OLD",
+              delivery_mode: "queue",
+              interaction_mode: "build",
+              harness: "claude",
+              quiet: false,
+              started_at_ms: 1,
+            },
+          ],
+          records: [],
+          context_edits: [],
+        })}
+      />
+    ));
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByTestId("session-inspector-summary")).toBeTruthy();
+    });
+    setTid(null);
+    flush();
+    expect(screen.queryByTestId("session-inspector-summary")).toBeNull();
+  });
+});

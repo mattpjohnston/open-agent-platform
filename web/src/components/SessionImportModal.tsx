@@ -310,7 +310,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
       const res = await props.onAttach({
         workspace_id: wsId,
         harness: opt.kind,
-        ...(props.harnesses.length > 0 || opt.kind === "acp" ? { harness_id: opt.id } : {}),
+        harness_id: opt.id,
         native_session_id: sid,
         ...(safeModel ? { model: safeModel } : {}),
         ...(attachTitle().trim() ? { title: attachTitle().trim() } : {}),
@@ -340,6 +340,8 @@ export function SessionImportModal(props: SessionImportModalProps) {
       return;
     }
     modalGen += 1;
+    fileReadGen += 1;
+    setReadingFile(false);
     const targetKind = formatToAttachKind(res.source_format);
     const matching = cliHarnessOptions().find((h) => h.kind === targetKind);
     if (matching) {
@@ -524,7 +526,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
                 <Show when={tooLarge()}>
                   <div class="onboarding-error" role="alert">
                     {frameTooLarge() && !rawTooLarge()
-                      ? "Serialized JSON-RPC payload exceeds the transport frame limit. Trim lines or escape-heavy content before importing."
+                      ? "Serialized JSON-RPC payload exceeds the 900 KiB import frame budget. Trim lines or escape-heavy content before importing."
                       : "Rollout exceeds the 512 KiB import limit. Trim older lines before importing."}
                   </div>
                 </Show>

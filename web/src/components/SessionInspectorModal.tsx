@@ -94,7 +94,8 @@ export function SessionInspectorModal(props: SessionInspectorModalProps) {
           setError(null);
         }
         loadSession(tid, nextBranch);
-      } else if (!open) {
+      } else {
+        loadGen += 1;
         lastThreadId = null;
         setData(null);
         setError(null);

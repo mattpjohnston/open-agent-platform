@@ -2334,3 +2334,229 @@ done
     drop(state);
     server.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_load_session_not_found_recovers_ordinary_while_attached_fails_closed() {
+    let repo = init_temp_repo();
+    let tmp_dir = TempDir::new().unwrap();
+    let log_path = tmp_dir.path().join("acp_r5_snf.log");
+    let script_path = tmp_dir.path().join("acp_r5_snf.sh");
+    let script_body = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{}"
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}' ;;
+    *'"method":"session/load"'*)
+      req_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32002,"message":"session not found"}}}}\n' "$req_id"
+      ;;
+    *'"method":"session/new"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"fresh_r5_1"}}}}' ;;
+    *'"method":"session/prompt"'*)
+      req_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"recovered r5"}}}}}}}}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$req_id"
+      ;;
+  esac
+done
+"#,
+        log_path.display()
+    );
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(&script_path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        writer
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(script_body.as_bytes())
+            .unwrap();
+    }
+    assert!(writer.wait().unwrap().success());
+
+    let mut registry = oap_harness::HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register_named(
+        "opencode",
+        Arc::new(oap_harness::AcpHarness::with_binary(
+            oap_harness::AcpAgentVariant::OpenCode,
+            script_path.to_string_lossy(),
+        )),
+    );
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let state = server.state();
+    let mut ws = connect_ws(server.local_addr()).await;
+    let proj = register_project(&mut ws, "cmd_acp_r5_proj", repo.path()).await;
+
+    // 1. Ordinary thread with stale native_session_id MUST recover via session/new.
+    let ordinary: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "acp_r5_ord_create",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_acp_r5_ord_create").unwrap(),
+                workspace_id: proj.default_workspace.id.clone(),
+                harness: Some(HarnessKind::Acp),
+                harness_id: Some("opencode".to_owned()),
+                model: None,
+                title: Some("ordinary acp".to_owned()),
+                interaction_mode: None,
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    {
+        let mut store = state.store.lock().unwrap();
+        store
+            .set_thread_native_session_id(&ordinary.thread.id, "stale_ord_sid")
+            .unwrap();
+    }
+    let _: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "acp_r5_ord_send",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_acp_r5_ord_send").unwrap(),
+                thread_id: ordinary.thread.id,
+                prompt: "recover ordinary".to_owned(),
+                delivery_mode: None,
+                interaction_mode: None,
+                harness: None,
+                harness_id: None,
+                model: None,
+                review_comment_ids: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let log = fs::read_to_string(&log_path).unwrap_or_default();
+            if log.contains("\"method\":\"session/new\"") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("ordinary ACP thread should recover via session/new on SessionNotFound");
+
+    // 2. Explicitly attached thread MUST fail closed and keep its native_session_id.
+    let attached: SessionAttachResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "acp_r5_att_create",
+            RpcMethod::SessionAttach,
+            serde_json::to_value(SessionAttachParams {
+                command_id: CommandId::new("cmd_acp_r5_att_create").unwrap(),
+                workspace_id: proj.default_workspace.id,
+                harness: HarnessKind::Acp,
+                harness_id: Some("opencode".to_owned()),
+                native_session_id: "attached_snf_77".to_owned(),
+                model: None,
+                title: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let count_before = fs::read_to_string(&log_path)
+        .unwrap_or_default()
+        .matches("\"method\":\"session/new\"")
+        .count();
+    let _: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "acp_r5_att_send",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_acp_r5_att_send").unwrap(),
+                thread_id: attached.thread.id.clone(),
+                prompt: "must fail closed".to_owned(),
+                delivery_mode: None,
+                interaction_mode: None,
+                harness: None,
+                harness_id: None,
+                model: None,
+                review_comment_ids: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let tg: oap_protocol::ThreadGetResult = serde_json::from_value(
+                rpc_call(
+                    &mut ws,
+                    "acp_r5_att_tg",
+                    RpcMethod::ThreadGet,
+                    serde_json::to_value(oap_protocol::ThreadGetParams {
+                        thread_id: attached.thread.id.clone(),
+                        after_seq: None,
+                        before_seq: None,
+                        tail: Some(true),
+                        limit: Some(50),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            if tg.events.iter().any(|e| {
+                matches!(
+                    &e.event,
+                    DomainEvent::TurnCompleted {
+                        status: oap_domain::TurnCompletionStatus::Failed,
+                        ..
+                    }
+                )
+            }) {
+                assert_eq!(
+                    tg.thread.native_session_id.as_deref(),
+                    Some("attached_snf_77")
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("attached ACP thread must fail closed on SessionNotFound");
+    let count_after = fs::read_to_string(&log_path)
+        .unwrap_or_default()
+        .matches("\"method\":\"session/new\"")
+        .count();
+    assert_eq!(count_after, count_before);
+
+    drop(state);
+    server.shutdown().await;
+}
