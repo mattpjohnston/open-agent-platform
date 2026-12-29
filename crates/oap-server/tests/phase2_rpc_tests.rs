@@ -2112,3 +2112,225 @@ async fn git_list_marks_redacted_message_and_restack_preserves_original_body() {
 
     server.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_acp_thread_recovers_without_load_session_while_attached_fails_closed() {
+    let repo = init_temp_repo();
+    let tmp_dir = TempDir::new().unwrap();
+    let log_path = tmp_dir.path().join("acp_r4.log");
+    let script_path = tmp_dir.path().join("acp_r4.sh");
+    let script_body = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{}"
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":false}}}}}}' ;;
+    *'"method":"session/new"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"fresh_acp_1"}}}}' ;;
+    *'"method":"session/prompt"'*)
+      req_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"recovered ok"}}}}}}}}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$req_id"
+      ;;
+  esac
+done
+"#,
+        log_path.display()
+    );
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(&script_path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        writer
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(script_body.as_bytes())
+            .unwrap();
+    }
+    assert!(writer.wait().unwrap().success());
+
+    let mut registry = oap_harness::HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register_named(
+        "opencode",
+        Arc::new(oap_harness::AcpHarness::with_binary(
+            oap_harness::AcpAgentVariant::OpenCode,
+            script_path.to_string_lossy(),
+        )),
+    );
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let state = server.state();
+    let mut ws = connect_ws(server.local_addr()).await;
+    let proj = register_project(&mut ws, "cmd_acp_r4_proj", repo.path()).await;
+
+    // 1. Legacy ordinary ACP thread with a pre-Round-3 persisted native_session_id MUST recover via session/new.
+    let legacy: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "acp_leg_create",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_acp_leg_create").unwrap(),
+                workspace_id: proj.default_workspace.id.clone(),
+                harness: Some(HarnessKind::Acp),
+                harness_id: Some("opencode".to_owned()),
+                model: None,
+                title: Some("legacy acp".to_owned()),
+                interaction_mode: None,
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    {
+        let mut store = state.store.lock().unwrap();
+        store
+            .set_thread_native_session_id(&legacy.thread.id, "stale_pre_r3_id")
+            .unwrap();
+    }
+    let _send_leg: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "acp_leg_send",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_acp_leg_send").unwrap(),
+                thread_id: legacy.thread.id.clone(),
+                prompt: "hello legacy".to_owned(),
+                delivery_mode: None,
+                interaction_mode: None,
+                harness: None,
+                harness_id: None,
+                model: None,
+                review_comment_ids: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let log = fs::read_to_string(&log_path).unwrap_or_default();
+            if log.contains("\"method\":\"session/new\"") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("legacy ordinary ACP thread should recover via session/new");
+
+    // 2. Explicitly attached ACP thread MUST fail closed and retain its attached native_session_id.
+    let attached: SessionAttachResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "acp_att_create",
+            RpcMethod::SessionAttach,
+            serde_json::to_value(SessionAttachParams {
+                command_id: CommandId::new("cmd_acp_att_create").unwrap(),
+                workspace_id: proj.default_workspace.id,
+                harness: HarnessKind::Acp,
+                harness_id: Some("opencode".to_owned()),
+                native_session_id: "attached_explicit_99".to_owned(),
+                model: None,
+                title: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let count_before = fs::read_to_string(&log_path)
+        .unwrap_or_default()
+        .matches("\"method\":\"session/new\"")
+        .count();
+    let _send_att: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "acp_att_send",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_acp_att_send").unwrap(),
+                thread_id: attached.thread.id.clone(),
+                prompt: "should fail closed".to_owned(),
+                delivery_mode: None,
+                interaction_mode: None,
+                harness: None,
+                harness_id: None,
+                model: None,
+                review_comment_ids: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let tg: oap_protocol::ThreadGetResult = serde_json::from_value(
+                rpc_call(
+                    &mut ws,
+                    "acp_att_tg",
+                    RpcMethod::ThreadGet,
+                    serde_json::to_value(oap_protocol::ThreadGetParams {
+                        thread_id: attached.thread.id.clone(),
+                        after_seq: None,
+                        before_seq: None,
+                        tail: Some(true),
+                        limit: Some(50),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            if tg.events.iter().any(|e| {
+                matches!(
+                    &e.event,
+                    DomainEvent::TurnCompleted {
+                        status: oap_domain::TurnCompletionStatus::Failed,
+                        ..
+                    }
+                )
+            }) {
+                assert_eq!(
+                    tg.thread.native_session_id.as_deref(),
+                    Some("attached_explicit_99")
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("attached ACP thread without loadSession must fail closed");
+    let count_after = fs::read_to_string(&log_path)
+        .unwrap_or_default()
+        .matches("\"method\":\"session/new\"")
+        .count();
+    assert_eq!(count_after, count_before);
+
+    drop(state);
+    server.shutdown().await;
+}

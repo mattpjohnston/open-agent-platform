@@ -3627,8 +3627,8 @@ done
             .await
             .unwrap_err();
     assert!(
-        matches!(no_load_err, HarnessError::Protocol(_)),
-        "expected Protocol without loadSession, got {no_load_err:?}"
+        matches!(no_load_err, HarnessError::Unsupported(_)),
+        "expected Unsupported without loadSession, got {no_load_err:?}"
     );
     let logged = std::fs::read_to_string(&no_load_log).unwrap_or_default();
     assert!(

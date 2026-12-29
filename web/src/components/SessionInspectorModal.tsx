@@ -90,6 +90,8 @@ export function SessionInspectorModal(props: SessionInspectorModalProps) {
           lastThreadId = tid;
           nextBranch = "";
           setBranchFilter("");
+          setData(null);
+          setError(null);
         }
         loadSession(tid, nextBranch);
       } else if (!open) {

@@ -596,6 +596,25 @@ impl std::fmt::Debug for SqliteEventStore {
 }
 
 impl SqliteEventStore {
+    /// Returns `true` when the thread was created with the exact `native_session_id`
+    /// (for example via `session.attach`), distinguishing explicitly attached threads from
+    /// ordinary threads that learned a session ID on an earlier run.
+    pub fn is_thread_explicitly_attached(
+        &self,
+        thread_id: &ThreadId,
+        session_id: &str,
+    ) -> Result<bool, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT 1 FROM events
+             WHERE thread_id = ?1
+               AND kind = 'thread.created'
+               AND json_extract(payload_json, '$.thread.native_session_id') = ?2
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![thread_id.as_str(), session_id])?;
+        Ok(rows.next()?.is_some())
+    }
+
     /// Returns the status string (`pending`, `claimed`, `completed`, `failed`, etc.) for an outbox
     /// row, or `None` when no row exists.
     pub fn outbox_status(&self, outbox_id: i64) -> Result<Option<String>, StoreError> {

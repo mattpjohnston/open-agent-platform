@@ -4106,7 +4106,7 @@ fn parse_diff_raw_z(raw: &[u8]) -> Result<Vec<DiffRawEntry>, WorktreeError> {
     Ok(entries)
 }
 
-fn bytes_to_os_string(bytes: &[u8]) -> std::ffi::OsString {
+pub(crate) fn bytes_to_os_string(bytes: &[u8]) -> std::ffi::OsString {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;

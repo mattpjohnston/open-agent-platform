@@ -162,7 +162,7 @@ Wire the remaining already-built Phase 2 RPCs into Solid 2.0 right after Stage 1
 | **Diffs, checkpoints, revert, fork, 1-click PR** | Hidden-ref checkpoints + `--diff-merges=remerge` turn diffs + fork/revert/commit/open PR + durable review comments (Wave 3c) | Excludes upstream merge/pull noise |
 | **Integrated real terminal** | `PtyDrawer` (`@xterm/xterm 6.0.0`, paste `\x1b` + CSP fixed, Wave 3c) | Shared between shell commands & "Open in terminal" |
 | **Remote mobile / cross-device access** | Stage 1: Tailscale + `HttpOnly` cookie auth + "needs you" notifications; Stage 3: PQ `oap-pair` E2EE relay (`X25519MLKEM768`) | Cross-client approval dismissal; zero URL query tokens |
-| **Search / history / import / guidance** | Wave 4 (Option B): `session.find`, `session.read`, `session.import`, `session.attach`, `guidance.inspect`, optional `git.restack` | Already built on backend (`85c9b9e`); wired into UI right after Stage 1 gate |
+| **Search / history / import / guidance** | Wave 4 (Option B): `session.find`, `session.read`, `session.import`, `session.attach`, `guidance.inspect`, optional `git.restack` | Phase 2 RPCs built in `85c9b9e`; `session.attach` and `git.list_commits` added in Wave 4 (`8f4a44e`) |
 
 ---
 

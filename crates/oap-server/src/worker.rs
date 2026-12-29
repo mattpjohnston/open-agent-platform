@@ -1187,9 +1187,45 @@ async fn acquire_or_replace_session(
         .harnesses
         .resolve(harness_kind, harness_id.as_deref())
         .map_err(|err| err.rpc_code())?;
-    let had_resume_id = resume_session_id
+    let (boxed, resumed_fresh) = start_with_resume_fallback(
+        state,
+        thread_id,
+        adapter,
+        workspace_path,
+        trust_mode,
+        interaction_mode,
+        model,
+        resume_session_id,
+        canary.clone(),
+    )
+    .await?;
+    if let Some(sid) = boxed.native_session_id()
+        && let Ok(mut store) = state.store.lock()
+    {
+        let _ = store.set_thread_native_session_id(thread_id, &sid);
+    }
+    state.set_thread_canary(thread_id.clone(), canary.clone());
+    Ok((Arc::from(boxed), canary, resumed_fresh))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_with_resume_fallback(
+    state: &Arc<AppState>,
+    thread_id: &ThreadId,
+    adapter: Arc<dyn oap_harness::Harness>,
+    workspace_path: PathBuf,
+    trust_mode: TrustMode,
+    interaction_mode: InteractionMode,
+    model: Option<String>,
+    resume_session_id: Option<String>,
+    canary: String,
+) -> Result<(Box<dyn HarnessSession>, bool), RpcErrorCode> {
+    let resume_id_for_check = resume_session_id
         .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let had_resume_id = resume_id_for_check.is_some();
     let cfg = HarnessSessionConfig {
         thread_id: thread_id.clone(),
         workspace_path: workspace_path.clone(),
@@ -1199,11 +1235,36 @@ async fn acquire_or_replace_session(
         native_session_id: resume_session_id,
         canary_token: Some(canary.clone()),
     };
-    let (boxed, resumed_fresh) = match adapter.start(cfg).await {
-        Ok(sess) => (sess, false),
+    match adapter.start(cfg).await {
+        Ok(sess) => Ok((sess, false)),
         // Only clear persisted native session continuity on explicit session-not-found errors,
-        // never on transient timeouts, I/O errors, or rejected model selections.
-        Err(err) if had_resume_id && matches!(err, HarnessError::SessionNotFound(_)) => {
+        // or on Unsupported resume for legacy non-attached threads whose prior build saved an ID
+        // before loadSession gating existed. Explicitly attached threads MUST fail closed.
+        Err(err)
+            if had_resume_id
+                && matches!(
+                    err,
+                    HarnessError::SessionNotFound(_) | HarnessError::Unsupported(_)
+                ) =>
+        {
+            if matches!(err, HarnessError::Unsupported(_)) {
+                let explicitly_attached = match resume_id_for_check.as_deref() {
+                    Some(resume_id) => state
+                        .store
+                        .lock()
+                        .ok()
+                        .and_then(|store| {
+                            store
+                                .is_thread_explicitly_attached(thread_id, resume_id)
+                                .ok()
+                        })
+                        .unwrap_or(true),
+                    None => true,
+                };
+                if explicitly_attached {
+                    return Err(err.rpc_code());
+                }
+            }
             if let Ok(mut store) = state.store.lock() {
                 let _ = store.clear_thread_native_session_id(thread_id);
             }
@@ -1214,20 +1275,13 @@ async fn acquire_or_replace_session(
                 interaction_mode,
                 model,
                 native_session_id: None,
-                canary_token: Some(canary.clone()),
+                canary_token: Some(canary),
             };
             let sess = adapter.start(fresh_cfg).await.map_err(|e| e.rpc_code())?;
-            (sess, true)
+            Ok((sess, true))
         }
-        Err(err) => return Err(err.rpc_code()),
-    };
-    if let Some(sid) = boxed.native_session_id()
-        && let Ok(mut store) = state.store.lock()
-    {
-        let _ = store.set_thread_native_session_id(thread_id, &sid);
+        Err(err) => Err(err.rpc_code()),
     }
-    state.set_thread_canary(thread_id.clone(), canary.clone());
-    Ok((Arc::from(boxed), canary, resumed_fresh))
 }
 
 fn is_turn_cancelled_durable(state: &Arc<AppState>, turn_id: &TurnId) -> bool {

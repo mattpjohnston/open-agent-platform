@@ -1,6 +1,8 @@
 import type { GitCommitSummary, SessionRecordItem } from "../generated/protocol";
 
 export const MAX_SESSION_IMPORT_BYTES = 512 * 1024;
+// Leave headroom below the 1 MiB WebSocket frame limit after JSON string escaping.
+export const MAX_IMPORT_JSON_FRAME_BYTES = 900 * 1024;
 
 const utf8Encoder = new TextEncoder();
 
@@ -299,7 +301,7 @@ export interface RestackDraftGroup {
   readonly message: string;
   readonly commits: readonly string[];
   readonly originalSha?: string;
-  readonly edited: boolean;
+  readonly userEdited: boolean;
   readonly hadRedactedPreview?: boolean;
 }
 
@@ -308,9 +310,27 @@ export interface RestackDraftValidation {
   readonly reason: string | null;
 }
 
+export function buildAutoGroupState(
+  commits: readonly string[],
+  bySha: ReadonlyMap<string, GitCommitSummary>,
+): Pick<RestackDraftGroup, "message" | "originalSha" | "hadRedactedPreview"> {
+  const message =
+    commits.length === 1
+      ? (bySha.get(commits[0]!)?.message ?? bySha.get(commits[0]!)?.subject ?? "")
+      : commits
+          .map((sha) => (bySha.get(sha)?.message ?? bySha.get(sha)?.subject ?? "").trim())
+          .filter((m) => m.length > 0)
+          .join("\n\n");
+  return {
+    message,
+    originalSha: commits.length === 1 ? commits[0] : undefined,
+    hadRedactedPreview: commits.some((sha) => Boolean(bySha.get(sha)?.message_redacted)),
+  };
+}
+
 export function isUntouchedSingleCommitGroup(group: RestackDraftGroup): boolean {
   return (
-    !group.edited &&
+    !group.userEdited &&
     group.commits.length === 1 &&
     group.originalSha !== undefined &&
     group.originalSha === group.commits[0]

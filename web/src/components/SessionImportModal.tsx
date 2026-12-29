@@ -11,7 +11,11 @@ import type {
   Workspace,
   WorkspaceId,
 } from "../generated/protocol";
-import { MAX_SESSION_IMPORT_BYTES, utf8ByteLength } from "../runtime/phase2";
+import {
+  MAX_IMPORT_JSON_FRAME_BYTES,
+  MAX_SESSION_IMPORT_BYTES,
+  utf8ByteLength,
+} from "../runtime/phase2";
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -25,7 +29,7 @@ const FALLBACK_CLI_HARNESSES: ReadonlyArray<{
   { id: "claude", kind: "claude", label: "Claude Code", models: [] },
   { id: "codex", kind: "codex", label: "Codex", models: [] },
   { id: "pi", kind: "pi", label: "Pi", models: [] },
-  { id: "acp", kind: "acp", label: "ACP", models: [] },
+  { id: "opencode", kind: "acp", label: "OpenCode", models: [] },
 ];
 
 export interface SessionImportModalProps {
@@ -68,6 +72,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
   const [attachTitle, setAttachTitle] = createSignal("");
   const [attachBusy, setAttachBusy] = createSignal(false);
   const [attachError, setAttachError] = createSignal<string | null>(null);
+  const [readingFile, setReadingFile] = createSignal(false);
 
   let dialogEl: HTMLDivElement | undefined;
   let closeBtnEl: HTMLButtonElement | undefined;
@@ -94,7 +99,23 @@ export function SessionImportModal(props: SessionImportModalProps) {
   );
 
   const rawBytes = createMemo(() => utf8ByteLength(rawJsonl()));
-  const tooLarge = createMemo(() => rawBytes() > MAX_SESSION_IMPORT_BYTES);
+  const rawTooLarge = createMemo(() => rawBytes() > MAX_SESSION_IMPORT_BYTES);
+  const frameTooLarge = createMemo(
+    () =>
+      rawJsonl().length > 0 &&
+      utf8ByteLength(JSON.stringify({ raw_jsonl: rawJsonl(), title: importTitle() })) >
+        MAX_IMPORT_JSON_FRAME_BYTES,
+  );
+  const tooLarge = () => rawTooLarge() || frameTooLarge();
+
+  createEffect(
+    () => selectedHarness()?.id,
+    (id, prev) => {
+      if (prev !== undefined && id !== prev) {
+        setAttachModel("");
+      }
+    },
+  );
 
   createEffect(
     () => props.open,
@@ -110,6 +131,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
         setImportResult(null);
         setImportBusy(false);
         setAttachBusy(false);
+        setReadingFile(false);
         const fallbackWs = untrack(() => props.activeWorkspaceId ?? props.workspaces[0]?.id ?? "");
         setWorkspaceId(fallbackWs);
         const opts = untrack(cliHarnessOptions);
@@ -127,6 +149,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
         fileReadGen += 1;
         setImportBusy(false);
         setAttachBusy(false);
+        setReadingFile(false);
         const restore = previousFocus;
         previousFocus = null;
         if (restore?.isConnected) {
@@ -202,15 +225,18 @@ export function SessionImportModal(props: SessionImportModalProps) {
     if (!file) {
       return;
     }
+    const readGen = ++fileReadGen;
+    const mGen = modalGen;
+    setRawJsonl("");
     if (file.size > MAX_SESSION_IMPORT_BYTES) {
-      fileReadGen += 1;
+      setReadingFile(false);
       setImportError(
         `Selected file is ${file.size} bytes (exceeds ${MAX_SESSION_IMPORT_BYTES} byte limit).`,
       );
       return;
     }
-    const readGen = ++fileReadGen;
-    const mGen = modalGen;
+    setReadingFile(true);
+    setImportError(null);
     void file
       .text()
       .then((text) => {
@@ -223,13 +249,18 @@ export function SessionImportModal(props: SessionImportModalProps) {
         if (wasOpen && readGen === fileReadGen && mGen === modalGen) {
           setImportError("Could not read selected file.");
         }
+      })
+      .finally(() => {
+        if (wasOpen && readGen === fileReadGen && mGen === modalGen) {
+          setReadingFile(false);
+        }
       });
   };
 
   const handleImportSubmit = async (ev: SubmitEvent): Promise<void> => {
     ev.preventDefault();
     const wsId = workspaceId();
-    if (!wsId || rawJsonl().trim().length === 0 || tooLarge() || importBusy()) {
+    if (!wsId || rawJsonl().trim().length === 0 || tooLarge() || importBusy() || readingFile()) {
       return;
     }
     setImportBusy(true);
@@ -270,13 +301,18 @@ export function SessionImportModal(props: SessionImportModalProps) {
     setAttachBusy(true);
     setAttachError(null);
     const gen = modalGen;
+    const trimmedModel = attachModel().trim();
+    const safeModel =
+      trimmedModel && (opt.models.length === 0 || opt.models.includes(trimmedModel))
+        ? trimmedModel
+        : undefined;
     try {
       const res = await props.onAttach({
         workspace_id: wsId,
         harness: opt.kind,
-        ...(props.harnesses.length > 0 ? { harness_id: opt.id } : {}),
+        ...(props.harnesses.length > 0 || opt.kind === "acp" ? { harness_id: opt.id } : {}),
         native_session_id: sid,
-        ...(attachModel().trim() ? { model: attachModel().trim() } : {}),
+        ...(safeModel ? { model: safeModel } : {}),
         ...(attachTitle().trim() ? { title: attachTitle().trim() } : {}),
       });
       if (wasOpen && gen === modalGen) {
@@ -300,11 +336,16 @@ export function SessionImportModal(props: SessionImportModalProps) {
   };
 
   const prefillAttachFromImport = (res: SessionImportResult): void => {
+    if (importBusy() || attachBusy()) {
+      return;
+    }
+    modalGen += 1;
     const targetKind = formatToAttachKind(res.source_format);
     const matching = cliHarnessOptions().find((h) => h.kind === targetKind);
     if (matching) {
       setAttachHarnessId(matching.id);
     }
+    setAttachModel("");
     setAttachSessionId(res.source_session_id ?? "");
     setAttachTitle(res.thread.title);
     setAttachError(null);
@@ -354,6 +395,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
                 role="tab"
                 aria-selected={activeTab() === "import" ? "true" : "false"}
                 class={["phase2-tab-btn", { active: activeTab() === "import" }]}
+                disabled={importBusy() || attachBusy()}
                 onClick={() => setActiveTab("import")}
               >
                 Import JSONL
@@ -363,6 +405,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
                 role="tab"
                 aria-selected={activeTab() === "attach" ? "true" : "false"}
                 class={["phase2-tab-btn", { active: activeTab() === "attach" }]}
+                disabled={importBusy() || attachBusy()}
                 onClick={() => setActiveTab("attach")}
               >
                 Attach CLI session
@@ -471,6 +514,8 @@ export function SessionImportModal(props: SessionImportModalProps) {
                     disabled={importBusy()}
                     onInput={(ev) => {
                       fileReadGen += 1;
+                      setReadingFile(false);
+                      setImportError(null);
                       setRawJsonl(ev.currentTarget.value);
                     }}
                   />
@@ -478,7 +523,9 @@ export function SessionImportModal(props: SessionImportModalProps) {
 
                 <Show when={tooLarge()}>
                   <div class="onboarding-error" role="alert">
-                    Rollout exceeds the 512 KiB import limit. Trim older lines before importing.
+                    {frameTooLarge() && !rawTooLarge()
+                      ? "Serialized JSON-RPC payload exceeds the transport frame limit. Trim lines or escape-heavy content before importing."
+                      : "Rollout exceeds the 512 KiB import limit. Trim older lines before importing."}
                   </div>
                 </Show>
 
@@ -487,10 +534,18 @@ export function SessionImportModal(props: SessionImportModalProps) {
                     type="submit"
                     class="btn btn-primary btn-sm"
                     disabled={
-                      !workspaceId() || rawJsonl().trim().length === 0 || tooLarge() || importBusy()
+                      !workspaceId() ||
+                      rawJsonl().trim().length === 0 ||
+                      tooLarge() ||
+                      importBusy() ||
+                      readingFile()
                     }
                   >
-                    {importBusy() ? "Importing…" : "Import session"}
+                    {readingFile()
+                      ? "Reading file…"
+                      : importBusy()
+                        ? "Importing…"
+                        : "Import session"}
                   </button>
                 </div>
 
@@ -514,6 +569,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
                           <button
                             type="button"
                             class="btn btn-sm"
+                            disabled={importBusy() || attachBusy()}
                             onClick={() => prefillAttachFromImport(res())}
                           >
                             Attach this CLI session ID

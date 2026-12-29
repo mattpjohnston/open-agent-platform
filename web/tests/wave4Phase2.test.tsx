@@ -21,7 +21,12 @@ import type {
   Workspace,
 } from "../src/generated/protocol";
 import { createCockpitActions, EMPTY_DIFF_STATE } from "../src/runtime/actions";
-import { OapConnection, RpcTransportError, type WebSocketLike } from "../src/runtime/connection";
+import {
+  OapConnection,
+  RpcError,
+  RpcTransportError,
+  type WebSocketLike,
+} from "../src/runtime/connection";
 import {
   MAX_SESSION_IMPORT_BYTES,
   parseGuidanceInspection,
@@ -171,29 +176,29 @@ describe("Wave 4 Phase 2 helpers", () => {
     ];
     expect(
       validateRestackDraft(commits, [
-        { id: "g1", message: "squash", commits: ["aaa1111", "bbb2222"], edited: true },
+        { id: "g1", message: "squash", commits: ["aaa1111", "bbb2222"], userEdited: true },
       ]).valid,
     ).toBe(true);
     expect(
       validateRestackDraft(commits, [
-        { id: "g1", message: "", commits: ["aaa1111", "bbb2222"], edited: true },
+        { id: "g1", message: "", commits: ["aaa1111", "bbb2222"], userEdited: true },
       ]).valid,
     ).toBe(false);
     expect(
       validateRestackDraft(commits, [
-        { id: "g1", message: "", commits: ["aaa1111"], originalSha: "aaa1111", edited: false },
-        { id: "g2", message: "", commits: ["bbb2222"], originalSha: "bbb2222", edited: false },
+        { id: "g1", message: "", commits: ["aaa1111"], originalSha: "aaa1111", userEdited: false },
+        { id: "g2", message: "", commits: ["bbb2222"], originalSha: "bbb2222", userEdited: false },
       ]).valid,
     ).toBe(true);
     expect(
       validateRestackDraft(commits, [
-        { id: "g1", message: "only one", commits: ["aaa1111"], edited: true },
+        { id: "g1", message: "only one", commits: ["aaa1111"], userEdited: true },
       ]).valid,
     ).toBe(false);
     expect(
       validateRestackDraft(commits, [
-        { id: "g1", message: "a", commits: ["aaa1111", "aaa1111"], edited: true },
-        { id: "g2", message: "b", commits: ["bbb2222"], edited: true },
+        { id: "g1", message: "a", commits: ["aaa1111", "aaa1111"], userEdited: true },
+        { id: "g2", message: "b", commits: ["bbb2222"], userEdited: true },
       ]).valid,
     ).toBe(false);
     expect(utf8ByteLength("héllo")).toBe(6);
@@ -840,7 +845,18 @@ describe("Wave 4 Round-2 regressions", () => {
     expect(combinedText).toContain("first");
     expect(combinedText).toContain("[REDACTED]");
     expect(combinedText).toContain("second");
-    // Splitting redacted commit (a111111, index 0) back out keeps taint warning on remaining non-redacted group while [REDACTED] remains.
+    // Splitting auto-merged redacted commit clears [REDACTED] from non-redacted remaining group.
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[0]!);
+    flush();
+    expect(screen.queryByTestId("restack-redacted-warning")).toBeNull();
+    // User-edited group containing [REDACTED] KEEPS taint warning even after split.
+    fireEvent.click(screen.getByRole("button", { name: "Reset 1 per commit" }));
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Move commit a111111 down" }));
+    flush();
+    const editedMerged = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    fireEvent.input(editedMerged, { target: { value: `${editedMerged.value} custom` } });
+    flush();
     fireEvent.click(screen.getAllByRole("button", { name: "Split" })[0]!);
     flush();
     expect(screen.getByTestId("restack-redacted-warning")).toBeTruthy();
@@ -1256,5 +1272,386 @@ describe("Wave 4 Round-2 regressions", () => {
     expect(details.open).toBe(false);
     expect(onOpen).toHaveBeenCalledTimes(1);
     expect(focusOrder).toEqual(["SUMMARY"]);
+  });
+});
+
+describe("Wave 4 Round-4 regressions", () => {
+  it("reorders 3 commits via Down/Down/Split without duplicating messages and blocks redacted branch", async () => {
+    const restackCalls: unknown[] = [];
+    const c1 = {
+      sha: "1111111111111111111111111111111111111111",
+      short_sha: "1111111",
+      subject: "feat: alpha",
+      message: "feat: alpha\n\nBody A.\n\nSigned-off-by: Alice <a@x>",
+      message_redacted: false,
+      author_name: "Alice",
+      authored_at_iso: "",
+    };
+    const c2 = {
+      sha: "2222222222222222222222222222222222222222",
+      short_sha: "2222222",
+      subject: "fix: beta",
+      message: "fix: beta\n\nBody B.\n\nSigned-off-by: Bob <b@x>",
+      message_redacted: false,
+      author_name: "Bob",
+      authored_at_iso: "",
+    };
+    const c3 = {
+      sha: "3333333333333333333333333333333333333333",
+      short_sha: "3333333",
+      subject: "chore: gamma",
+      message: "chore: gamma\n\nBody C.",
+      message_redacted: false,
+      author_name: "Carol",
+      authored_at_iso: "",
+    };
+    let resolveRestack!: (v: GitRestackResult) => void;
+    render(() => (
+      <RestackModal
+        open={true}
+        workspaceId="ws_r4"
+        workspaceName="r4"
+        defaultBaseRef="main"
+        onClose={() => undefined}
+        onListCommits={async () => ({
+          workspace_id: "ws_r4",
+          base_ref: "main",
+          base_sha: "0000000000000000000000000000000000000000",
+          head_sha: c3.sha,
+          branch: "feat/r4",
+          linear: true,
+          clean: true,
+          commits: [c1, c2, c3],
+        })}
+        onRestack={(params) => {
+          restackCalls.push(params);
+          return new Promise<GitRestackResult>((resolve) => {
+            resolveRestack = resolve;
+          });
+        }}
+      />
+    ));
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByLabelText("Group 3 commit message")).toBeTruthy();
+    });
+
+    // Move A down into B (A+B, C), then move B down into C (A, B+C), then split B out (A, C, B).
+    fireEvent.click(screen.getByRole("button", { name: "Move commit 1111111 down" }));
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Move commit 2222222 down" }));
+    flush();
+    expect((screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement).value).toBe(
+      c1.message,
+    );
+    expect((screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement).value).toBe(
+      `${c2.message}\n\n${c3.message}`,
+    );
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[0]!);
+    flush();
+    expect((screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement).value).toBe(
+      c1.message,
+    );
+    expect((screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement).value).toBe(
+      c3.message,
+    );
+    expect((screen.getByLabelText("Group 3 commit message") as HTMLTextAreaElement).value).toBe(
+      c2.message,
+    );
+
+    // Controls are disabled while restack is submitting.
+    fireEvent.click(screen.getByRole("button", { name: "Restack & verify tree" }));
+    flush();
+    expect((screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement).disabled).toBe(
+      true,
+    );
+    expect(
+      (screen.getByRole("button", { name: "Move commit 1111111 down" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(restackCalls[0]).toMatchObject({
+      groups: [
+        { message: "", commits: [c1.sha], preserve_original_message: true },
+        { message: "", commits: [c3.sha], preserve_original_message: true },
+        { message: "", commits: [c2.sha], preserve_original_message: true },
+      ],
+    });
+    resolveRestack({
+      workspace_id: "ws_r4",
+      base_sha: "0000000000000000000000000000000000000000",
+      original_head: c3.sha,
+      new_head: c3.sha,
+      tree_sha: "4444444444444444444444444444444444444444",
+      new_commits: [c1.sha, c3.sha, c2.sha],
+    });
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByTestId("restack-receipt")).toBeTruthy();
+    });
+
+    // Redacted current branch blocks submission explicitly.
+    cleanup();
+    render(() => (
+      <RestackModal
+        open={true}
+        workspaceId="ws_r4"
+        workspaceName="r4"
+        defaultBaseRef="main"
+        onClose={() => undefined}
+        onListCommits={async () => ({
+          workspace_id: "ws_r4",
+          base_ref: "main",
+          base_sha: "0000000000000000000000000000000000000000",
+          head_sha: c3.sha,
+          branch: "feat/[REDACTED]",
+          linear: true,
+          clean: true,
+          commits: [c1],
+        })}
+        onRestack={async () => {
+          throw new Error("should not run");
+        }}
+      />
+    ));
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByTestId("restack-blocked").textContent).toContain("redacted");
+    });
+    expect(
+      (screen.getByRole("button", { name: "Restack & verify tree" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it("retains uncertain command_id across in-flight conflict and 33 commands and skips stale receipt upsert", async () => {
+    const commandIds: string[] = [];
+    let firstAttempts = 0;
+    const store = createCockpitStore();
+    const newerThread: Thread = {
+      ...SAMPLE_THREAD,
+      id: "thr_replay_guard",
+      status: "working",
+      updated_at_ms: 500,
+    };
+    store.upsertThread(newerThread);
+    const fakeConn = {
+      subscribe: () => undefined,
+      unsubscribe: () => undefined,
+      rpc: vi.fn(
+        async (method: string, params: { command_id?: string; native_session_id?: string }) => {
+          if (method === "session.attach") {
+            commandIds.push(params.command_id ?? "");
+            if (params.native_session_id === "sid-0") {
+              firstAttempts += 1;
+              if (firstAttempts === 1) {
+                throw new RpcTransportError("session.attach", "dropped", "uncertain");
+              }
+              if (firstAttempts === 2) {
+                throw new RpcError("conflict", "session.attach command_id is already in flight");
+              }
+              return { thread: { ...newerThread, status: "ready", updated_at_ms: 100 } };
+            }
+            throw new RpcTransportError("session.attach", "dropped", "uncertain");
+          }
+          return {};
+        },
+      ),
+    } as unknown as OapConnection;
+    const actions = createCockpitActions({
+      connection: fakeConn,
+      store,
+      drafts: {
+        getDraft: () => ({
+          text: "",
+          delivery: "steer" as const,
+          interactionMode: "build" as const,
+          attachedCommentIds: [],
+          updatedAt: 0,
+        }),
+        getRevision: () => 0,
+        setText: () => undefined,
+        setDelivery: () => undefined,
+        clearIfRevision: () => undefined,
+        pushHistory: () => undefined,
+      } as never,
+      getSelectedThreadId: () => null,
+      getDiffScope: () => "turn",
+      getDiffState: () => EMPTY_DIFF_STATE,
+      getPtyForWorkspace: () => undefined,
+      onDiffState: () => undefined,
+      onTranscriptLoading: () => undefined,
+      onBusyGitAction: () => undefined,
+      onPtySessionChanged: () => undefined,
+      onThreadSelected: () => undefined,
+    });
+
+    const p0 = {
+      workspace_id: "ws_1",
+      harness: "claude" as const,
+      harness_id: "claude",
+      native_session_id: "sid-0",
+    };
+    await expect(actions.attachCliSession(p0)).rejects.toThrow("dropped");
+    await expect(actions.attachCliSession(p0)).rejects.toThrow("already in flight");
+    for (let i = 1; i <= 33; i += 1) {
+      await expect(
+        actions.attachCliSession({
+          workspace_id: "ws_1",
+          harness: "claude",
+          harness_id: "claude",
+          native_session_id: `sid-${i}`,
+        }),
+      ).rejects.toThrow("dropped");
+    }
+    await actions.attachCliSession(p0);
+    expect(commandIds[0]).toBe(commandIds[1]);
+    expect(commandIds[0]).toBe(commandIds[commandIds.length - 1]);
+    // Older replayed receipt (updated_at_ms=100) must NOT regress working thread (updated_at_ms=500).
+    expect(store.getThread("thr_replay_guard")?.status).toBe("working");
+  });
+
+  it("hardens SessionImportModal against tab switches, stale harness models, slow file replacement, and escape-heavy frames", async () => {
+    const attachCalls: unknown[] = [];
+    const harnesses: HarnessDescriptor[] = [
+      { ...SAMPLE_HARNESSES[0]!, id: "claude", kind: "claude", models: ["c1", "c2"] },
+      { ...SAMPLE_HARNESSES[1]!, id: "codex", kind: "codex", models: ["x1"] },
+    ];
+    let resolveAttach!: (v: { thread: Thread }) => void;
+    render(() => (
+      <SessionImportModal
+        open={true}
+        workspaces={[SAMPLE_WORKSPACE]}
+        activeWorkspaceId={SAMPLE_WORKSPACE.id}
+        harnesses={harnesses}
+        onClose={() => undefined}
+        onImport={async () => ({
+          thread: SAMPLE_THREAD,
+          source_format: "codex",
+          source_session_id: "codex-imported-1",
+          dedup_id: "dedup_r4_1",
+          imported_message_count: 1,
+          already_imported: false,
+          touched_files: [],
+        })}
+        onAttach={(params) => {
+          attachCalls.push(params);
+          return new Promise((r) => {
+            resolveAttach = r;
+          });
+        }}
+        onOpenThread={() => undefined}
+      />
+    ));
+    flush();
+
+    // Escape-heavy 500 KiB JSONL exceeds frame limit (> 900 KiB after JSON.stringify).
+    const heavyQuotes = '"'.repeat(480 * 1024);
+    fireEvent.input(screen.getByLabelText("Raw JSONL rollout"), { target: { value: heavyQuotes } });
+    flush();
+    expect(
+      (screen.getByRole("button", { name: "Import session" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    // Valid import -> pick slow replacement file clears rawJsonl and disables submit.
+    fireEvent.input(screen.getByLabelText("Raw JSONL rollout"), {
+      target: { value: '{"type":"user","message":{"role":"user","content":"ok"}}' },
+    });
+    flush();
+    const fileInput = screen.getByLabelText(
+      "Pick JSONL rollout file (optional)",
+    ) as HTMLInputElement;
+    let resolveFile!: (t: string) => void;
+    Object.defineProperty(fileInput, "files", {
+      value: [{ size: 20, text: () => new Promise<string>((r) => (resolveFile = r)) }],
+      configurable: true,
+    });
+    fireEvent.change(fileInput);
+    flush();
+    expect((screen.getByLabelText("Raw JSONL rollout") as HTMLTextAreaElement).value).toBe("");
+    expect(
+      (screen.getByRole("button", { name: "Reading file…" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    resolveFile('{"type":"user","message":{"role":"user","content":"loaded"}}');
+    await vi.waitFor(() => {
+      flush();
+      expect(
+        (screen.getByRole("button", { name: "Import session" }) as HTMLButtonElement).disabled,
+      ).toBe(false);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Import session" }));
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByRole("button", { name: "Attach this CLI session ID" })).toBeTruthy();
+    });
+
+    // Select claude model c2, then use Attach handoff from codex import -> model must clear!
+    fireEvent.click(screen.getByRole("tab", { name: "Attach CLI session" }));
+    flush();
+    fireEvent.change(screen.getByLabelText("Model (optional)"), { target: { value: "c2" } });
+    flush();
+    fireEvent.click(screen.getByRole("tab", { name: "Import JSONL" }));
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Attach this CLI session ID" }));
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Attach session" }));
+    flush();
+
+    // Tabs disabled while attach is busy.
+    expect((screen.getByRole("tab", { name: "Import JSONL" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(attachCalls[0]).toEqual({
+      workspace_id: SAMPLE_WORKSPACE.id,
+      harness: "codex",
+      harness_id: "codex",
+      native_session_id: "codex-imported-1",
+      title: SAMPLE_THREAD.title,
+    });
+    resolveAttach({ thread: SAMPLE_THREAD });
+  });
+
+  it("clears stale SessionInspectorModal and GuidanceInspectorModal content while switching targets", async () => {
+    const [tid, setTid] = createSignal("thr_1");
+    let resolveSecond!: (v: ReadSessionResult) => void;
+    render(() => (
+      <SessionInspectorModal
+        open={true}
+        threadId={tid()}
+        threadTitle={tid()}
+        onClose={() => undefined}
+        onLoad={(t) =>
+          t === "thr_1"
+            ? Promise.resolve({
+                thread_id: "thr_1",
+                turns: [
+                  {
+                    id: "trn_old",
+                    thread_id: "thr_1",
+                    status: "succeeded",
+                    prompt: "OLD_THREAD_CONTENT",
+                    delivery_mode: "queue",
+                    interaction_mode: "build",
+                    harness: "claude",
+                    quiet: false,
+                    started_at_ms: 1,
+                  },
+                ],
+                records: [],
+                context_edits: [],
+              })
+            : new Promise((r) => {
+                resolveSecond = r;
+              })
+        }
+      />
+    ));
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByTestId("session-inspector-summary")).toBeTruthy();
+    });
+    setTid("thr_2");
+    flush();
+    expect(screen.queryByTestId("session-inspector-summary")).toBeNull();
+    resolveSecond({ thread_id: "thr_2", turns: [], records: [], context_edits: [] });
   });
 });

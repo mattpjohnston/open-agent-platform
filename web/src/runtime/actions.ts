@@ -1586,6 +1586,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
   };
 
   const MAX_PENDING_COMMANDS = 32;
+  const HARD_PENDING_COMMANDS_CAP = 256;
   const createPendingCommandTracker = () => {
     const entries = new Map<string, { commandId: CommandId; uncertain: boolean }>();
     return {
@@ -1598,9 +1599,20 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         }
         const commandId = generateCommandId();
         if (entries.size >= MAX_PENDING_COMMANDS) {
-          const oldestKey = entries.keys().next().value;
-          if (oldestKey !== undefined) {
-            entries.delete(oldestKey);
+          let evictKey: string | undefined;
+          for (const [k, v] of entries) {
+            if (!v.uncertain) {
+              evictKey = k;
+              break;
+            }
+          }
+          if (evictKey !== undefined) {
+            entries.delete(evictKey);
+          } else if (entries.size >= HARD_PENDING_COMMANDS_CAP) {
+            const oldestKey = entries.keys().next().value;
+            if (oldestKey !== undefined) {
+              entries.delete(oldestKey);
+            }
           }
         }
         entries.set(fingerprint, { commandId, uncertain: false });
@@ -1617,6 +1629,10 @@ export function createCockpitActions(deps: CockpitActionDeps) {
           return;
         }
         if (err instanceof RpcError) {
+          if (err.code === "conflict" && err.message.toLowerCase().includes("in flight")) {
+            entry.uncertain = true;
+            return;
+          }
           entries.delete(fingerprint);
         } else if (err instanceof RpcTransportError && err.phase === "uncertain") {
           entry.uncertain = true;
@@ -1630,6 +1646,13 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         }
       },
     };
+  };
+
+  const upsertThreadIfFresh = (incoming: Thread): void => {
+    const existing = deps.store.getThread(incoming.id);
+    if (!existing || incoming.updated_at_ms > existing.updated_at_ms) {
+      deps.store.upsertThread(incoming);
+    }
   };
 
   const pendingImportCommand = createPendingCommandTracker();
@@ -1648,7 +1671,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       })
       .then((res) => {
         pendingImportCommand.settleSuccess(fp, commandId);
-        deps.store.upsertThread(res.thread);
+        upsertThreadIfFresh(res.thread);
         return res;
       })
       .catch((err: unknown) => {
@@ -1669,7 +1692,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       })
       .then((res) => {
         pendingAttachCommand.settleSuccess(fp, commandId);
-        deps.store.upsertThread(res.thread);
+        upsertThreadIfFresh(res.thread);
         setNotice(res.thread.id, {
           kind: "info",
           text: `Attached CLI session ${res.thread.native_session_id ?? ""}.`.replace(" .", "."),

@@ -14,9 +14,9 @@ use std::process::Stdio;
 
 use crate::error::WorktreeError;
 use crate::git::{
-    advance_head, apply_commit_identity_fallbacks, bytes_to_path_buf, current_branch, current_head,
-    ensure_commit_ready, ensure_git_repo_root, git_cmd, git_failed, git_output, git_output_bytes,
-    is_ancestor, resolve_rev, validate_commit_sha, validate_ref_name,
+    apply_commit_identity_fallbacks, bytes_to_os_string, bytes_to_path_buf, current_branch,
+    current_head, ensure_commit_ready, ensure_git_repo_root, git_cmd, git_failed, git_output,
+    git_output_bytes, is_ancestor, resolve_rev, validate_commit_sha, validate_ref_name,
 };
 
 /// One operator-specified commit group in a byte-equal restack plan.
@@ -225,14 +225,70 @@ fn read_commit_summaries(
     Ok(commits)
 }
 
-fn read_raw_commit_message_bytes(repo_root: &Path, sha: &str) -> Result<Vec<u8>, WorktreeError> {
+struct RawCommitAuthor {
+    name: Vec<u8>,
+    email: Vec<u8>,
+    date: Vec<u8>,
+}
+
+struct RawCommitMeta {
+    message: Vec<u8>,
+    encoding: Option<String>,
+    raw_author: Option<RawCommitAuthor>,
+}
+
+fn parse_raw_commit_author(rest: &[u8]) -> Option<RawCommitAuthor> {
+    let lt = rest.iter().position(|b| *b == b'<')?;
+    let after_lt = &rest[lt + 1..];
+    let gt = after_lt.iter().position(|b| *b == b'>')?;
+    let name = rest[..lt].strip_suffix(b" ")?;
+    let email = &after_lt[..gt];
+    let date = after_lt[gt + 1..].strip_prefix(b" ")?;
+    if name.is_empty()
+        || email.is_empty()
+        || date.is_empty()
+        || name.contains(&0)
+        || email.contains(&0)
+        || date.contains(&0)
+    {
+        return None;
+    }
+    Some(RawCommitAuthor {
+        name: name.to_vec(),
+        email: email.to_vec(),
+        date: date.to_vec(),
+    })
+}
+
+fn read_raw_commit_meta(repo_root: &Path, sha: &str) -> Result<RawCommitMeta, WorktreeError> {
     let raw = git_output_bytes(repo_root, "cat-file", &["commit", sha])?;
     let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") else {
         return Err(WorktreeError::InvalidRef(
             "commit object missing message separator",
         ));
     };
-    Ok(raw[pos + 2..].to_vec())
+    let headers = &raw[..pos];
+    let mut encoding = None;
+    let mut raw_author = None;
+    for line in headers.split(|b| *b == b'\n') {
+        if encoding.is_none()
+            && let Some(rest) = line.strip_prefix(b"encoding ")
+        {
+            if rest.is_empty() || !rest.iter().all(u8::is_ascii_graphic) {
+                return Err(WorktreeError::InvalidRef("invalid commit encoding header"));
+            }
+            encoding = Some(String::from_utf8_lossy(rest).into_owned());
+        } else if raw_author.is_none()
+            && let Some(rest) = line.strip_prefix(b"author ")
+        {
+            raw_author = parse_raw_commit_author(rest);
+        }
+    }
+    Ok(RawCommitMeta {
+        message: raw[pos + 2..].to_vec(),
+        encoding,
+        raw_author,
+    })
 }
 
 /// Verified outcome returned by [`restack_commits`] after advancing `HEAD`.
@@ -409,28 +465,103 @@ pub fn prepare_restack_plan(
     })
 }
 
+struct IndexLockGuard {
+    path: PathBuf,
+}
+
+impl IndexLockGuard {
+    fn acquire(git_dir: &Path) -> Result<Self, WorktreeError> {
+        let path = git_dir.join("index.lock");
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_file) => Ok(Self { path }),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(WorktreeError::CommitInProgress)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+impl Drop for IndexLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+// Git's `update-ref --stdin` rejects combining `symref-verify HEAD` with updating its referent
+// `refs/heads/<branch>` in the same transaction. Callers hold `<git_dir>/index.lock` to serialize
+// worktree checkouts, and this helper targets `refs/heads/<branch>` (or `--no-deref HEAD` when
+// detached) so no other branch can ever be advanced.
+fn advance_restack_head(
+    repo_root: &Path,
+    expected_branch: Option<&str>,
+    new_head: &str,
+    original_head: &str,
+) -> Result<(), WorktreeError> {
+    if current_branch(repo_root)?.as_deref() != expected_branch {
+        return Err(WorktreeError::BranchDrifted);
+    }
+    if let Some(branch) = expected_branch {
+        validate_ref_name(branch)?;
+        let ref_name = format!("refs/heads/{branch}");
+        let out = git_cmd(repo_root)?
+            .args([
+                "update-ref",
+                "-m",
+                "oap restack",
+                &ref_name,
+                new_head,
+                original_head,
+            ])
+            .output()?;
+        if !out.status.success() {
+            if current_branch(repo_root)?.as_deref() != Some(branch)
+                || resolve_rev(repo_root, &ref_name).ok().as_deref() != Some(original_head)
+            {
+                return Err(WorktreeError::BranchDrifted);
+            }
+            return Err(git_failed("update-ref", &out.stderr));
+        }
+    } else {
+        let out = git_cmd(repo_root)?
+            .args([
+                "update-ref",
+                "--no-deref",
+                "-m",
+                "oap restack",
+                "HEAD",
+                new_head,
+                original_head,
+            ])
+            .output()?;
+        if !out.status.success() {
+            if current_branch(repo_root)?.is_some()
+                || current_head(repo_root)?.as_deref() != Some(original_head)
+            {
+                return Err(WorktreeError::BranchDrifted);
+            }
+            return Err(git_failed("update-ref", &out.stderr));
+        }
+    }
+    Ok(())
+}
+
 /// Advances `HEAD` via compare-and-swap for a [`PreparedRestack`], re-checking that the worktree
 /// is clean and the active branch has not drifted since preparation.
 pub fn apply_prepared_restack(prepared: &PreparedRestack) -> Result<RestackResult, WorktreeError> {
+    let _index_lock = IndexLockGuard::acquire(&prepared.git_dir)?;
     ensure_commit_ready(&prepared.repo_root, &prepared.git_dir)?;
     ensure_worktree_clean(&prepared.repo_root)?;
-    if current_branch(&prepared.repo_root)? != prepared.before_branch {
-        return Err(WorktreeError::BranchDrifted);
-    }
-
-    advance_head(
+    advance_restack_head(
         &prepared.repo_root,
-        "oap restack",
+        prepared.before_branch.as_deref(),
         &prepared.new_head,
-        Some(&prepared.original_head),
-    )
-    .map_err(|err| {
-        if matches!(err, WorktreeError::DiffDrifted) {
-            WorktreeError::BranchDrifted
-        } else {
-            err
-        }
-    })?;
+        &prepared.original_head,
+    )?;
 
     Ok(RestackResult {
         base_sha: prepared.base_sha.clone(),
@@ -457,23 +588,15 @@ pub fn apply_restack_recovery_cas(
     validate_commit_sha(new_head)?;
     validate_commit_sha(expected_tree_sha)?;
 
+    let _index_lock = IndexLockGuard::acquire(&git_dir)?;
     ensure_commit_ready(&repo_root, &git_dir)?;
     ensure_worktree_clean(&repo_root)?;
-    if current_branch(&repo_root)?.as_deref() != expected_branch {
-        return Err(WorktreeError::BranchDrifted);
-    }
     let head_tree = resolve_rev(&repo_root, &format!("{original_head}^{{tree}}"))?;
     let new_tree = resolve_rev(&repo_root, &format!("{new_head}^{{tree}}"))?;
     verify_restack_tree_equal(&repo_root, expected_tree_sha, &head_tree)?;
     verify_restack_tree_equal(&repo_root, expected_tree_sha, &new_tree)?;
 
-    advance_head(&repo_root, "oap restack", new_head, Some(original_head)).map_err(|err| {
-        if matches!(err, WorktreeError::DiffDrifted) {
-            WorktreeError::BranchDrifted
-        } else {
-            err
-        }
-    })?;
+    advance_restack_head(&repo_root, expected_branch, new_head, original_head)?;
     Ok(())
 }
 
@@ -653,24 +776,49 @@ fn build_restack_commits(
                     &accum_commit,
                     b"restack step",
                     None,
+                    None,
                 )?;
             }
         }
 
         let authors = collect_group_authors(repo_root, &group.commits)?;
         let primary_author = authors.first();
-        let message_bytes = if group.preserve_original_message {
-            read_raw_commit_message_bytes(repo_root, &group.commits[0])?
+        let preserved_meta = if group.preserve_original_message {
+            Some(read_raw_commit_meta(repo_root, &group.commits[0])?)
         } else {
-            append_coauthors(repo_root, &group.message, &authors)?.into_bytes()
+            None
+        };
+        let (message_bytes, commit_encoding, author_spec) = match &preserved_meta {
+            Some(meta) => (
+                meta.message.clone(),
+                meta.encoding.as_deref(),
+                meta.raw_author
+                    .as_ref()
+                    .map(CommitAuthorSpec::Raw)
+                    .or_else(|| primary_author.map(CommitAuthorSpec::Utf8)),
+            ),
+            None => (
+                append_coauthors(repo_root, &group.message, &authors)?.into_bytes(),
+                None,
+                primary_author.map(CommitAuthorSpec::Utf8),
+            ),
         };
         let group_commit = commit_tree_with_message(
             repo_root,
             &final_tree,
             &current_parent,
             &message_bytes,
-            primary_author,
+            author_spec.as_ref(),
+            commit_encoding,
         )?;
+        if let Some(meta) = &preserved_meta {
+            let written = read_raw_commit_meta(repo_root, &group_commit)?;
+            if written.message != meta.message || written.encoding != meta.encoding {
+                return Err(WorktreeError::InvalidRef(
+                    "preserved commit message bytes changed during commit-tree",
+                ));
+            }
+        }
         current_parent.clone_from(&group_commit);
         new_commits.push(group_commit);
     }
@@ -726,21 +874,30 @@ fn collect_group_authors(
 ) -> Result<Vec<CommitAuthor>, WorktreeError> {
     let mut authors = Vec::with_capacity(commits.len());
     for sha in commits {
-        let raw = git_output(
-            repo_root,
-            "show",
-            &[
+        let out = git_cmd(repo_root)?
+            .args([
+                "-c",
+                "i18n.logOutputEncoding=UTF-8",
+                "show",
                 "-s",
                 "--no-show-signature",
+                "--encoding=UTF-8",
                 "--format=%an%x00%ae%x00%aI",
                 sha,
-            ],
-        )?;
-        let trimmed = raw.trim_end_matches(['\r', '\n']);
-        let mut parts = trimmed.splitn(3, '\0');
-        let name = parts.next().unwrap_or("").to_owned();
-        let email = parts.next().unwrap_or("").to_owned();
-        let date = parts.next().unwrap_or("").to_owned();
+            ])
+            .output()?;
+        if !out.status.success() {
+            return Err(git_failed("show", &out.stderr));
+        }
+        let trimmed = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        let parts: Vec<&[u8]> = trimmed.splitn(3, |b| *b == 0).collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        let name = String::from_utf8_lossy(parts[0]).into_owned();
+        let email = String::from_utf8_lossy(parts[1]).into_owned();
+        let date = String::from_utf8_lossy(parts[2]).into_owned();
         if !name.is_empty() && !email.is_empty() && !date.is_empty() {
             authors.push(CommitAuthor { name, email, date });
         }
@@ -813,19 +970,35 @@ fn append_coauthors(
     append_git_trailers(repo_root, message, &trailers)
 }
 
+enum CommitAuthorSpec<'a> {
+    Utf8(&'a CommitAuthor),
+    Raw(&'a RawCommitAuthor),
+}
+
 fn commit_tree_with_message(
     repo_root: &Path,
     tree_sha: &str,
     parent_sha: &str,
     message: &[u8],
-    author: Option<&CommitAuthor>,
+    author: Option<&CommitAuthorSpec<'_>>,
+    commit_encoding: Option<&str>,
 ) -> Result<String, WorktreeError> {
     let mut cmd = git_cmd(repo_root)?;
     apply_commit_identity_fallbacks(repo_root, &mut cmd);
-    if let Some(author) = author {
-        cmd.env("GIT_AUTHOR_NAME", &author.name)
-            .env("GIT_AUTHOR_EMAIL", &author.email)
-            .env("GIT_AUTHOR_DATE", &author.date);
+    let enc = commit_encoding.unwrap_or("UTF-8");
+    cmd.args(["-c", &format!("i18n.commitEncoding={enc}")]);
+    match author {
+        Some(CommitAuthorSpec::Utf8(a)) => {
+            cmd.env("GIT_AUTHOR_NAME", &a.name)
+                .env("GIT_AUTHOR_EMAIL", &a.email)
+                .env("GIT_AUTHOR_DATE", &a.date);
+        }
+        Some(CommitAuthorSpec::Raw(a)) => {
+            cmd.env("GIT_AUTHOR_NAME", bytes_to_os_string(&a.name))
+                .env("GIT_AUTHOR_EMAIL", bytes_to_os_string(&a.email))
+                .env("GIT_AUTHOR_DATE", bytes_to_os_string(&a.date));
+        }
+        None => {}
     }
     let mut child = cmd
         .args(["commit-tree", tree_sha, "-p", parent_sha, "-F", "-"])

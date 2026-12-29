@@ -5,8 +5,9 @@ use std::path::Path;
 use std::process::Command;
 
 use oap_worktree::{
-    CommitOptions, RestackGroup, RestackOptions, WorktreeError, commit_local_changes, current_head,
-    list_restack_commits, restack_commits, verify_restack_tree_equal,
+    CommitOptions, RestackGroup, RestackOptions, WorktreeError, apply_prepared_restack,
+    commit_local_changes, current_head, list_restack_commits, prepare_restack_plan,
+    restack_commits, verify_restack_tree_equal,
 };
 
 fn init_repo(root: &Path) -> Result<String, Box<dyn std::error::Error>> {
@@ -808,5 +809,261 @@ fn list_and_restack_preserve_nul_framing_bodies_and_trailers()
         },
     );
     assert!(matches!(drift_err, Err(WorktreeError::BranchDrifted)));
+    Ok(())
+}
+
+#[test]
+fn atomic_branch_cas_rejects_branch_drift() -> Result<(), Box<dyn std::error::Error>> {
+    let repo = tempfile::tempdir()?;
+    let root = repo.path();
+    let base = init_repo(root)?;
+
+    // Prepare on main, switch to `other` at same HEAD, apply must fail BranchDrifted.
+    fs::write(root.join("cas.txt"), "cas\n")?;
+    let c1 = commit_file(root, "feat: cas")?;
+    let prepared = prepare_restack_plan(
+        root,
+        &RestackOptions {
+            base_ref: base.clone(),
+            expected_head: Some(c1.clone()),
+            expected_branch: Some("main".to_owned()),
+            groups: vec![RestackGroup {
+                message: "feat: cas reworded".to_owned(),
+                commits: vec![c1.clone()],
+                preserve_original_message: false,
+            }],
+        },
+    )?;
+    assert!(
+        Command::new("git")
+            .current_dir(root)
+            .args(["checkout", "-q", "-b", "other"])
+            .output()?
+            .status
+            .success()
+    );
+    assert!(matches!(
+        apply_prepared_restack(&prepared),
+        Err(WorktreeError::BranchDrifted)
+    ));
+    assert_eq!(git_stdout(root, &["rev-parse", "refs/heads/other"])?, c1);
+
+    // Detached -> branch switch also fails atomically.
+    assert!(
+        Command::new("git")
+            .current_dir(root)
+            .args(["checkout", "-q", "--detach", &c1])
+            .output()?
+            .status
+            .success()
+    );
+    let detached_prep = prepare_restack_plan(
+        root,
+        &RestackOptions {
+            base_ref: base,
+            expected_head: Some(c1.clone()),
+            expected_branch: Some(String::new()),
+            groups: vec![RestackGroup {
+                message: "feat: detached reword".to_owned(),
+                commits: vec![c1.clone()],
+                preserve_original_message: false,
+            }],
+        },
+    )?;
+    assert!(
+        Command::new("git")
+            .current_dir(root)
+            .args(["checkout", "-q", "main"])
+            .output()?
+            .status
+            .success()
+    );
+    assert!(matches!(
+        apply_prepared_restack(&detached_prep),
+        Err(WorktreeError::BranchDrifted)
+    ));
+    assert_eq!(oap_worktree::current_branch(root)?.as_deref(), Some("main"));
+    assert_eq!(git_stdout(root, &["rev-parse", "refs/heads/main"])?, c1);
+    Ok(())
+}
+
+#[test]
+fn restack_respects_existing_index_lock_and_updates_detached_head()
+-> Result<(), Box<dyn std::error::Error>> {
+    let repo = tempfile::tempdir()?;
+    let root = repo.path();
+    let base = init_repo(root)?;
+    fs::write(root.join("det.txt"), "det\n")?;
+    let c1 = commit_file(root, "feat: det")?;
+    assert!(
+        Command::new("git")
+            .current_dir(root)
+            .args(["checkout", "-q", "--detach", &c1])
+            .output()?
+            .status
+            .success()
+    );
+    let detached_prep = prepare_restack_plan(
+        root,
+        &RestackOptions {
+            base_ref: base,
+            expected_head: Some(c1),
+            expected_branch: Some(String::new()),
+            groups: vec![RestackGroup {
+                message: "feat: detached ok".to_owned(),
+                commits: vec![git_stdout(root, &["rev-parse", "HEAD"])?],
+                preserve_original_message: false,
+            }],
+        },
+    )?;
+
+    let lock_path = root.join(".git").join("index.lock");
+    fs::write(&lock_path, b"busy")?;
+    assert!(matches!(
+        apply_prepared_restack(&detached_prep),
+        Err(WorktreeError::CommitInProgress)
+    ));
+    assert!(lock_path.exists());
+
+    fs::remove_file(&lock_path)?;
+    let res = apply_prepared_restack(&detached_prep)?;
+    assert_eq!(oap_worktree::current_branch(root)?, None);
+    assert_eq!(current_head(root)?.as_deref(), Some(res.new_head.as_str()));
+    assert!(!lock_path.exists());
+    Ok(())
+}
+
+fn make_commit_with_author(
+    root: &Path,
+    parent: &str,
+    encoding: &str,
+    author_name: &std::ffi::OsStr,
+    msg: &[u8],
+) -> Result<String, Box<dyn std::error::Error>> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            &format!("i18n.commitEncoding={encoding}"),
+            "commit-tree",
+        ])
+        .arg(git_stdout(root, &["rev-parse", "HEAD^{tree}"])?)
+        .args(["-p", parent, "-F", "-"])
+        .env("GIT_AUTHOR_NAME", author_name)
+        .env("GIT_AUTHOR_EMAIL", "rene@example.com")
+        .env("GIT_AUTHOR_DATE", "2024-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_NAME", author_name)
+        .env("GIT_COMMITTER_EMAIL", "rene@example.com")
+        .env("GIT_COMMITTER_DATE", "2024-01-01T00:00:00Z")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(msg)?;
+    }
+    let out = child.wait_with_output()?;
+    assert!(out.status.success());
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    assert!(
+        Command::new("git")
+            .current_dir(root)
+            .args(["reset", "-q", "--hard", &sha])
+            .output()?
+            .status
+            .success()
+    );
+    Ok(sha)
+}
+
+#[test]
+fn restack_preserves_iso8859_encoding_and_utf16_author() -> Result<(), Box<dyn std::error::Error>> {
+    let repo = tempfile::tempdir()?;
+    let root = repo.path();
+    let base = init_repo(root)?;
+    #[cfg(unix)]
+    let (utf8_name, latin1_name, expected_prefix) = {
+        use std::os::unix::ffi::OsStrExt;
+        (
+            std::ffi::OsStr::new("René"),
+            std::ffi::OsStr::from_bytes(b"Ren\xe9"),
+            "René|",
+        )
+    };
+    #[cfg(not(unix))]
+    let (utf8_name, latin1_name, expected_prefix) = (
+        std::ffi::OsStr::new("Rene"),
+        std::ffi::OsStr::new("Rene"),
+        "Rene|",
+    );
+    let c1 = make_commit_with_author(root, &base, "UTF-8", utf8_name, b"feat: utf8 cas\n")?;
+    let latin1_msg: &[u8] = b"caf\xe9 ISO-8859-1 body\n";
+    let latin1_sha = make_commit_with_author(root, &c1, "ISO-8859-1", latin1_name, latin1_msg)?;
+
+    // Under i18n.logOutputEncoding=UTF-16LE, author extraction stays clean UTF-8 (no embedded NULs).
+    assert!(
+        Command::new("git")
+            .current_dir(root)
+            .args(["config", "i18n.logOutputEncoding", "UTF-16LE"])
+            .output()?
+            .status
+            .success()
+    );
+    let res = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base,
+            expected_head: Some(latin1_sha.clone()),
+            expected_branch: Some("main".to_owned()),
+            groups: vec![
+                RestackGroup {
+                    message: "feat: cas utf16 check".to_owned(),
+                    commits: vec![c1],
+                    preserve_original_message: false,
+                },
+                RestackGroup {
+                    message: String::new(),
+                    commits: vec![latin1_sha],
+                    preserve_original_message: true,
+                },
+            ],
+        },
+    )?;
+    let out = Command::new("git")
+        .current_dir(root)
+        .args(["cat-file", "commit", &res.new_commits[1]])
+        .output()?;
+    assert!(out.status.success());
+    let preserved = out.stdout;
+    let p_sep = preserved
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .ok_or("missing sep")?;
+    assert_eq!(&preserved[p_sep + 2..], latin1_msg);
+    assert!(
+        preserved[..p_sep]
+            .windows(b"encoding ISO-8859-1".len())
+            .any(|w| w == b"encoding ISO-8859-1")
+    );
+    for sha in &res.new_commits {
+        let author_line = git_stdout(
+            root,
+            &[
+                "-c",
+                "i18n.logOutputEncoding=UTF-8",
+                "show",
+                "-s",
+                "--encoding=UTF-8",
+                "--format=%an|%aI",
+                sha,
+            ],
+        )?;
+        assert!(!author_line.contains('\0'));
+        assert!(
+            author_line.starts_with(expected_prefix),
+            "got {author_line}"
+        );
+    }
     Ok(())
 }

@@ -1049,7 +1049,7 @@ fn ensure_acp_resume_supported(
 ) -> Result<bool, HarnessError> {
     let has_resume_id = native_session_id.is_some_and(|s| !s.trim().is_empty());
     if has_resume_id && !negotiated_caps.load_session {
-        return Err(HarnessError::Protocol(
+        return Err(HarnessError::Unsupported(
             "ACP agent does not advertise loadSession capability; cannot resume attached session",
         ));
     }
