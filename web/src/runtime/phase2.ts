@@ -303,6 +303,12 @@ export interface RestackManualBlock {
   readonly hadRedactedPreview?: boolean;
   readonly needsReconciliation?: boolean;
   readonly disputedTexts?: readonly string[];
+  readonly hasEmptyDispute?: boolean;
+}
+
+export interface RestackGroupRestorePoint {
+  readonly trimmedMessage: string;
+  readonly manualBlocks: readonly RestackManualBlock[];
 }
 
 export interface RestackDraftGroup {
@@ -314,6 +320,7 @@ export interface RestackDraftGroup {
   readonly hadRedactedPreview?: boolean;
   readonly manualBlocks?: readonly RestackManualBlock[];
   readonly needsReconciliation?: boolean;
+  readonly restorePoint?: RestackGroupRestorePoint;
 }
 
 export interface RestackMessageSegment {
@@ -328,12 +335,29 @@ export interface RestackDraftValidation {
   readonly reason: string | null;
 }
 
+export function normalizeDisputeText(text: string): string {
+  return normalizeLineEndings(text).trim().replace(/\s+/g, " ");
+}
+
+function cloneManualBlock(b: RestackManualBlock): RestackManualBlock {
+  return {
+    shas: [...b.shas],
+    text: b.text,
+    ...(b.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
+    ...(b.needsReconciliation ? { needsReconciliation: true } : {}),
+    ...(b.disputedTexts && b.disputedTexts.length > 0
+      ? { disputedTexts: [...b.disputedTexts] }
+      : {}),
+    ...(b.hasEmptyDispute ? { hasEmptyDispute: true } : {}),
+  };
+}
+
 function blockDisputedTexts(block: RestackManualBlock): string[] {
   if (block.disputedTexts && block.disputedTexts.length > 0) {
     return [...block.disputedTexts];
   }
-  const trimmed = normalizeLineEndings(block.text).trim();
-  return trimmed.length > 0 ? [trimmed] : [];
+  const norm = normalizeDisputeText(block.text);
+  return norm.length > 0 ? [norm] : [];
 }
 
 export function pruneManualBlocks(
@@ -350,23 +374,25 @@ export function pruneManualBlocks(
     if (kept.length > 0) {
       const newlySplit = block.shas.length > 1 && kept.length < block.shas.length;
       const needsReconciliation = Boolean(block.needsReconciliation) || newlySplit;
-      const existingDisputed = block.needsReconciliation ? blockDisputedTexts(block) : [];
-      const currentTrimmed = normalizeLineEndings(block.text).trim();
-      const disputedTexts = needsReconciliation
-        ? Array.from(
-            new Set(
-              newlySplit && currentTrimmed.length > 0
-                ? [...existingDisputed, currentTrimmed]
-                : existingDisputed,
-            ),
-          )
-        : [];
+      const existingDisputed = block.disputedTexts
+        ? [...block.disputedTexts]
+        : block.needsReconciliation
+          ? blockDisputedTexts(block)
+          : [];
+      const currentNorm = normalizeDisputeText(block.text);
+      const disputedTexts =
+        newlySplit && currentNorm.length > 0
+          ? Array.from(new Set([...existingDisputed, currentNorm]))
+          : existingDisputed;
+      const hasEmptyDispute =
+        Boolean(block.hasEmptyDispute) || (newlySplit && currentNorm.length === 0);
       pruned.push({
         shas: kept,
         text: block.text,
         ...(block.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
         ...(needsReconciliation ? { needsReconciliation: true } : {}),
         ...(disputedTexts.length > 0 ? { disputedTexts } : {}),
+        ...(hasEmptyDispute ? { hasEmptyDispute: true } : {}),
       });
     }
   }
@@ -395,6 +421,7 @@ export function computeGroupMessageSegments(
   bySha: ReadonlyMap<string, GitCommitSummary>,
   commitEdits?: Readonly<Record<string, string>>,
   manualBlocks?: readonly RestackManualBlock[],
+  redactedCommitEdits?: Readonly<Record<string, boolean>>,
 ): RestackMessageSegment[] {
   const prunedBlocks = pruneManualBlocks(manualBlocks, commits);
   const blockBySha = new Map<string, RestackManualBlock>();
@@ -427,7 +454,7 @@ export function computeGroupMessageSegments(
     segments.push({
       shas: [sha],
       text: raw.trim(),
-      ...(meta?.message_redacted ? { hadRedactedPreview: true } : {}),
+      ...(meta?.message_redacted || redactedCommitEdits?.[sha] ? { hadRedactedPreview: true } : {}),
     });
   }
   return segments;
@@ -438,27 +465,34 @@ export function reconcileEditedGroupManualBlocks(
   nextMessage: string,
   bySha: ReadonlyMap<string, GitCommitSummary>,
   commitEdits?: Readonly<Record<string, string>>,
+  redactedCommitEdits?: Readonly<Record<string, boolean>>,
 ): RestackEditReconciliation {
   const normalizedNext = normalizeLineEndings(nextMessage);
   const nextTrimmed = normalizedNext.trim();
   const prevTrimmed = normalizeLineEndings(group.message).trim();
   if (nextTrimmed === prevTrimmed) {
     return {
-      manualBlocks: (group.manualBlocks ?? []).map((b) => ({
-        shas: [...b.shas],
-        text: b.text,
-        ...(b.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
-        ...(b.needsReconciliation ? { needsReconciliation: true } : {}),
-        ...(b.disputedTexts && b.disputedTexts.length > 0
-          ? { disputedTexts: [...b.disputedTexts] }
-          : {}),
-      })),
+      manualBlocks: (group.manualBlocks ?? []).map(cloneManualBlock),
+      clearedCommitEdits: [],
+    };
+  }
+  // Check the card's last rebuilt restore point before baseline/originals so undo preserves
+  // confirmed, cleared, and merged edits even when joined text matches the original commits.
+  if (group.restorePoint && nextTrimmed === group.restorePoint.trimmedMessage) {
+    return {
+      manualBlocks: group.restorePoint.manualBlocks.map(cloneManualBlock),
       clearedCommitEdits: [],
     };
   }
   // Check the user's single-commit edits baseline before original commit text so moving a
   // paragraph or trailer between adjacent commits does not revert on undo.
-  const baselineSegments = computeGroupMessageSegments(group.commits, bySha, commitEdits, []);
+  const baselineSegments = computeGroupMessageSegments(
+    group.commits,
+    bySha,
+    commitEdits,
+    [],
+    redactedCommitEdits,
+  );
   const activeBaseline = baselineSegments.filter((s) => s.text.length > 0);
   if (
     activeBaseline.length === group.commits.length &&
@@ -482,29 +516,36 @@ export function reconcileEditedGroupManualBlocks(
     }
   }
   const groupHadRedacted = Boolean(group.hadRedactedPreview);
-  const survivingDisputedSet = new Set<string>();
-  if (group.needsReconciliation) {
-    for (const b of group.manualBlocks ?? []) {
-      if (!b.needsReconciliation) {
-        continue;
-      }
-      for (const disputed of blockDisputedTexts(b)) {
-        if (disputed.length > 0 && normalizedNext.includes(disputed)) {
-          survivingDisputedSet.add(disputed);
-        }
+  const allDisputedSet = new Set<string>();
+  let hasEmptyDispute = false;
+  for (const b of group.manualBlocks ?? []) {
+    if (b.hasEmptyDispute) {
+      hasEmptyDispute = true;
+    }
+    const list =
+      b.disputedTexts && b.disputedTexts.length > 0
+        ? b.disputedTexts
+        : b.needsReconciliation
+          ? blockDisputedTexts(b)
+          : [];
+    for (const disputed of list) {
+      if (disputed.length > 0) {
+        allDisputedSet.add(disputed);
       }
     }
   }
-  const survivingDisputed = [...survivingDisputedSet];
+  const allDisputed = [...allDisputedSet];
+  const nextDisputeNorm = normalizeDisputeText(normalizedNext);
+  const stillDisputed = hasEmptyDispute || allDisputed.some((d) => nextDisputeNorm.includes(d));
   return {
     manualBlocks: [
       {
         shas: [...group.commits],
         text: normalizedNext,
         ...(groupHadRedacted ? { hadRedactedPreview: true } : {}),
-        ...(survivingDisputed.length > 0
-          ? { needsReconciliation: true, disputedTexts: survivingDisputed }
-          : {}),
+        ...(stillDisputed ? { needsReconciliation: true } : {}),
+        ...(allDisputed.length > 0 ? { disputedTexts: allDisputed } : {}),
+        ...(hasEmptyDispute ? { hasEmptyDispute: true } : {}),
       },
     ],
     clearedCommitEdits: [],
@@ -516,6 +557,7 @@ export function buildAutoGroupState(
   bySha: ReadonlyMap<string, GitCommitSummary>,
   commitEdits?: Readonly<Record<string, string>>,
   manualBlocks?: readonly RestackManualBlock[],
+  redactedCommitEdits?: Readonly<Record<string, boolean>>,
 ): Pick<
   RestackDraftGroup,
   | "message"
@@ -524,32 +566,52 @@ export function buildAutoGroupState(
   | "manualBlocks"
   | "userEdited"
   | "needsReconciliation"
+  | "restorePoint"
 > {
   const prunedBlocks = pruneManualBlocks(manualBlocks, commits);
   if (commits.length === 1 && prunedBlocks.length === 0) {
     const sha = commits[0]!;
     const meta = bySha.get(sha);
     const editedMsg = commitEdits?.[sha];
+    const message = editedMsg !== undefined ? editedMsg : (meta?.message ?? meta?.subject ?? "");
     return {
-      message: editedMsg !== undefined ? editedMsg : (meta?.message ?? meta?.subject ?? ""),
+      message,
       originalSha: editedMsg !== undefined ? undefined : sha,
-      hadRedactedPreview: Boolean(meta?.message_redacted),
+      hadRedactedPreview: Boolean(meta?.message_redacted || redactedCommitEdits?.[sha]),
       manualBlocks: [],
       userEdited: false,
       needsReconciliation: false,
+      restorePoint: {
+        trimmedMessage: normalizeLineEndings(message).trim(),
+        manualBlocks: [],
+      },
     };
   }
-  const segments = computeGroupMessageSegments(commits, bySha, commitEdits, prunedBlocks);
-  const parts = segments.map((s) => s.text).filter((t) => t.length > 0);
+  const segments = computeGroupMessageSegments(
+    commits,
+    bySha,
+    commitEdits,
+    prunedBlocks,
+    redactedCommitEdits,
+  );
+  const message = segments
+    .map((s) => s.text)
+    .filter((t) => t.length > 0)
+    .join("\n\n");
   return {
-    message: parts.join("\n\n"),
+    message,
     originalSha: undefined,
     hadRedactedPreview:
-      commits.some((sha) => Boolean(bySha.get(sha)?.message_redacted)) ||
-      prunedBlocks.some((b) => Boolean(b.hadRedactedPreview)),
+      commits.some((sha) =>
+        Boolean(bySha.get(sha)?.message_redacted || redactedCommitEdits?.[sha]),
+      ) || prunedBlocks.some((b) => Boolean(b.hadRedactedPreview)),
     manualBlocks: prunedBlocks,
     userEdited: prunedBlocks.length > 0,
     needsReconciliation: prunedBlocks.some((b) => Boolean(b.needsReconciliation)),
+    restorePoint: {
+      trimmedMessage: normalizeLineEndings(message).trim(),
+      manualBlocks: prunedBlocks.map(cloneManualBlock),
+    },
   };
 }
 

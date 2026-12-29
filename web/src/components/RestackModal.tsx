@@ -11,6 +11,7 @@ import {
   MAX_RESTACK_JSON_PAYLOAD_BYTES,
   buildAutoGroupState,
   isUntouchedSingleCommitGroup,
+  normalizeDisputeText,
   normalizeLineEndings,
   originalCommitText,
   pruneManualBlocks,
@@ -56,6 +57,7 @@ export function RestackModal(props: RestackModalProps) {
   const [listing, setListing] = createSignal<GitListCommitsResult | null>(null);
   const [groups, setGroups] = createSignal<RestackDraftGroup[]>([]);
   const [commitEdits, setCommitEdits] = createSignal<Record<string, string>>({});
+  const [redactedCommitEdits, setRedactedCommitEdits] = createSignal<Record<string, true>>({});
   const [loading, setLoading] = createSignal(false);
   const [submitting, setSubmitting] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
@@ -89,6 +91,7 @@ export function RestackModal(props: RestackModalProps) {
           setBaseRef(effectiveBaseRef);
         }
         setCommitEdits({});
+        setRedactedCommitEdits({});
         setGroups(buildOnePerCommit(res.commits));
       })
       .catch((err: unknown) => {
@@ -97,6 +100,7 @@ export function RestackModal(props: RestackModalProps) {
         }
         setListing(null);
         setCommitEdits({});
+        setRedactedCommitEdits({});
         setGroups([]);
         setError(err instanceof Error && err.message ? err.message : "Could not list commits.");
       })
@@ -128,6 +132,7 @@ export function RestackModal(props: RestackModalProps) {
           setSubmitting(false);
           setListing(null);
           setCommitEdits({});
+          setRedactedCommitEdits({});
           setGroups([]);
           setReceipt(null);
           setError(null);
@@ -279,7 +284,7 @@ export function RestackModal(props: RestackModalProps) {
       const meta = bySha.get(sha);
       if (
         target.needsReconciliation &&
-        normalizeLineEndings(message).trim() === normalizeLineEndings(target.message).trim()
+        normalizeDisputeText(message) === normalizeDisputeText(target.message)
       ) {
         setGroups((prev) =>
           prev.map((g, idx) =>
@@ -300,27 +305,7 @@ export function RestackModal(props: RestackModalProps) {
           delete next[sha];
           return next;
         });
-        setGroups((prev) =>
-          prev.map((g, idx) =>
-            idx === groupIndex
-              ? {
-                  ...g,
-                  message,
-                  originalSha: sha,
-                  hadRedactedPreview: Boolean(meta.message_redacted),
-                  manualBlocks: [],
-                  userEdited: false,
-                  needsReconciliation: false,
-                }
-              : g,
-          ),
-        );
-        return;
-      }
-      const keepsRedactedMarker =
-        Boolean(target.hadRedactedPreview) && message.includes("[REDACTED]");
-      if (keepsRedactedMarker) {
-        setCommitEdits((prev) => {
+        setRedactedCommitEdits((prev) => {
           if (prev[sha] === undefined) {
             return prev;
           }
@@ -334,18 +319,28 @@ export function RestackModal(props: RestackModalProps) {
               ? {
                   ...g,
                   message,
-                  originalSha: undefined,
-                  hadRedactedPreview: true,
-                  manualBlocks: [{ shas: [sha], text: message, hadRedactedPreview: true }],
-                  userEdited: true,
+                  originalSha: sha,
+                  hadRedactedPreview: Boolean(meta.message_redacted),
+                  manualBlocks: [],
+                  userEdited: false,
                   needsReconciliation: false,
+                  restorePoint: {
+                    trimmedMessage: normalizeLineEndings(message).trim(),
+                    manualBlocks: [],
+                  },
                 }
               : g,
           ),
         );
         return;
       }
+      const hadRedacted = Boolean(
+        target.hadRedactedPreview || meta?.message_redacted || redactedCommitEdits()[sha],
+      );
       setCommitEdits((prev) => ({ ...prev, [sha]: message }));
+      if (hadRedacted) {
+        setRedactedCommitEdits((prev) => ({ ...prev, [sha]: true }));
+      }
       setGroups((prev) =>
         prev.map((g, idx) =>
           idx === groupIndex
@@ -353,10 +348,14 @@ export function RestackModal(props: RestackModalProps) {
                 ...g,
                 message,
                 originalSha: undefined,
-                hadRedactedPreview: Boolean(meta?.message_redacted),
+                hadRedactedPreview: hadRedacted,
                 manualBlocks: [],
                 userEdited: false,
                 needsReconciliation: false,
+                restorePoint: {
+                  trimmedMessage: normalizeLineEndings(message).trim(),
+                  manualBlocks: [],
+                },
               }
             : g,
         ),
@@ -368,7 +367,9 @@ export function RestackModal(props: RestackModalProps) {
       message,
       bySha,
       commitEdits(),
+      redactedCommitEdits(),
     );
+    let nextRedactedEdits = redactedCommitEdits();
     if (clearedCommitEdits.length > 0) {
       setCommitEdits((prev) => {
         const next = { ...prev };
@@ -377,6 +378,18 @@ export function RestackModal(props: RestackModalProps) {
         }
         return next;
       });
+      const updatedRedacted = { ...nextRedactedEdits };
+      let changedRedacted = false;
+      for (const sha of clearedCommitEdits) {
+        if (updatedRedacted[sha] !== undefined) {
+          delete updatedRedacted[sha];
+          changedRedacted = true;
+        }
+      }
+      if (changedRedacted) {
+        nextRedactedEdits = updatedRedacted;
+        setRedactedCommitEdits(updatedRedacted);
+      }
     }
     setGroups((prev) =>
       prev.map((g, idx) =>
@@ -385,6 +398,18 @@ export function RestackModal(props: RestackModalProps) {
               ...g,
               message,
               originalSha: undefined,
+              ...(clearedCommitEdits.length > 0
+                ? {
+                    hadRedactedPreview:
+                      g.commits.some((sha) =>
+                        Boolean(bySha.get(sha)?.message_redacted || nextRedactedEdits[sha]),
+                      ) || manualBlocks.some((b) => Boolean(b.hadRedactedPreview)),
+                    restorePoint: {
+                      trimmedMessage: normalizeLineEndings(message).trim(),
+                      manualBlocks: [],
+                    },
+                  }
+                : {}),
               manualBlocks,
               userEdited: manualBlocks.length > 0,
               needsReconciliation: manualBlocks.some((b) => Boolean(b.needsReconciliation)),
@@ -395,20 +420,61 @@ export function RestackModal(props: RestackModalProps) {
   };
 
   const confirmGroupMessage = (groupIndex: number): void => {
+    const target = untrack(groups)[groupIndex];
+    if (!target) {
+      return;
+    }
+    if (target.commits.length === 1) {
+      const sha = target.commits[0]!;
+      const hadRedacted = Boolean(
+        target.hadRedactedPreview ||
+        commitsBySha().get(sha)?.message_redacted ||
+        redactedCommitEdits()[sha],
+      );
+      setCommitEdits((prev) => ({ ...prev, [sha]: target.message }));
+      if (hadRedacted) {
+        setRedactedCommitEdits((prev) => ({ ...prev, [sha]: true }));
+      }
+      setGroups((prev) =>
+        prev.map((g, idx) =>
+          idx === groupIndex
+            ? {
+                ...g,
+                originalSha: undefined,
+                hadRedactedPreview: hadRedacted,
+                manualBlocks: [],
+                userEdited: false,
+                needsReconciliation: false,
+                restorePoint: {
+                  trimmedMessage: normalizeLineEndings(g.message).trim(),
+                  manualBlocks: [],
+                },
+              }
+            : g,
+        ),
+      );
+      return;
+    }
     setGroups((prev) =>
-      prev.map((g, idx) =>
-        idx === groupIndex
-          ? {
-              ...g,
-              manualBlocks: (g.manualBlocks ?? []).map((b) => ({
-                shas: b.shas,
-                text: b.text,
-                ...(b.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
-              })),
-              needsReconciliation: false,
-            }
-          : g,
-      ),
+      prev.map((g, idx) => {
+        if (idx !== groupIndex) {
+          return g;
+        }
+        const cleanBlocks = (g.manualBlocks ?? []).map((b) => ({
+          shas: [...b.shas],
+          text: b.text,
+          ...(b.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
+        }));
+        return {
+          ...g,
+          manualBlocks: cleanBlocks,
+          needsReconciliation: false,
+          restorePoint: {
+            trimmedMessage: normalizeLineEndings(g.message).trim(),
+            manualBlocks: cleanBlocks,
+          },
+        };
+      }),
     );
   };
 
@@ -419,7 +485,13 @@ export function RestackModal(props: RestackModalProps) {
       return;
     }
     const blocks = currentGroups.flatMap((g) => g.manualBlocks ?? []);
-    const auto = buildAutoGroupState(shas, commitsBySha(), commitEdits(), blocks);
+    const auto = buildAutoGroupState(
+      shas,
+      commitsBySha(),
+      commitEdits(),
+      blocks,
+      redactedCommitEdits(),
+    );
     setGroups([
       {
         id: `grp_squash_${Date.now()}`,
@@ -435,6 +507,7 @@ export function RestackModal(props: RestackModalProps) {
     }
     const bySha = commitsBySha();
     const edits = commitEdits();
+    const redEdits = redactedCommitEdits();
     setGroups((prev) => {
       const target = prev[groupIndex - 1];
       const current = prev[groupIndex];
@@ -443,7 +516,7 @@ export function RestackModal(props: RestackModalProps) {
       }
       const mergedCommits = [...target.commits, ...current.commits];
       const mergedBlocks = [...(target.manualBlocks ?? []), ...(current.manualBlocks ?? [])];
-      const auto = buildAutoGroupState(mergedCommits, bySha, edits, mergedBlocks);
+      const auto = buildAutoGroupState(mergedCommits, bySha, edits, mergedBlocks, redEdits);
       const next = [...prev];
       next[groupIndex - 1] = {
         id: target.id,
@@ -458,6 +531,7 @@ export function RestackModal(props: RestackModalProps) {
   const splitCommitOut = (groupIndex: number, commitIndex: number): void => {
     const bySha = commitsBySha();
     const edits = commitEdits();
+    const redEdits = redactedCommitEdits();
     setGroups((prev) => {
       const grp = prev[groupIndex];
       if (!grp || grp.commits.length <= 1) {
@@ -469,11 +543,11 @@ export function RestackModal(props: RestackModalProps) {
       }
       const remaining = grp.commits.filter((_, i) => i !== commitIndex);
       const remBlocks = pruneManualBlocks(grp.manualBlocks, remaining);
-      const remAuto = buildAutoGroupState(remaining, bySha, edits, remBlocks);
+      const remAuto = buildAutoGroupState(remaining, bySha, edits, remBlocks, redEdits);
       const splitBlocks = (grp.manualBlocks ?? []).filter(
         (b) => b.shas.length === 1 && b.shas[0] === sha,
       );
-      const splitAuto = buildAutoGroupState([sha], bySha, edits, splitBlocks);
+      const splitAuto = buildAutoGroupState([sha], bySha, edits, splitBlocks, redEdits);
       const splitMessage =
         splitAuto.message === "" &&
         edits[sha] === undefined &&
@@ -500,6 +574,7 @@ export function RestackModal(props: RestackModalProps) {
   const moveCommit = (groupIndex: number, commitIndex: number, delta: -1 | 1): void => {
     const bySha = commitsBySha();
     const edits = commitEdits();
+    const redEdits = redactedCommitEdits();
     setGroups((prev) => {
       const grp = prev[groupIndex];
       if (!grp) {
@@ -515,7 +590,7 @@ export function RestackModal(props: RestackModalProps) {
         const swap = reordered[targetCommitIdx]!;
         reordered[targetCommitIdx] = sha;
         reordered[commitIndex] = swap;
-        const auto = buildAutoGroupState(reordered, bySha, edits, grp.manualBlocks);
+        const auto = buildAutoGroupState(reordered, bySha, edits, grp.manualBlocks, redEdits);
         return prev.map((g, i) =>
           i === groupIndex
             ? {
@@ -544,7 +619,7 @@ export function RestackModal(props: RestackModalProps) {
           : [...movedBlocks, ...(dest.manualBlocks ?? [])];
       const next = prev.map((g, i) => {
         if (i === groupIndex) {
-          const srcAuto = buildAutoGroupState(srcCommits, bySha, edits, srcBlocks);
+          const srcAuto = buildAutoGroupState(srcCommits, bySha, edits, srcBlocks, redEdits);
           return {
             id: g.id,
             commits: srcCommits,
@@ -552,7 +627,7 @@ export function RestackModal(props: RestackModalProps) {
           };
         }
         if (i === destGroupIdx) {
-          const destAuto = buildAutoGroupState(destCommits, bySha, edits, destBlocks);
+          const destAuto = buildAutoGroupState(destCommits, bySha, edits, destBlocks, redEdits);
           return {
             id: g.id,
             commits: destCommits,
@@ -781,6 +856,7 @@ export function RestackModal(props: RestackModalProps) {
                         disabled={draftControlsDisabled()}
                         onClick={() => {
                           setCommitEdits({});
+                          setRedactedCommitEdits({});
                           setGroups(buildOnePerCommit(res().commits));
                         }}
                       >
