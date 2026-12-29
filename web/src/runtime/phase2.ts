@@ -840,7 +840,6 @@ function reconcileAgainstSegments(
   groupHadRedacted: boolean,
   bySha: ReadonlyMap<string, GitCommitSummary>,
   commitEdits?: Readonly<Record<string, string>>,
-  allowInteriorSplit = true,
 ): RestackEditReconciliation {
   let lo = 0;
   let hi = active.length - 1;
@@ -904,9 +903,6 @@ function reconcileAgainstSegments(
       lo += 1;
       continue;
     }
-    if (!allowInteriorSplit) {
-      break;
-    }
     const boundary = findUnambiguousInteriorBoundary(after, nextNeedle);
     if (boundary === "ambiguous") {
       break;
@@ -926,13 +922,27 @@ function reconcileAgainstSegments(
         break;
       }
       if (lo + 1 < hi) {
-        const afterNext = active[lo + 2]!.text;
-        const afterNextFirst = firstLineOf(afterNext);
-        if (
-          afterNext.length > 0 &&
-          countSegmentOccurrences(remAfter, afterNext) === 0 &&
-          countSegmentOccurrences(remAfter, afterNextFirst) === 0
-        ) {
+        const tailAfterNext = remAfter.slice(nextNeedle.length);
+        let missingLater = false;
+        for (let k = lo + 2; k <= hi; k += 1) {
+          const laterText = active[k]!.text;
+          if (laterText.length === 0) {
+            continue;
+          }
+          const laterFirst = firstLineOf(laterText);
+          const hasText =
+            countSegmentOccurrences(tailAfterNext, laterText) >=
+            activeOccurrenceCount(active, lo + 2, hi, laterText);
+          const hasFirst =
+            laterFirst.length > 0 &&
+            countSegmentOccurrences(tailAfterNext, laterFirst) >=
+              activeFirstLineCount(active, lo + 2, hi, laterFirst);
+          if (!hasText && !hasFirst) {
+            missingLater = true;
+            break;
+          }
+        }
+        if (missingLater) {
           break;
         }
       }
@@ -1091,19 +1101,19 @@ export function reconcileEditedGroupManualBlocks(
     return reconcileAgainstSegments(active, normalizedNext, groupHadRedacted, bySha, commitEdits);
   }
   if (active.length === 1 && active[0]!.shas.length > 1) {
-    // Recover individual commit boundaries if an earlier edit collapsed the group and the user
-    // restored unchanged leading/trailing commit messages (e.g. via Undo).
+    // Only un-collapse a multi-commit manual block when the user restores the full baseline
+    // (commitEdits + originals) verbatim; partial matches cannot prove leftover text excludes
+    // the matched commit.
     const baselineSegments = computeGroupMessageSegments(group.commits, bySha, commitEdits, []);
     const activeBaseline = baselineSegments.filter((s) => s.text.length > 0);
-    if (activeBaseline.length > 1) {
-      return reconcileAgainstSegments(
-        activeBaseline,
-        normalizedNext,
-        groupHadRedacted,
-        bySha,
-        commitEdits,
-        false,
-      );
+    if (
+      activeBaseline.length === group.commits.length &&
+      normalizedNext.trim() === activeBaseline.map((s) => s.text).join("\n\n")
+    ) {
+      return {
+        manualBlocks: [],
+        clearedCommitEdits: [],
+      };
     }
   }
   const preservesDisputedText = Boolean(
