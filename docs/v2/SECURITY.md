@@ -87,7 +87,7 @@ OAP enforces an explicit, non-downgradable `TrustMode` on every workspace and th
 
 ## 4. Post-Quantum Remote Pairing (`oap-pair` + `pair-core`)
 
-`crates/oap-pair` links `pair-core` directly in-process over `iroh` (`1.7.0`, `tls-ring-ml-kem`) with six cryptographic and authorization invariants (invariants 1 through 5 shipped in `crates/oap-pair`; invariant 6 is planned for Stage 3 in `#153`):
+In Stage 3 (`#153`), `crates/oap-pair` will link `pair-core` directly in-process over `iroh` (`1.7.0`, `tls-ring-ml-kem`) with six cryptographic and authorization invariants. None of these invariants is active in Stage 1 builds because `crates/oap-pair` is excluded from the workspace until Stage 3 (`oap pair status --json` reports `deferred_stage3`). Today, `crates/oap-pair` provides a `pair-core` state and policy facade covering the identity, invite, SAS, scope, and policy parts of invariants 1 through 5; `iroh` transport wiring, active-stream revocation teardown, and invariant 6 are Stage 3 work (`#153`):
 
 1. **Strict `X25519MLKEM768` only (zero classical downgrade):**
    - Both client and server TLS configurations use `pair_core::pq::strict_pq_provider()` (`noq::crypto::rustls::X25519MLKEM768`) and assert strict compliance at startup via `verify_strict_pq_provider()`.
