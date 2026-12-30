@@ -1,7 +1,7 @@
 # OAP v2 Architecture
 
 - **Status:** Normative architecture specification for OAP v2 (Rust + Solid 2.0)
-- **Related specs:** [PROTOCOL.md](PROTOCOL.md), [SECURITY.md](SECURITY.md)
+- **Related specs:** [VISION.md](VISION.md), [ROADMAP.md](ROADMAP.md), [PROTOCOL.md](PROTOCOL.md), [SECURITY.md](SECURITY.md)
 
 Open Agent Platform v2 (`oap`) is a local-first, event-sourced Rust workspace paired with a zero-framework Solid 2.0 coding cockpit and an optional thin Tauri 2 desktop & mobile shell (`macOS`, `Windows`, `Linux`, `iOS`, `Android`). It unifies interactive coding sessions, multi-worktree execution, BYO CLI/ACP harnesses, interactive terminals, and (in Stage 3) post-quantum remote pairing under a single clean model: **`Project → Workspace → Thread → Turn`**.
 
@@ -203,7 +203,7 @@ Owns every core value type, state machine, and decision rule with zero I/O:
 - **Strict LF-only (`0x0A`) JSONL framing:** All stdio NDJSON adapters read frames using byte-level `read_until(b'\n')` (never Unicode line splitters), preserving literal UTF-8 `U+2028` and `U+2029` inside strings without splitting JSON frames.
 - **Adapters shipped in Phase 1:**
   1. `MockHarness`: deterministic scripted turns, streaming deltas, approval prompts, and failure/limit injection for zero-network tests.
-  2. `claude`: `--bare -p --input-format stream-json --output-format stream-json --verbose --strict-mcp-config`, always passing an explicit `--permission-mode` on host-direct runs (never letting `--permission-prompts none` silently escalate to `bypassPermissions`).
+  2. `claude`: `-p --input-format stream-json --output-format stream-json --verbose`, adding `--bare --strict-mcp-config` strictly under `VaultSandbox` (while `NativeLocal` preserves stock user CLI configs once trusted by SHA-256 digest via `workspace.grant_trust`), and always passing an explicit `--permission-mode` on host-direct runs (never letting `--permission-prompts none` silently escalate to `bypassPermissions`).
   3. `codex`: persistent `codex app-server --listen stdio://` — parser dispatches on `id`/`method` and **tolerates missing `"jsonrpc": "2.0"` envelope fields**, mapping `thread/{start,resume,fork,revert}`, `turn/{start,steer,interrupt}`, and `item/*/requestApproval` mediation.
   4. `pi`: `pi --mode rpc` over strict LF-only JSONL (`prompt`, `steer`, `follow_up`, `abort`, settling on `agent_settled` with `agent_end` fallback).
   5. `acp`: strict JSON-RPC 2.0 over stdio keeping stdin open (`opencode acp`, `agy acp --process-per-session`, `copilot --acp`, `freehand acp`) with real workspace `cwd`, capability-checked `session/load` resume, `_meta.steering`, and explicit `session/request_permission` mediation.
@@ -235,8 +235,16 @@ Single binary exposing human-friendly and `--json` scriptable subcommands (see *
 
 - `oap up [path]` — zero-config daily driver: registers directory + `local_dir` workspace, launches `oap-server` on loopback (`127.0.0.1`), and opens the Solid 2.0 cockpit.
 - `oap server` — runs the HTTP/WS daemon (enforcing mandatory `--token` bearer auth on non-loopback binds).
+- `oap tui` — frozen Ratatui terminal client connected to a running `oap server`.
+- `oap export` — exports a thread's durable transcript and turns as redacted Markdown or JSON.
 - `oap pair` — reports `deferred_stage3` status in Stage 1 and rejects `invite`, `peers`, and `revoke` until `oap-pair` re-enters the workspace in Stage 3.
 - `oap doctor` — checks Git, SQLite WAL/FTS5, installed agent CLIs, and `.mcp.json` workspace hygiene (`pq_pairing` is reported as `skipped_deferred_stage3` with `ok: null`, excluded from aggregate health) (`--json`).
+- `oap inspect` — inspects discovered `AGENTS.md` guidance, `SKILL.md` index, and `.mcp.json` policy.
+- `oap find` — searches durable FTS5 session memory with structured filters.
+- `oap restack` — reorganizes a linear commit range with host-verified byte-equal tree equality.
+- `oap import` — imports a foreign CLI JSONL session rollout as a secret-scrubbed thread record.
+- `oap db` — database maintenance commands (epoch rotation after backup restore).
+- Planned in Stage 1 (`#148`): `oap paths --json` exposing config/data/state/cache directories and strict read-only user config tolerance.
 
 ### 2.10 `web/` — Solid 2.0 + Vite 8 Cockpit
 
@@ -265,17 +273,18 @@ Legacy OAP v1 maintained two parallel execution aggregates (`runs` and `craft_se
 
 Every interactive coding session, background chore, `Task` subagent (`parent_thread_id`), and benchmark replay is a **`Thread`** inside a **`Workspace`** inside a **`Project`**, differing only by orthogonal value properties (`PriorityClass`, `TrustMode`, `WorkspaceKind`, `HarnessKind`).
 
-| Layer | Stage 1 — Full T3 Replacement (Wave 3) | Stage 2 — Research-Backed Native Harness & Gateway | Stage 3 — Beat Pi Roam (Fleet, Browser, PQ Pair & Push) | Stage 4 — Orbs & Enterprise Cloud |
+| Layer | Stage 1 — Full T3 Replacement (Waves 3–4, `#147`, `#148`, `#113`) | Stage 2 — Durable Native Harness & Open Models (`#149`, `#150`) | Stage 3 — Suspendable Work, Collaboration & PQ Relay (`#151`, `#152`, `#153`) | Stage 4 — Scale, Orbs & Enterprise Cloud (`#154`, `#108`, `#98`) |
 | --- | --- | --- | --- | --- |
-| **Domain & Store** | `Project → Workspace → Thread → Turn`, atomic `EventSink`, `context_edits`, `command_receipts`, persisted `(harness_id, native_session_id)`, digest-keyed trust grants, 13-state triage | Durable `tool_intent` (`Safe`/`Unsafe`), `restartLimit = 5`, `"outcome uncertain"` state, cache usage accounting | Separate bot identity, execution attempt & workspace lease lifetimes; `Pause Pi` quarantine | Persist `PriorityClass` (`Craft > Chore`), Team Spaces, `CallerContext` RBAC, scoped replay cursors, SIEM audit |
-| **WorkspaceRuntime** | `LocalDir`, `GitWorktree`, hidden checkpoint refs, `--diff-merges=remerge` turn diffs, commit/PR, fork/revert | Optional `Restack` & `session.import` (attach-by-CLI-ID) wired in Wave 4 | Isolated shared browser takeover (fresh per-workspace profile, default-deny egress); cloud/Orb/Gantry architecture open | Remote `WorkspaceRuntime`, `ContainerSandbox`, `CloudOrb` (see *Context Boundaries and Surface Policy*) |
-| **Harness** | `MockHarness` + stock BYO (`claude`, `codex`, `pi`, `acp`: `opencode`, `agy`, `copilot`) + custom ACP descriptors; `native/` quarantined out of defaults | Pure-Rust research-backed native harness (single loop + thin `ModelConfig`, zero `frontier`/`assisted` split), BYO keys + OpenRouter (fail-closed ZDR) | Lean named persistent bots + schedules, opt-in local CPU voice later; no unconfirmed JS plugins | Role routing, clean-room `oap bench`, checked cross-family automation |
-| **Transport & Clients** | Axum HTTP/WS (`HttpOnly` cookie auth, scoped fan-out), embedded `web/` + shell-only PWA, unified Tauri 2 desktop (`macOS`/`Windows`/`Linux`) + mobile (`iOS`/`Android`, phones/tablets/foldables/iPhone Duo), Tailscale/LAN | `Cmd+K` `session.find`, `session.read`, `guidance.inspect` (Wave 4); `oap-tui` frozen | In-process `oap-pair` PQ QUIC (`X25519MLKEM768`, `pair-core` published/vendored) + native APNs/FCM push | Outbound-only zero-port `oap worker` fleets, hosted Orbs / single-tenant VPC cells |
+| **Domain & Store** | `Project → Workspace → Thread → Turn`, atomic `EventSink`, `context_edits`, `command_receipts`, persisted `(harness_id, native_session_id)`, digest-keyed trust grants, 13-state triage, planned `"Saved for later"` shelf (`#147`) | Durable `replay: "safe" \| "unsafe"` (default `"unsafe"`), `restartLimit = 5`, `"outcome uncertain"` state, task `memo`, `fork: "asOf"` docs (`#149`), cache usage accounting | Suspendable parked tasks + buffered signals, foreground/background task tree, separate bot/attempt/lease lifetimes, desired-vs-observed metadata (`#151`), anchored review drafts (`#152`) | Persist `PriorityClass` (`Craft > Chore`), conditional per-key SQLite group commit (`#154`), Team Spaces, `CallerContext` RBAC, scoped replay cursors, SIEM audit |
+| **WorkspaceRuntime** | `LocalDir`, `GitWorktree`, hidden checkpoint refs, `--diff-merges=remerge` turn diffs, commit/PR, fork/revert | Optional `Restack` & `session.import` (attach-by-CLI-ID) wired in Wave 4 | Isolated shared browser takeover (fresh per-workspace profile, default-deny egress, `Pause` quarantine) (`#153`); progressive patch loading (`#152`); cloud/Orb/Gantry architecture open | Remote `WorkspaceRuntime`, `ContainerSandbox`, `CloudOrb` (see *Context Boundaries and Surface Policy*) |
+| **Harness** | `MockHarness` + stock BYO (`claude`, `codex`, `pi`, `acp`: `opencode`, `agy`, `copilot`) + custom ACP descriptors (open-weight models via Pi/OpenCode/ACP); `native/` quarantined out of defaults | Pure-Rust native harness with open-weight models, BYO keys + OpenRouter (fail-closed ZDR), background compaction, live `/handoff`, lazy Code Mode discovery (`#150`) | Bounded `replies`-by-default agent-to-agent inboxes (`#151`), lean named persistent bots + schedules, optional strict-CSP HTML widgets (`#153`); no unconfirmed JS plugins | Role routing (empirical classifier `#98`), clean-room `oap bench`, checked cross-family automation |
+| **Transport & Clients** | Axum HTTP/WS (`HttpOnly` cookie auth, `?token=` rejected `401`, scoped fan-out), embedded `web/` + shell-only PWA, Tauri 2 desktop & mobile (`apps/desktop`), Tailscale/LAN, `oap paths --json` (`#148`) | `Cmd+K` `session.find`, `session.read`, `guidance.inspect` (Wave 4); bounded agent history `search`/`read` (`#150`); `oap-tui` frozen | In-process `oap-pair` PQ QUIC (`X25519MLKEM768`, Rules 1 & 2, GET-safe invites) + native APNs/FCM push (`#153`) | Outbound-only zero-port `oap worker` fleets, enterprise governance (`#108`; VM/isolation topology undecided) |
 
 Because every Phase 2 and Phase 3 capability implements existing Phase 1 traits (`WorkspaceRuntime`, `Harness`, `HarnessSession`, `EventSink`, `DomainEvent`) and flows over the single `PROTOCOL.md` WebSocket/QUIC contract, later phases add depth without schema rewrites or duplicate state models.
 
 ### Context Boundaries and Surface Policy
 
+- **Naming and concept clarity:** OAP means the platform, daemon, CLI, and cockpit (never an individual agent). Use one name per concept (`Project`, `Workspace`, `Thread`, `Turn`, `Harness`) with zero legacy route aliases. See [VISION.md](VISION.md).
 - **Handoffs and Passdown:** OAP owns live session-compaction and `/handoff` prompts for session-to-session and cross-provider transfers. OAP consumes **Passdown** for durable, code-pinned repository lessons and maps.
-- **Stage 3 and Stage 4 cloud-agent and Orb VM architecture:** The cloud-agent and Orb VM execution design, including whether and how it integrates with **Gantry**, is explicitly open and undecided. Do not commit to `oap.runner.v2` or build a second hypervisor yet.
+- **Stage 3 and Stage 4 cloud-agent and Orb VM architecture:** The cloud-agent and Orb VM execution design, including VM/isolation topology and whether or how it integrates with **Gantry**, is explicitly open and undecided. Do not commit to `oap.runner.v2` or build a second hypervisor yet.
 - **CLI-first surfaces and inspectable state:** Surfaces stay CLI-first (`--json`, bounded output, clear exit codes, and MCP strictly optional). Persist inspectable files and receipts (diffs, hidden-ref checkpoints, command receipts, scrubbed transcripts, and audit logs) rather than elaborate model scaffolding.

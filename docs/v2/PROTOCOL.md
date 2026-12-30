@@ -55,7 +55,8 @@ Upgrades to a bidirectional JSON WebSocket carrying `ClientFrame` (client → se
   - Non-loopback binds: **authentication is mandatory**; server refuses to bind non-loopback without configured auth, and `GET /ws` rejects unauthenticated upgrades with HTTP `401 Unauthorized`.
   - Accepted credential transport:
     1. `Authorization: Bearer <token>` HTTP upgrade header (preferred for native/CLI/desktop clients).
-    2. `?token=<token>` query parameter (for browser `WebSocket` APIs where custom upgrade headers are unavailable; server MUST NOT log query strings).
+    2. `oap_session` cookie (`HttpOnly; SameSite=Strict`, adding `Secure` on HTTPS), issued by exchanging a bearer token at `POST /api/v1/auth/exchange` (with `GET /api/v1/auth/status` and `POST /api/v1/auth/logout` alongside it).
+  - Query-string rejection: `GET /ws?token=<token>` is **unconditionally rejected with HTTP `401 Unauthorized`**, even when server auth is unset, so credentials never appear in URLs or logs (see [SECURITY.md](SECURITY.md) Section 3.2).
   - Over in-process `pair-transport` QUIC streams (`oap-pair`), the peer's authenticated Ed25519 `EndpointId` and active `PeerGrant` scope (`oap_viewer` | `oap_operator` | `oap_worker`) authorize the stream directly; `oap_viewer` sessions are restricted to read-only RPCs and `subscribe`/`unsubscribe`/`ping`.
 - **Handshake invariant:** Immediately after accepting the WebSocket upgrade, the server MUST send a `ServerFrame::connected` frame before any `snapshot`, `event`, or `rpc_result`. Clients MUST NOT mark the transport live until `connected` arrives.
 - **Heartbeat:** Clients send `ping` frames and enforce a `45_000 ms` stall watchdog reset on **any** incoming frame. The server responds immediately with `pong` and emits server-initiated WebSocket Ping control frames every `15_000 ms`.

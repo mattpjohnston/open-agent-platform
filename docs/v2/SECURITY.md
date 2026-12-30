@@ -1,7 +1,7 @@
 # OAP v2 Security and Threat Model
 
 - **Status:** Normative threat model and failure boundaries for OAP v2
-- **Related specs:** [ARCHITECTURE.md](ARCHITECTURE.md), [PROTOCOL.md](PROTOCOL.md)
+- **Related specs:** [VISION.md](VISION.md), [ROADMAP.md](ROADMAP.md), [ARCHITECTURE.md](ARCHITECTURE.md), [PROTOCOL.md](PROTOCOL.md)
 
 Open Agent Platform v2 (`oap`) treats all repository files, model outputs, tool outputs, remote network peers, and webhook payloads as **untrusted until validated at a host-owned boundary**. Security guarantees are enforced mechanically in Rust types, OS containment, cryptography, and HTTP headers—not by prompt instructions.
 
@@ -74,10 +74,12 @@ OAP enforces an explicit, non-downgradable `TrustMode` on every workspace and th
 - **Zero external CDNs:** Paper Mono (`/fonts/paper.woff2`) and Instrument Sans (`/fonts/sans.woff2`) are self-hosted directly from `web/public/fonts/`.
 - **Zero inline scripts/styles and zero production `.js.map` files** in `web/dist/`.
 - **Session-scoped prompt recall:** Cockpit prompt recall history is stored in `sessionStorage` rather than persistent `localStorage` so historical prompts do not persist indefinitely on shared loopback origins.
-- **Sandboxed HTML prototypes & artifacts (Phase 2):** Interactive HTML renders inside a doubly restricted iframe (`sandbox="allow-scripts"`, strictly omitting `allow-same-origin`) with response CSP `default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'` — guaranteeing zero network egress and zero access to cockpit origin state, storage, or WebSocket credentials.
+- **Sandboxed HTML prototypes and widgets (Stage 3, `#153`):** Interactive HTML renders inside a doubly restricted opaque-origin iframe (`sandbox="allow-scripts"`, strictly omitting `allow-same-origin`) with response CSP `default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'` (explicitly forbidding `https:` script/style/connect egress and `'unsafe-eval'`), 1 MiB state cap, user-confirmed `application/octet-stream` downloads, and frame error reporting back to the agent.
+- **Permanently rejected patterns:** Unconfirmed agent-installed server-side JS plugins (arbitrary host code execution) and long-lived `localStorage` bearer tokens are permanently forbidden.
 
-### 3.4 Private Local State Permissions (`0700` / `0600`) & Exclusive Writer Lock
+### 3.4 Private Local State Permissions (`0700` / `0600`), Read-Only User Configs, & Exclusive Writer Lock
 - When `oap-store` creates parent directories for a file-backed SQLite database on Unix, it creates them with mode **`0700`**.
+- **Read-only user config tolerance (`#148`):** OAP never writes to or `chmod`s user config directories (preserving NixOS and home-manager read-only configs) and refuses group-writable or world-writable config directories fail-closed.
 - At database open time, `<db_path>`, `<db_path>-wal`, `<db_path>-shm`, and `<db_path>.lock` are tightened to mode **`0600`** on Unix so session transcripts, command receipts, and workspace metadata remain unreadable to other local OS users.
 - Writable control-plane processes (`oap server`, `oap db rotate-epoch`) open the database via `SqliteEventStore::open_exclusive`, acquiring an OS advisory exclusive lock on `<db_path>.lock` (via safe stdlib `File::try_lock`) and failing closed immediately (`DatabaseLocked`) if another writer is active, while read-only diagnostics (`oap doctor`) use non-locking read-only connections.
 
@@ -105,6 +107,10 @@ OAP enforces an explicit, non-downgradable `TrustMode` on every workspace and th
    - Optional OS-managed `device-policy.jsonc` is parsed with `#[serde(deny_unknown_fields)]`, rejecting symlinks, group/world-writable modes (`mode & 0o022 != 0`), malformed JSONC, or invalid URLs by failing closed to `DevicePolicy::disabled()` (`remote_pairing_enabled = false`).
    - Revoking a peer persists `revoked: true` atomically (`0600`), tears down active streams immediately, and rejects all subsequent requests.
    - Blind relay tokens (`rat_v1`, Ed25519-signed and bound to `eid`, `rgn`, `exp`) authorize relay packet forwarding only and NEVER authenticate an OAP session; relays observe only PQ-encrypted QUIC frames.
+6. **Stage 3 relay access invariants (`#153`, adapted from Pi Roam Radius sharing Rules 1 and 2):**
+   - **Host decides, relay mirrors (Rule 1):** The OAP host computes the full authorized `{ users, admissions }` set and sends it to the relay on every change and connect. Revocation removes the member from the next full set.
+   - **Channel-bound relayed tokens (Rule 2):** A relayed sign-in token is accepted only when its sign-in matches the relay channel's authenticated principal, preventing one person's token from working under another's relay cookie.
+   - **GET-safe invites and zero existence oracle:** `GET` requests on invite links never redeem tokens (protecting against email and chat link scanners), and denied lookups return identical responses for missing, hidden, and forbidden targets.
 
 ---
 
@@ -121,7 +127,7 @@ OAP enforces an explicit, non-downgradable `TrustMode` on every workspace and th
 
 To keep engineering reviews focused on realistic user and operational failures, the following threats are explicitly outside OAP's security boundary:
 
-1. **Kernel, hypervisor, and container-runtime 0-day escapes:** Exploits escaping a properly configured Linux/macOS/Windows kernel, rootless Podman/Docker OCI runtime, or Firecracker/Orb microVM beyond the configured `--network none` sandbox boundary.
+1. **Kernel, hypervisor, and container-runtime 0-day escapes:** Exploits escaping a properly configured Linux/macOS/Windows kernel, rootless Podman/Docker OCI runtime, or microVM beyond the configured `--network none` sandbox boundary.
 2. **Compromised host `root` or local OS user account:** An attacker who already holds interactive read/write execution as `root` or the local OS user owning the SQLite WAL database, `0600` identity/peer files, Unix domain sockets, or host environment variables.
 3. **Third-party provider infrastructure after authorized egress:** Compromise or data retention inside an external LLM API provider or Git forge once an explicitly authorized API request or push leaves the host.
 4. **Mode A (`LocalDir` / `GitWorktree`) host-user execution:** By design, Mode A (`Native Local`) runs official local CLIs (`claude`, `codex`, `pi`, `acp`) and operator-opened interactive PTY shells as the local OS user inside the host filesystem. Workloads requiring OS/network isolation from the host MUST use Mode B (`VaultSandbox` with `ContainerSandbox` or `CloudOrb`).
