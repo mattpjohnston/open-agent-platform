@@ -2887,6 +2887,12 @@ func TestBeginPublicationAttemptLockContentionReleasesExpiredReservation(t *test
 	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
 		t.Fatal(err)
 	}
+	// The first write also advances its timestamp by its own lock wait.
+	// Measure the expiry from the stored reservation, not the request time.
+	var createdNs int64
+	if err := conn.QueryRowContext(ctx, "SELECT created_at_ns FROM publish_reservations WHERE id=?", "res-exp-old").Scan(&createdNs); err != nil {
+		t.Fatal(err)
+	}
 	releaseDone := make(chan error, 1)
 	go func() {
 		time.Sleep(200 * time.Millisecond)
@@ -2894,7 +2900,7 @@ func TestBeginPublicationAttemptLockContentionReleasesExpiredReservation(t *test
 		releaseDone <- rerr
 	}()
 
-	retryAt := t0.Add(time.Hour - 50*time.Millisecond)
+	retryAt := time.Unix(0, createdNs).UTC().Add(time.Hour - 50*time.Millisecond)
 	acquired, _, err := st.BeginPublicationAttempt(ctx, basePub, "res-exp-fresh", "owner-2", time.Minute, budget, retryAt)
 	if rerr := <-releaseDone; rerr != nil {
 		t.Fatalf("rollback external lock failed: %v", rerr)
@@ -2911,8 +2917,7 @@ func TestBeginPublicationAttemptLockContentionReleasesExpiredReservation(t *test
 		t.Fatalf("expected TransitionPublication(push_pending) to succeed with fresh reservation, got %v", err)
 	}
 
-	// Verify the replacement reservation used lockNowNs (~retryAt+200ms), not pre-wait retryAt,
-	// so a second intent at retryAt+1h-100ms is still blocked by the 1/hour budget.
+	// A second intent must remain blocked past the pre-wait expiry.
 	if err := st.CreateRun(ctx, domain.Run{
 		ID: "run-lock-res-exp-2", Mode: domain.RunModeChore, Status: domain.RunStatusSucceeded,
 		Repo: "org/repo", Harness: "exec", CreatedAt: t0, UpdatedAt: t0,
@@ -2928,7 +2933,12 @@ func TestBeginPublicationAttemptLockContentionReleasesExpiredReservation(t *test
 	secondPub.RunID = "run-lock-res-exp-2"
 	secondPub.IntentDigest = hex.EncodeToString(intent2Sum[:])
 	secondPub.HeadBranch = "oap/lock-res-exp-2"
-	secondPub.CreatedAt = retryAt.Add(time.Hour - 100*time.Millisecond)
+	// ReservePublish uses the supplied instant exactly. BeginPublicationAttempt
+	// also adds its own write wait, which can cross the boundary under load.
+	if err := st.ReservePublish(ctx, "res-at-boundary", secondPub.RunID, channel, secondPub.IntentDigest, secondPub.Mode, budget, retryAt.Add(time.Hour)); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected replacement reservation to include lock wait, got %v", err)
+	}
+	secondPub.CreatedAt = retryAt.Add(time.Hour - time.Minute)
 	secondPub.UpdatedAt = secondPub.CreatedAt
 	if _, _, err := st.BeginPublicationAttempt(ctx, secondPub, "res-exp-second", "owner-3", time.Minute, budget, secondPub.CreatedAt); !errors.Is(err, security.ErrGateBlocked) {
 		t.Fatalf("expected second intent to be blocked while contended replacement reservation is <1h old, got %v", err)
