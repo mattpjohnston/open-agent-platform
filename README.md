@@ -116,7 +116,7 @@ Install the repository git hooks once, then run the tiered verification commands
 ./scripts/install-hooks          # configures git core.hooksPath=.githooks
 ./scripts/build-web              # staged rebuild of web/src TypeScript + Paper Mono (atomic exchange where supported)
 ./scripts/check-web-dist         # verifies checked-in internal/ui/dist matches a clean rebuild
-./scripts/test-fast              # fast inner loop: archcheck, Z3, vet, -short tests (<10s)
+./scripts/test-fast              # pre-commit: archcheck, Z3, vet, all -short tests
 ./scripts/test                   # full 13-gate pre-push and CI check (race, lint, dist freshness, viewer tests, mutate >=85%, reproducible build, evals)
 ./scripts/test-deep              # native fuzzers, 200-seed DST replay, extended mutation sweep
 ./scripts/eval --deterministic   # verifies agent-judgment graders and negative controls

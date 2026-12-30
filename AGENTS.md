@@ -44,12 +44,24 @@ Read [docs/PRODUCT.md](docs/PRODUCT.md), [docs/DESIGN.md](docs/DESIGN.md), and [
 
 ## Verification workflow
 
-Use `.agents/skills/verify-open-agent-platform/SKILL.md` to verify user-facing CLI, proxy/MCP, craft, fleet, benchmark, or cockpit UI changes end to end against a local server and fake model backend. Run it before you open the PR. If the change makes any of its steps wrong, update them in the same PR.
+Use [`.agents/skills/verify-open-agent-platform/SKILL.md`](.agents/skills/verify-open-agent-platform/SKILL.md) to verify user-facing CLI, proxy/MCP, craft, fleet, benchmark, or cockpit UI changes end to end against an isolated local stack (fake model/MCP backend, UDS proxy/shim, `oap server`, outbound worker, Solid 2.0 cockpit, preserved evidence, and cleanup) before opening a PR; update its steps in the same PR if behavior changes.
 
 ```bash
-./scripts/install-hooks   # one-time local hook install (.githooks)
-./scripts/build-web       # rebuild TS + WASM assets into internal/ui/dist
-./scripts/test-fast       # pre-commit fast check (<10s)
-./scripts/test            # authoritative 13-gate pre-push suite (CI also runs gitleaks, govulncheck, go mod tidy -diff, knip, pnpm audit, size budgets)
-./scripts/test-deep       # fuzzing + 200-seed DST + extended mutation sweep
+# Focused inner loop
+go test -count=1 ./internal/routing   # substitute the package you changed
+./scripts/verify-formal          # Z3 SMT-LIB2 proofs only
+pnpm --dir web test -- <file>    # targeted Vitest suite (after pnpm --dir web install)
+
+# Pre-commit subset. This includes all short Go tests and can take minutes.
+./scripts/test-fast
+
+# Full local gate (13-gate pre-push: race, golangci-lint, web format/lint/typecheck/knip/dist/bundle-size/Vitest, 1MB SLA, mutate >=85%, reproducible static build + 34 MB ceiling, deterministic evals)
+./scripts/test
+
+# Repo extras & CI-only checks
+./scripts/install-hooks          # one-time local hook install (.githooks)
+./scripts/build-web              # rebuild Solid 2.0 cockpit assets into internal/ui/dist
+pnpm --dir web test:e2e          # real Chromium Playwright cockpit E2E
+./scripts/test-deep              # codemod --check, 200-seed DST, native fuzzers, extended mutate (--all >=80%)
+# CI also runs: actionlint, markdownlint-cli2, LICENSE check, gitleaks, govulncheck, go mod tidy -diff, pnpm --dir web audit --prod --audit-level=high, and PR baseline-shrink diffs.
 ```

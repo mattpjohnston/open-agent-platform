@@ -662,10 +662,10 @@ func TestExecAgentP01BashismsDetachedPipeHolderAndBoundedSpillHeadTail(t *testin
 
 	// 4. Bounded spill file (40 KiB cap) on >100 KiB output preserves BOTH head and final traceback tail!
 	bigRes, err := client.Bash(context.Background(), proxy.ExecBashParams{
-		Command: `printf 'SPILL_HEAD_START\n'; i=0; while [ $i -lt 2200 ]; do printf 'row-%05d-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\n' "$i"; i=$((i+1)); done; printf 'FINAL_TRACEBACK_SENTINEL\n'`,
+		Command: `printf 'SPILL_HEAD_START\n'; printf 'row-%05d-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\n' {0..2199}; printf 'FINAL_TRACEBACK_SENTINEL\n'`,
 		CallID:  "bounded-spill-1",
 	})
-	if err != nil || bigRes.ExitCode != 0 || !bigRes.Truncated || bigRes.SpillPath == "" {
+	if err != nil || bigRes.ExitCode != 0 || bigRes.TotalBytes <= 100*1024 || !bigRes.Truncated || bigRes.SpillPath == "" {
 		t.Fatalf("unexpected big spill result: %+v err=%v", bigRes, err)
 	}
 	spilled, serr := os.ReadFile(bigRes.SpillPath)
