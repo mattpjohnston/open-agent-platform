@@ -1,22 +1,22 @@
-# OAP v2 Security and Threat Model
+# OAP v2 security and threat model
 
-- **Status:** Normative threat model and failure boundaries for OAP v2
-- **Related specs:** [VISION.md](VISION.md), [ROADMAP.md](ROADMAP.md), [ARCHITECTURE.md](ARCHITECTURE.md), [PROTOCOL.md](PROTOCOL.md)
+- **Status.** Normative threat model and failure boundaries for OAP v2
+- **Related specs.** [VISION.md](VISION.md), [ROADMAP.md](ROADMAP.md), [ARCHITECTURE.md](ARCHITECTURE.md), [PROTOCOL.md](PROTOCOL.md)
 
-Open Agent Platform v2 (`oap`) treats all repository files, model outputs, tool outputs, remote network peers, and webhook payloads as **untrusted until validated at a host-owned boundary**. Security guarantees are enforced mechanically in Rust types, OS containment, cryptography, and HTTP headers—not by prompt instructions.
+Open Agent Platform v2 (`oap`) treats all repository files, model outputs, tool outputs, remote network peers, and webhook payloads as **untrusted until validated at a host-owned boundary**. Security guarantees are enforced mechanically in Rust types, OS containment, cryptography, and HTTP headers, not by prompt instructions.
 
 ---
 
-## 1. Dual-Mode Execution Boundary (`Native Local` vs. `Vault Sandbox`)
+## 1. Dual-mode execution boundary (`Native Local` vs. `Vault Sandbox`)
 
-OAP enforces an explicit, non-downgradable `TrustMode` on every workspace and thread so consumer OAuth terms and container isolation boundaries are never blurred:
+OAP enforces an explicit, non-downgradable `TrustMode` on every workspace and thread so consumer OAuth terms and container isolation boundaries are never blurred.
 
-| Boundary Property | Mode A — `Native Local` (`native_local`) | Mode B — `Vault Sandbox` (`vault_sandbox`) |
+| Boundary property | Mode A, `Native Local` (`native_local`) | Mode B, `Vault Sandbox` (`vault_sandbox`, future) |
 | --- | --- | --- |
-| **Workspace kinds** | `LocalDir`, `GitWorktree` | `ContainerSandbox` (`--network none`), `CloudOrb` |
+| **Workspace kinds** | `LocalDir`, `GitWorktree` | Future sandboxed runtimes (`rpc.rs` and `worker.rs` reject `ContainerSandbox` and `CloudOrb` today) |
 | **Credential model** | Drives unmodified official CLIs (`claude`, `codex`, `pi`, `acp`: `opencode`, `agy`, `copilot`) with the operator's own local CLI login. | Strictly commercial API keys, AWS Bedrock, Google Vertex, Azure Foundry, or self-hosted/air-gapped gateways held on the trusted host and injected over a host Unix domain socket proxy. |
 | **Hard prohibitions** | OAP **never** reads `~/.claude`, `~/.codex`, `~/.gemini`, or other CLI auth directories, **never** hashes, stores, pools, or proxies consumer OAuth tokens, and **never** injects consumer login tokens into containers. | Sandbox processes receive **zero real credentials** (only placeholder tokens) and **zero direct internet egress** (`--network none`). `VaultSandbox` fails closed if configured with consumer `local_auth` billing or credentials. |
-| **Mechanical outer guards** | Isolated git worktrees (when selected), digest-keyed workspace trust grants (`workspace.trust_status` / `workspace.grant_trust`) preserving stock user CLI configs once trusted and failing closed whenever configs are untrusted or modified, explicit `--permission-mode`, `SecretBackstop` + `OAP_CANARY_TOKEN` honey env-var scanning, approval mediation. | Full container containment (`Host-Brain / Sandbox-Hands`), strict CLI isolation flags (`--bare --strict-mcp-config`, `--disable hooks --disable plugins -c mcp_servers={}`, `--no-extensions --no-mcp`, isolated XDG dirs), host-extracted diffs, symlink egress blocking, `SecretBackstop` + proxy-level API credential canary abort (Phase 3), split-credential publishing. |
+| **Mechanical outer guards** | Isolated git worktrees (when selected), digest-keyed workspace trust grants (`workspace.trust_status` / `workspace.grant_trust`) preserving stock user CLI configs once trusted and failing closed whenever configs are untrusted or modified, explicit `--permission-mode`, `SecretBackstop` + `OAP_CANARY_TOKEN` honey env-var scanning, approval mediation. | Planned full container containment (`Host-Brain / Sandbox-Hands`), strict CLI isolation flags (`--bare --strict-mcp-config`, `--disable hooks --disable plugins -c mcp_servers={}`, `--no-extensions --no-mcp`, isolated XDG dirs), host-extracted diffs, symlink egress blocking, `SecretBackstop` + proxy-level API credential canary abort, split-credential publishing. |
 
 ---
 
@@ -24,27 +24,29 @@ OAP enforces an explicit, non-downgradable `TrustMode` on every workspace and th
 
 ### 2.1 Host-Owned Credentials & Split-Credential Publishing
 - LLM provider API keys, Git push credentials (`GIT_ASKPASS`), and GitHub/Forge tokens reside strictly on the trusted host (or platform secret store) and never enter sandboxed workspaces, prompts, SQLite transcripts, logs, or wire errors.
-- **Child-process token scrubbing (`env_remove("OAP_AUTH_TOKEN")`):** Every subprocess spawned by `oap-server` — including harness adapters (`oap-harness`), interactive PTY shells (`oap-pty`), and host Git commands (`oap-worktree`) — explicitly strips `OAP_AUTH_TOKEN` (`cmd.env_remove("OAP_AUTH_TOKEN")`) from its inherited environment so untrusted repositories, tools, or terminal sessions can never harvest the server bearer token.
+- **Child-process token scrubbing (`env_remove("OAP_AUTH_TOKEN")`).** Every subprocess spawned by `oap-server`, including harness adapters (`oap-harness`), interactive PTY shells (`oap-pty`), and host Git commands (`oap-worktree`), explicitly strips `OAP_AUTH_TOKEN` (`cmd.env_remove("OAP_AUTH_TOKEN")`) from its inherited environment so untrusted repositories, tools, or terminal sessions can never harvest the server bearer token.
 - `git.commit` and `git.open_pr` execute on the trusted host using host-owned credentials. For non-full-access agent flows, repository Git hooks (`pre-push`, `reference-transaction`, `hook.<name>.command`) are disabled (`-c core.hooksPath=/dev/null` plus configured hook disables) unless explicitly approved by content digest.
 
 ### 2.2 Repository Config Trust Grants & `.mcp.json` Fail-Closed Policy
 - Untrusted repository agent/MCP configs (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `opencode.json`, `opencode.jsonc`, `.codex/config.toml`, `.codex/hooks.json`, `.claude/settings.json`, `.claude/settings.local.json`, `.pi/mcp.json`, `.pi/settings.json`, `.opencode/`, and `.pi/extensions/`) are **never auto-trusted or auto-executed**.
 - **Mode A (`Native Local`):** Preserves stock user CLI configurations once the operator explicitly grants trust for the exact SHA-256 config fingerprint (`workspace.trust_status` / `workspace.grant_trust`, atomically bound with the command receipt and TOCTOU digest check). Fingerprinting is capped at **4,096 entries / 16 MiB**: if exceeded, `truncated: true` is returned and `workspace.grant_trust`, turn execution, and `pty.open(attach_thread_id)` all fail closed even if a prior grant exists. Within those bounds, any added, removed, edited, or symlink-target-modified config invalidates the grant and fails closed across both turn execution and agent-launching terminal attach (`pty.open` with `attach_thread_id`).
 - **Mode B (`Vault Sandbox`):** Unconditionally enforces strict CLI isolation flags (`--bare --strict-mcp-config` for `claude`, `--disable hooks --disable plugins -c mcp_servers={}` for `codex`, `--no-extensions --no-mcp` for `pi`, and isolated temporary XDG dirs for `acp`) and rejects workspaces with detected repo configs fail-closed.
-- MCP tools run exclusively through explicitly host-allowlisted configurations and a host-mediated Unix domain socket proxy (`oap-mcp`) enforcing per-tool policies (`allow` / `ask_first` / `disabled`) and honoring `requiresUserInteraction` metadata.
+- OAP's own loader ignores repo `.mcp.json` files today (`crates/oap-guidance/src/skills.rs:909-924`). Under `NativeLocal`, stock CLIs proceed only after explicit SHA-256 digest trust (`workspace.grant_trust`). Full host-mediated per-tool MCP policy (`allow` / `ask` / `deny`) and `requiresUserInteraction` enforcement over `oap-mcp` are Stage 2 requirements (`#150`) whenever optional host-allowlisted MCP execution is enabled.
 
 ### 2.3 Linear-Time `SecretBackstop` and Honey-Token Canary
 - **Linear-time scanning (`O(n)`):** `SecretBackstop` uses Rust's finite-automaton `regex` engine (immune to catastrophic backtracking / ReDoS; 1 MB adversarial input latency SLA enforced in CI) to inspect harness streams, tool outputs, diffs, and optional trace exports before persistence or broadcast.
 - **Honey-token canary (unconditional fail-closed, Dual-Mode scoped):**
   - **Mode A (`NativeLocal`):** OAP plants a per-session, OS-entropy `OAP_CANARY_TOKEN` honey environment variable into spawned harness child processes to catch accidental or prompt-injected environment exfiltration.
   - **Mode B (`VaultSandbox`, Phase 3):** Adds full proxy-level API credential canaries across the host Unix domain socket proxy boundary in addition to process-level scanning.
-  - Any appearance of an active canary in harness stdout/stderr, tool output, or candidate diffs triggers an immediate **`security.blocked`** abort across **both** Craft and Chore modes, discarding candidate patches before checkpointing or repair feedback.
+  - Any appearance of an active canary in harness stdout/stderr, tool output, or candidate diffs triggers an immediate **`security.blocked`** abort across **both** Craft and Chore modes. `worker.rs` creates the hidden checkpoint ref first, scans candidate diff bytes before recording acceptance, and deletes the hidden ref on block or scan error (cleanup failures are surfaced explicitly).
 - **Ordinary secret detections:** In unattended Chore mode, any `SecretBackstop` hit aborts fail-closed (`security.blocked`). In interactive Craft mode, matching lines are scrubbed and recorded as `security.redacted` without ever echoing matched secret text into events, logs, or follow-up prompts.
 
 ### 2.4 Host-Extracted Diffs and Workspace Containment
-- Under `VaultSandbox`, diffs are extracted by the host from a host-trusted snapshot/staging tree. The host **never** invokes host `git` against an untrusted `WorkDir/.git` (preventing untrusted `.git/config` `core.fsmonitor`, `core.sshCommand`, or hook code execution on the host).
+- Under planned `VaultSandbox` support (future Mode B), diffs will be extracted by the host from a host-trusted snapshot/staging tree. The host will **never** invoke host `git` against an untrusted `WorkDir/.git` (preventing untrusted `.git/config` `core.fsmonitor`, `core.sshCommand`, or hook code execution on the host).
 - Workspace read/write boundary helpers resolve canonical paths and reject symlink escapes outside the workspace root.
-- **Host-verified `Restack` invariant (Phase 2):** Any automated commit restack is accepted only after the host verifies cryptographic Git tree equality (`tree_before == tree_after`).
+- **Host-verified `Restack` invariant (shipped in Wave 4):** Any automated commit restack is accepted only after the host verifies cryptographic Git tree equality (`tree_before == tree_after`).
+- **Worktree rollback and removal proofs (Stage 1 `#148`, Stage 1b `#156`):** Removal and rollback must inspect the full unfiltered worktree registry, verify `.git` backlinks, refuse main, bare, locked, repo-root, parent-of-repo, unresolved-home, `$HOME`, `/`, or nested-worktree-containing directories, recheck `(branch, head, locked)` identity before deletion, and never fall back to recursive `fs::remove_dir_all`.
+- **Base-branch-only review rules (Stage 2 `#157`):** Automated cross-family review loads `.agents/checks/*.md` (plus `BUGBOT.md` and `.grok/SECURITY_REVIEW.md` compatibility) strictly from the pinned base branch (`git show <base_sha>:<path>`), never the pull request head, and enforces monotonic downgrade-only `autofix.mode`.
 
 ---
 
@@ -58,9 +60,9 @@ OAP enforces an explicit, non-downgradable `TrustMode` on every workspace and th
 - **Anti-DNS-rebinding (`Host`) and anti-CSWSH (`Origin`) guards:**
   - HTTP and WebSocket handlers on loopback binds validate the `Host` header against loopback hostnames (`127.0.0.1`, `localhost`, `[::1]`), rejecting DNS-rebinding hosts with HTTP `403 Forbidden`.
   - `GET /ws` upgrades validate the `Origin` header when present, rejecting cross-origin web pages with HTTP `403 Forbidden` to prevent Cross-Site WebSocket Hijacking (CSWSH) even when loopback auth is omitted (allowing same-origin loopback origins, explicit Tauri desktop origins, and native CLI clients omitting `Origin`).
-- Binding any non-loopback address (`0.0.0.0`, LAN, or public interface) **refuses to start** unless authentication is configured (bearer token, OIDC RS256/ES256/EdDSA JWT/JWKS, or authenticated `pair-transport` peer grants).
+- Binding any non-loopback address (`0.0.0.0`, LAN, or public interface) **refuses to start** unless bearer-token authentication is configured today (`crates/oap-server/src/config.rs`). OIDC RS256/ES256/EdDSA JWT/JWKS (`#108`) and authenticated `pair-transport` peer grants (`#153`) are planned Stage 3/4 non-loopback alternatives.
 - All bearer tokens, SAS digits, join tokens, and webhook HMAC digests use constant-time comparison (`subtle::ConstantTimeEq`).
-- **Value-free boundary errors:** Validation, auth, and security errors return structured `RpcErrorCode` identifiers and field/rule names only—never reflecting rejected tokens, header values, canary strings, or secret fragments.
+- **Value-free boundary errors.** Validation, auth, and security errors return structured `RpcErrorCode` identifiers and field or rule names only. They never reflect rejected tokens, header values, canary strings, or secret fragments.
 - `GET /ws?token=...` query parameters are **rejected with HTTP `401 Unauthorized`** so credentials never appear in URLs or logs. Browser sessions exchange a bearer token via `POST /api/v1/auth/exchange` for an `HttpOnly; SameSite=Strict` `oap_session` cookie (adding `Secure` on HTTPS), while native CLI clients authenticate with `Authorization: Bearer <token>`.
 
 ### 3.3 Strict CSP, Non-`cwd` Asset Resolution, Self-Hosted Assets, and Sandboxed Previews
@@ -75,7 +77,7 @@ OAP enforces an explicit, non-downgradable `TrustMode` on every workspace and th
 - **Zero inline scripts/styles and zero production `.js.map` files** in `web/dist/`.
 - **Session-scoped prompt recall:** Cockpit prompt recall history is stored in `sessionStorage` rather than persistent `localStorage` so historical prompts do not persist indefinitely on shared loopback origins.
 - **Sandboxed HTML prototypes and widgets (Stage 3, `#153`):** Interactive HTML renders inside a doubly restricted opaque-origin iframe (`sandbox="allow-scripts"`, strictly omitting `allow-same-origin`) with response CSP `default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'` (explicitly forbidding `https:` script/style/connect egress and `'unsafe-eval'`), 1 MiB state cap, user-confirmed `application/octet-stream` downloads, and frame error reporting back to the agent.
-- **Permanently rejected patterns:** Unconfirmed agent-installed server-side JS plugins (arbitrary host code execution) and long-lived `localStorage` bearer tokens are permanently forbidden.
+- **Permanently rejected patterns:** Unconfirmed agent-installed server-side JS plugins (arbitrary host code execution), long-lived `localStorage` bearer tokens, residential-IP browser proxying, OS browser cookie or passkey reuse, blind cap-based worktree deletion ignoring `git status`, and cloud-hosted agent loops running over self-hosted workers are permanently forbidden.
 
 ### 3.4 Private Local State Permissions (`0700` / `0600`), Read-Only User Configs, & Exclusive Writer Lock
 - When `oap-store` creates parent directories for a file-backed SQLite database on Unix, it creates them with mode **`0700`**.
@@ -116,7 +118,7 @@ In Stage 3 (`#153`), `crates/oap-pair` will link `pair-core` directly in-process
 
 ## 5. Zero Default Telemetry and Supply-Chain Posture
 
-- **Zero default telemetry. Full stop.** `oap` emits no usage analytics, no crash reports, no update-check pings, and no external credential-file scans. Optional OTLP trace export is disabled by default and passes through `SecretBackstop` + canary scrubbing before leaving the host.
+- **Zero default telemetry.** `oap` emits no usage analytics, no crash reports, no update-check pings, and no external credential-file scans. Optional OTLP trace export is disabled by default and passes through `SecretBackstop` + canary scrubbing before leaving the host.
 - **Static & formal gates:**
   - Rust workspace enforces `unsafe_code = "forbid"`, `clippy::all = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"`, and `panic = "deny"` in production code.
   - Symbolic security and orchestration invariants are verified with Z3 SMT-LIB2 proofs under `formal/smt/` (`orchestrator_tx.smt2`, `dual_mode_boundary.smt2`, `pairing_boundary.smt2`, `context_tree_and_restack.smt2`, `secret_and_sandbox.smt2`), complemented by runtime, integration, fuzz, and negative-handshake tests.
@@ -130,7 +132,7 @@ To keep engineering reviews focused on realistic user and operational failures, 
 1. **Kernel, hypervisor, and container-runtime 0-day escapes:** Exploits escaping a properly configured Linux/macOS/Windows kernel, rootless Podman/Docker OCI runtime, or microVM beyond the configured `--network none` sandbox boundary.
 2. **Compromised host `root` or local OS user account:** An attacker who already holds interactive read/write execution as `root` or the local OS user owning the SQLite WAL database, `0600` identity/peer files, Unix domain sockets, or host environment variables.
 3. **Third-party provider infrastructure after authorized egress:** Compromise or data retention inside an external LLM API provider or Git forge once an explicitly authorized API request or push leaves the host.
-4. **Mode A (`LocalDir` / `GitWorktree`) host-user execution:** By design, Mode A (`Native Local`) runs official local CLIs (`claude`, `codex`, `pi`, `acp`) and operator-opened interactive PTY shells as the local OS user inside the host filesystem. Workloads requiring OS/network isolation from the host MUST use Mode B (`VaultSandbox` with `ContainerSandbox` or `CloudOrb`).
+4. **Mode A (`LocalDir` / `GitWorktree`) host-user execution.** By design, Mode A (`Native Local`) runs official local CLIs (`claude`, `codex`, `pi`, `acp`) and operator-opened interactive PTY shells as the local OS user inside the host filesystem. Workloads requiring OS or network isolation from the host must wait for future Mode B (`VaultSandbox`) support.
 
 ---
 

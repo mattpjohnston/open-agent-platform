@@ -18,7 +18,7 @@ Use one exact name per concept across CLI output, UI copy, wire schemas, and doc
 | `Project` | A registered repository or folder. |
 | `Workspace` | A working directory or isolated Git worktree belonging to a `Project`. |
 | `Thread` | One persistent, event-sourced conversation and task stream inside a `Workspace`. |
-| `Turn` | One agent execution step inside a `Thread`, producing events, optional approvals, and a hidden-ref checkpoint. |
+| `Turn` | One agent execution step inside a `Thread`, producing events, optional approvals, and a hidden-ref checkpoint on Git workspaces (non-Git turns skip checkpoints). |
 | `Harness` | The pluggable adapter that runs a coding agent CLI or runtime (`claude`, `codex`, `pi`, `acp`, `mock`, or Stage 2 `native`). |
 
 ## Positioning
@@ -59,4 +59,7 @@ Each sibling tool owns one job behind narrow, versioned contracts. No shared dat
 - **Long-lived `localStorage` bearer tokens and URL query credentials.** OAP rejects 400-day `localStorage` bearer tokens and `?token=` WebSocket query strings. Browser auth uses `HttpOnly; SameSite=Strict` cookies on loopback/LAN and post-quantum device grants in Stage 3.
 - **Permissive HTML widget CSPs.** Pi Roam's widget frame re-opens `script-src 'unsafe-inline' 'unsafe-eval' https:`, `style-src 'unsafe-inline' https:`, and `connect-src https:`. If OAP adds optional HTML widgets in Stage 3, they must block `https:` script/style/connect egress and `'unsafe-eval'`.
 - **Heavy per-session JS runtimes and mandatory Navigation API gates.** No bundled Electron/Chromium desktop shell, no Node worker process per session, and no browser gate requiring the Navigation API.
+- **Residential-IP browser proxying and OS cookie or passkey reuse.** Browser takeover uses a fresh per-workspace profile with default-deny egress blocking LAN, metadata, and OAP origins.
+- **Blind cap-based worktree deletion ignoring `git status`.** Removal and rollback require ownership, identity, and nested-worktree proofs plus dirty/unmerged checks.
+- **Cloud-hosted agent loops over self-hosted workers.** Any future remote runner keeps execution sovereignty on operator hardware.
 - **Self-hosted compute or BYOK taxes.** Core orchestration, CLI, cockpit, and single-org self-hosted server stay Apache-2.0 forever.

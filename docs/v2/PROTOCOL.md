@@ -1150,8 +1150,7 @@ Clients MUST commit cached projections and their `(seq, event_log_id)` cursor to
 `crates/oap-protocol` is the single normative Rust definition of every type in Sections 2–6. Exporting and drift-checking runs in CI:
 
 ```bash
-cargo test -p oap-protocol -- export_bindings
-git diff --exit-code web/src/generated/
+cargo run -p oap-protocol --bin export-ts -- --out-dir web/src/generated --check
 ```
 
 Any wire change updates `crates/oap-protocol`, regenerates `web/src/generated/protocol.ts`, and fails CI immediately if `web/` drifts from the Rust contract.
