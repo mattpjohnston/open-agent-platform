@@ -1,7 +1,7 @@
 # OAP v2 — First-Principles Roadmap Spike & Tri-Provider Audit
 
 > **Status:** Historical tri-provider spike evidence (2026-12-28). Live vision and roadmap now live in [VISION.md](VISION.md) and [ROADMAP.md](ROADMAP.md). Waves 3a through 3d (including `apps/desktop` on disk) and Wave 4 are shipped on `v2/rust-solid`.
-> **Evidence triangulation:** 4 fresh Gemini deep-spike subagents + **Claude Opus 5.6** adversarial critique (`b3-opus-critique.md`) + **GPT-6.3 Astra** adversarial critique (`b3-astra-critique.md`), grounded in direct inspection of OAP v2, `earendil-works/pi` (`apps/roam`, `packages/durable`, `packages/chord`, `packages/coding-agent`), `badlogic/pi-roam-{voice,computer-use,browser}`, and the 4 referenced X posts + screenshots + videos.
+> **Evidence triangulation:** 4 fresh Gemini deep-spike subagents + **Claude Opus 5.6** adversarial critique (`b3-opus-critique.md`) + **GPT-6.3 Astra** adversarial critique (`b3-astra-critique.md`), grounded in direct inspection of OAP v2, `earendil-works/pi` (`apps/roam`, `packages/durable`, `packages/chord`, `packages/coding-agent`), `badlogic/pi-roam-{voice,computer-use,browser}`, and the 6 referenced X posts and threads (Sections 1A through 1F) + screenshots + videos.
 
 ---
 
@@ -67,10 +67,10 @@ All three model families independently uncovered a humbling truth: OAP v2 has **
 - **Brand ambiguity lesson:** `apps/roam/docs/pi-roam.md` explicitly states that "Pi is two names in one" (the agent and each person's installation), while four products share "Pi" and legacy `~/.pi/p4` and `/_p4/` paths remain in README and relay routes. OAP locks one unambiguous name per concept in [VISION.md](VISION.md).
 - **Additional patterns pulled from `packages/durable` (tracked in `#149`, `#150`, `#151`, `#154`):**
   - `replay: "safe" | "unsafe"` defaulting to `"unsafe"`, where a current-safe declaration never upgrades a stored-unsafe call after a restart (`docs/spec.md`).
-  - Suspendable parked tasks holding zero live worker invocation (`wake()` returns `{ active: false, at }`), buffered typed signals consumed once, `joinPolicy: "any"`, and immediate abort wakeup (`docs/suspendable/spec.md`).
+  - Suspendable parked tasks holding zero live worker invocation (`wake()` returns `{ active: false, at }`), buffered typed signals consumed once, `policy: "any"` (`JoinPolicy`), and immediate abort wakeup (`docs/suspendable/spec.md`).
   - First-writer-wins task `memos` for approval hooks so crash replays never ask a human twice, and rewindable conversation-scoped documents committed atomically with transcript entries using `fork: "asOf"`.
   - Background compaction (`backgroundTokens: 32768` below `contextWindow - reserveTokens: 16384`) paired with bounded `search` and `read` tools (`limit` 1 to 20, 50,000-char cap) wrapping results as quoted history, never instructions.
-  - Per-key group commit write barriers (`task:<id>`, `conv:<id>`, `entry-append:<conv>`, `doc:<addr>`, `*`) with prefix-only durability without savepoints (`docs/group-commit.md`), evaluated conditionally in Stage 4 if benchmarks confirm SQLite write contention.
+  - Per-key group commit write barriers (for example `task:<id>`, `conv:<id>`, `entry-append:<conv>`, `doc:<addr>`, `intent` guarding cancellation checks, `owned:<node>`, `roots`, `entry:<id>`, `sub:<id>`, `req:<conv>:<requestId>`, `docscope:<scope>`, and `*`) with prefix-only durability without savepoints (`docs/group-commit.md`), evaluated conditionally in Stage 4 if benchmarks confirm SQLite write contention.
 - **Additional patterns pulled from `apps/roam` (tracked in `#148`, `#150`, `#151`, `#152`, `#153`):**
   - Lazy Code Mode namespace discovery (`api("<namespace>")`), keeping schemas out of prompts until needed.
   - Bounded `agent-to-agent` inboxes (`open` vs `replies`, private defaults to `replies`, one-shot reply grant spent before placement, no existence oracle).

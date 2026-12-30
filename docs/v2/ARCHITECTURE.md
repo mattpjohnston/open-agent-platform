@@ -28,7 +28,7 @@ members = [
     "crates/oap-tui",
     "crates/oap-cli",
 ]
-exclude = ["crates/oap-pair"]
+exclude = ["crates/oap-pair", "apps/desktop/src-tauri"]
 
 [workspace.package]
 version = "2.0.0-alpha.1"
@@ -155,7 +155,7 @@ Owns every core value type, state machine, and decision rule with zero I/O:
 
 ### 2.4 `crates/oap-pair` — Post-Quantum Pairing (Excluded Until Stage 3)
 
-- **Stage 1 status:** Excluded from the default Cargo workspace (`exclude = ["crates/oap-pair"]`) because Cargo resolves *all* `[dependencies]` path entries even when gated behind an off-by-default optional feature. This keeps clean clones and GitHub Actions CI building without the sibling `../../../../pair-transport` checkout. Stage 1 remote access currently uses Tailscale or LAN with `--token` bearer auth (with `HttpOnly` cookie auth planned in Wave 3c); `oap pair` reports `deferred_stage3` honestly.
+- **Stage 1 status:** Excluded from the default Cargo workspace (`exclude = ["crates/oap-pair", "apps/desktop/src-tauri"]`) because Cargo resolves *all* `[dependencies]` path entries even when gated behind an off-by-default optional feature. This keeps clean clones and GitHub Actions CI building without the sibling `../../../../pair-transport` checkout. Stage 1 remote access uses Tailscale or LAN with `--token` bearer auth for CLI clients and `HttpOnly; SameSite=Strict` cookie auth via `POST /api/v1/auth/exchange` for browsers (shipped in Wave 3c); `oap pair` reports `deferred_stage3` honestly.
 - **Stage 3 activation:** Once `pair-core` is published or vendored, `oap-pair` re-enters the workspace, linking `pair-core` directly in-process — eliminating any Go-era sidecar binary or local socket hop:
   ```toml
   # Workspace development path (sibling checkout):
@@ -278,7 +278,7 @@ Every interactive coding session, background chore, `Task` subagent (`parent_thr
 | **Domain & Store** | `Project → Workspace → Thread → Turn`, atomic `EventSink`, `context_edits`, `command_receipts`, persisted `(harness_id, native_session_id)`, digest-keyed trust grants, 13-state triage, planned `"Saved for later"` shelf (`#147`) | Durable `replay: "safe" \| "unsafe"` (default `"unsafe"`), `restartLimit = 5`, `"outcome uncertain"` state, task `memo`, `fork: "asOf"` docs (`#149`), cache usage accounting | Suspendable parked tasks + buffered signals, foreground/background task tree, separate bot/attempt/lease lifetimes, desired-vs-observed metadata (`#151`), anchored review drafts (`#152`) | Persist `PriorityClass` (`Craft > Chore`), conditional per-key SQLite group commit (`#154`), Team Spaces, `CallerContext` RBAC, scoped replay cursors, SIEM audit |
 | **WorkspaceRuntime** | `LocalDir`, `GitWorktree`, hidden checkpoint refs, `--diff-merges=remerge` turn diffs, commit/PR, fork/revert | Optional `Restack` & `session.import` (attach-by-CLI-ID) wired in Wave 4 | Isolated shared browser takeover (fresh per-workspace profile, default-deny egress, `Pause` quarantine) (`#153`); progressive patch loading (`#152`); cloud/Orb/Gantry architecture open | Remote `WorkspaceRuntime`, `ContainerSandbox`, `CloudOrb` (see *Context Boundaries and Surface Policy*) |
 | **Harness** | `MockHarness` + stock BYO (`claude`, `codex`, `pi`, `acp`: `opencode`, `agy`, `copilot`) + custom ACP descriptors (open-weight models via Pi/OpenCode/ACP); `native/` quarantined out of defaults | Pure-Rust native harness with open-weight models, BYO keys + OpenRouter (fail-closed ZDR), background compaction, live `/handoff`, lazy Code Mode discovery (`#150`) | Bounded `replies`-by-default agent-to-agent inboxes (`#151`), lean named persistent bots + schedules, optional strict-CSP HTML widgets (`#153`); no unconfirmed JS plugins | Role routing (empirical classifier `#98`), clean-room `oap bench`, checked cross-family automation |
-| **Transport & Clients** | Axum HTTP/WS (`HttpOnly` cookie auth, `?token=` rejected `401`, scoped fan-out), embedded `web/` + shell-only PWA, Tauri 2 desktop & mobile (`apps/desktop`), Tailscale/LAN, `oap paths --json` (`#148`) | `Cmd+K` `session.find`, `session.read`, `guidance.inspect` (Wave 4); bounded agent history `search`/`read` (`#150`); `oap-tui` frozen | In-process `oap-pair` PQ QUIC (`X25519MLKEM768`, Rules 1 & 2, GET-safe invites) + native APNs/FCM push (`#153`) | Outbound-only zero-port `oap worker` fleets, enterprise governance (`#108`; VM/isolation topology undecided) |
+| **Transport & Clients** | Axum HTTP/WS (`HttpOnly` cookie auth, `?token=` rejected `401`, scoped fan-out), embedded `web/` + shell-only PWA, Tauri 2 desktop & mobile (`apps/desktop`), Tailscale/LAN, planned `oap paths --json` (`#148`) | `Cmd+K` `session.find`, `session.read`, `guidance.inspect` (Wave 4); bounded agent history `search`/`read` (`#150`); `oap-tui` frozen | In-process `oap-pair` PQ QUIC (`X25519MLKEM768`, Rules 1 & 2, GET-safe invites) + native APNs/FCM push (`#153`) | Outbound-only zero-port `oap worker` fleets, enterprise governance (`#108`; VM/isolation topology undecided) |
 
 Because every Phase 2 and Phase 3 capability implements existing Phase 1 traits (`WorkspaceRuntime`, `Harness`, `HarnessSession`, `EventSink`, `DomainEvent`) and flows over the single `PROTOCOL.md` WebSocket/QUIC contract, later phases add depth without schema rewrites or duplicate state models.
 

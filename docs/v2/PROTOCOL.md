@@ -51,7 +51,7 @@ Unauthenticated liveness and log-epoch endpoint (safe for local probes and Tauri
 Upgrades to a bidirectional JSON WebSocket carrying `ClientFrame` (client → server) and `ServerFrame` (server → client).
 
 - **Authentication & anti-CSWSH checks:**
-  - Loopback binds (default `127.0.0.1:47319`, or `::1`): optional bearer token unless `--auth-token` / configured auth is enabled (the Tauri desktop shell always supplies an ephemeral per-launch bearer token). All loopback HTTP requests validate the `Host` header against loopback addresses, and `GET /ws` validates `Origin` against allowed loopback / Tauri origins (rejecting cross-origin browser pages with HTTP `403 Forbidden`; see [SECURITY.md](SECURITY.md)).
+  - Loopback binds (default `127.0.0.1:47319`, or `::1`): optional bearer token unless `--token` / configured auth is enabled (the Tauri desktop shell always supplies an ephemeral per-launch bearer token). All loopback HTTP requests validate the `Host` header against loopback addresses, and `GET /ws` validates `Origin` against allowed loopback / Tauri origins (rejecting cross-origin browser pages with HTTP `403 Forbidden`; see [SECURITY.md](SECURITY.md)).
   - Non-loopback binds: **authentication is mandatory**; server refuses to bind non-loopback without configured auth, and `GET /ws` rejects unauthenticated upgrades with HTTP `401 Unauthorized`.
   - Accepted credential transport:
     1. `Authorization: Bearer <token>` HTTP upgrade header (preferred for native/CLI/desktop clients).

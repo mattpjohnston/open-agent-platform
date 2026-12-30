@@ -79,7 +79,7 @@ OAP enforces an explicit, non-downgradable `TrustMode` on every workspace and th
 
 ### 3.4 Private Local State Permissions (`0700` / `0600`), Read-Only User Configs, & Exclusive Writer Lock
 - When `oap-store` creates parent directories for a file-backed SQLite database on Unix, it creates them with mode **`0700`**.
-- **Read-only user config tolerance (`#148`):** OAP never writes to or `chmod`s user config directories (preserving NixOS and home-manager read-only configs) and refuses group-writable or world-writable config directories fail-closed.
+- **Read-only user config tolerance (planned in Stage 1, `#148`, not yet enforced):** OAP will never write to or `chmod` user config directories (preserving NixOS and home-manager read-only configs) and will refuse group-writable or world-writable config directories fail-closed. Today's binary does not yet enforce permission checks on `$XDG_CONFIG_HOME/oap/harnesses.json` or user config directories.
 - At database open time, `<db_path>`, `<db_path>-wal`, `<db_path>-shm`, and `<db_path>.lock` are tightened to mode **`0600`** on Unix so session transcripts, command receipts, and workspace metadata remain unreadable to other local OS users.
 - Writable control-plane processes (`oap server`, `oap db rotate-epoch`) open the database via `SqliteEventStore::open_exclusive`, acquiring an OS advisory exclusive lock on `<db_path>.lock` (via safe stdlib `File::try_lock`) and failing closed immediately (`DatabaseLocked`) if another writer is active, while read-only diagnostics (`oap doctor`) use non-locking read-only connections.
 
@@ -87,7 +87,7 @@ OAP enforces an explicit, non-downgradable `TrustMode` on every workspace and th
 
 ## 4. Post-Quantum Remote Pairing (`oap-pair` + `pair-core`)
 
-`crates/oap-pair` links `pair-core` directly in-process over `iroh` (`1.7.0`, `tls-ring-ml-kem`) with five non-negotiable cryptographic and authorization invariants:
+`crates/oap-pair` links `pair-core` directly in-process over `iroh` (`1.7.0`, `tls-ring-ml-kem`) with six cryptographic and authorization invariants (invariants 1 through 5 shipped in `crates/oap-pair`; invariant 6 is planned for Stage 3 in `#153`):
 
 1. **Strict `X25519MLKEM768` only (zero classical downgrade):**
    - Both client and server TLS configurations use `pair_core::pq::strict_pq_provider()` (`noq::crypto::rustls::X25519MLKEM768`) and assert strict compliance at startup via `verify_strict_pq_provider()`.
@@ -107,7 +107,7 @@ OAP enforces an explicit, non-downgradable `TrustMode` on every workspace and th
    - Optional OS-managed `device-policy.jsonc` is parsed with `#[serde(deny_unknown_fields)]`, rejecting symlinks, group/world-writable modes (`mode & 0o022 != 0`), malformed JSONC, or invalid URLs by failing closed to `DevicePolicy::disabled()` (`remote_pairing_enabled = false`).
    - Revoking a peer persists `revoked: true` atomically (`0600`), tears down active streams immediately, and rejects all subsequent requests.
    - Blind relay tokens (`rat_v1`, Ed25519-signed and bound to `eid`, `rgn`, `exp`) authorize relay packet forwarding only and NEVER authenticate an OAP session; relays observe only PQ-encrypted QUIC frames.
-6. **Stage 3 relay access invariants (`#153`, adapted from Pi Roam Radius sharing Rules 1 and 2):**
+6. **Stage 3 relay access invariants (planned in `#153`, not yet enforced; adapted from Pi Roam Radius sharing Rules 1 and 2):**
    - **Host decides, relay mirrors (Rule 1):** The OAP host computes the full authorized `{ users, admissions }` set and sends it to the relay on every change and connect. Revocation removes the member from the next full set.
    - **Channel-bound relayed tokens (Rule 2):** A relayed sign-in token is accepted only when its sign-in matches the relay channel's authenticated principal, preventing one person's token from working under another's relay cookie.
    - **GET-safe invites and zero existence oracle:** `GET` requests on invite links never redeem tokens (protecting against email and chat link scanners), and denied lookups return identical responses for missing, hidden, and forbidden targets.
