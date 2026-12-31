@@ -52,11 +52,12 @@ use oap_worktree::git::{
 };
 use oap_worktree::{
     CommitOptions, DEFAULT_MAX_PATCH_BYTES, DiffOptions, GitWorktreeRuntime, LocalDirRuntime,
-    OpenPrOptions, OpenPrResult, RestackGroup, RestackOptions, WorkspaceRuntime, WorkspaceSpec,
-    WorktreeError, apply_prepared_restack, apply_restack_recovery_cas, checkpoint_ref_name,
-    commit_local_changes, current_branch, current_head, extract_diff, list_restack_commits,
-    open_pull_request, prepare_restack_plan, push_commit_sha, rollback_worktree,
-    scan_outgoing_push_bytes, scan_workspace_candidate_bytes,
+    OpenPrOptions, OpenPrResult, RestackGroup, RestackOptions, RollbackBranchState,
+    WorkspaceRuntime, WorkspaceSpec, WorktreeError, WorktreeHead, WorktreeIdentity,
+    apply_prepared_restack, apply_restack_recovery_cas, checkpoint_ref_name, commit_local_changes,
+    current_branch, current_head, extract_diff, list_restack_commits, open_pull_request,
+    prepare_restack_plan, push_commit_sha, rollback_worktree_checked, scan_outgoing_push_bytes,
+    scan_workspace_candidate_bytes,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -517,18 +518,52 @@ fn handle_project_list(state: &Arc<AppState>) -> Result<Value, RpcCallError> {
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "sha", rename_all = "snake_case")]
+enum PendingWorktreeHead {
+    Unborn,
+    Commit(String),
+}
+
+impl PendingWorktreeHead {
+    fn from_head_sha(head_sha: Option<String>) -> Self {
+        match WorktreeHead::from_option(head_sha) {
+            WorktreeHead::Unborn => Self::Unborn,
+            WorktreeHead::Commit(sha) => Self::Commit(sha),
+        }
+    }
+
+    fn into_worktree_head(self) -> WorktreeHead {
+        match self {
+            Self::Unborn => WorktreeHead::Unborn,
+            Self::Commit(sha) => WorktreeHead::Commit(sha),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct PendingWorkspaceProvision {
     workspace_id: WorkspaceId,
     path: String,
     branch: Option<String>,
     #[serde(default)]
+    head_state: Option<PendingWorktreeHead>,
+    #[serde(default)]
+    created_branch: Option<String>,
+}
+
+struct ResolvedWorkspaceProvision {
+    workspace_id: WorkspaceId,
+    path: String,
+    branch: Option<String>,
+    expected_head: Option<WorktreeHead>,
     created_branch: Option<String>,
 }
 
 struct ProvisionedWorkspace {
     path: String,
     branch: Option<String>,
+    head_sha: Option<String>,
     created_branch: Option<String>,
 }
 
@@ -583,7 +618,7 @@ async fn provision_or_resume_workspace(
     project_root: &Path,
     req: &WorkspaceCreateParams,
     resumed: Option<PendingWorkspaceProvision>,
-) -> Result<(WorkspaceId, String, Option<String>, Option<String>), RpcCallError> {
+) -> Result<ResolvedWorkspaceProvision, RpcCallError> {
     if let Some(prev) = resumed {
         if !Path::new(&prev.path).is_dir() {
             return Err(RpcCallError::new(
@@ -591,12 +626,13 @@ async fn provision_or_resume_workspace(
                 "previously provisioned workspace directory is missing",
             ));
         }
-        return Ok((
-            prev.workspace_id,
-            prev.path,
-            prev.branch,
-            prev.created_branch,
-        ));
+        return Ok(ResolvedWorkspaceProvision {
+            workspace_id: prev.workspace_id,
+            path: prev.path,
+            branch: prev.branch,
+            expected_head: prev.head_state.map(PendingWorktreeHead::into_worktree_head),
+            created_branch: prev.created_branch,
+        });
     }
 
     let workspace_id = new_workspace_id()?;
@@ -610,10 +646,17 @@ async fn provision_or_resume_workspace(
     )
     .await?;
 
+    let head_state = PendingWorktreeHead::from_head_sha(provisioned.head_sha);
+    let expected_head = head_state.clone().into_worktree_head();
+    let expected_identity = WorktreeIdentity {
+        branch: provisioned.branch.clone(),
+        head: expected_head.clone(),
+    };
     let pending = PendingWorkspaceProvision {
         workspace_id: workspace_id.clone(),
         path: provisioned.path.clone(),
         branch: provisioned.branch.clone(),
+        head_state: Some(head_state),
         created_branch: provisioned.created_branch.clone(),
     };
     if let Err(inter_err) = persist_reservation_intermediate(state, &req.command_id, &pending) {
@@ -622,6 +665,7 @@ async fn provision_or_resume_workspace(
                 project_root.to_path_buf(),
                 PathBuf::from(&provisioned.path),
                 provisioned.created_branch,
+                Some(expected_identity),
             )
             .await
         {
@@ -636,12 +680,13 @@ async fn provision_or_resume_workspace(
         return Err(inter_err);
     }
 
-    Ok((
+    Ok(ResolvedWorkspaceProvision {
         workspace_id,
-        provisioned.path,
-        provisioned.branch,
-        provisioned.created_branch,
-    ))
+        path: provisioned.path,
+        branch: provisioned.branch,
+        expected_head: Some(expected_head),
+        created_branch: provisioned.created_branch,
+    })
 }
 
 async fn execute_reserved_workspace_create(
@@ -677,22 +722,25 @@ async fn execute_reserved_workspace_create(
         ));
     }
 
-    let (workspace_id, path_str, resolved_branch, created_branch) =
-        provision_or_resume_workspace(state, &project_root, &req, resumed).await?;
+    let resolved = provision_or_resume_workspace(state, &project_root, &req, resumed).await?;
+    let expected_identity = resolved.expected_head.map(|head| WorktreeIdentity {
+        branch: resolved.branch.clone(),
+        head,
+    });
 
     let created_git_worktree =
-        (req.kind == WorkspaceKind::GitWorktree).then(|| PathBuf::from(&path_str));
-    let workspace_id_for_check = workspace_id.clone();
-    let path_for_check = path_str.clone();
+        (req.kind == WorkspaceKind::GitWorktree).then(|| PathBuf::from(&resolved.path));
+    let workspace_id_for_check = resolved.workspace_id.clone();
+    let path_for_check = resolved.path.clone();
 
     let cmd = DomainCommand::CreateWorkspace {
         command_id: req.command_id.clone(),
-        workspace_id,
+        workspace_id: resolved.workspace_id,
         project_id: req.project_id,
         kind: req.kind,
         name: req.name,
-        path: path_str,
-        branch: resolved_branch.or(req.branch),
+        path: resolved.path,
+        branch: resolved.branch.or(req.branch),
         base_ref: req.base_ref,
         trust_mode: req.trust_mode,
     };
@@ -724,8 +772,13 @@ async fn execute_reserved_workspace_create(
             }
 
             if let Some(wt_path) = created_git_worktree
-                && let Err(rb_msg) =
-                    rollback_created_worktree(project_root, wt_path, created_branch).await
+                && let Err(rb_msg) = rollback_created_worktree(
+                    project_root,
+                    wt_path,
+                    resolved.created_branch,
+                    expected_identity,
+                )
+                .await
             {
                 return Err(RpcCallError::new(
                     err.code,
@@ -783,31 +836,103 @@ fn check_workspace_already_owned(
     Ok(WorkspaceOwnershipCheck::NotOwned)
 }
 
+fn format_rollback_path_message(
+    wt_display: &str,
+    branch_display: Option<&str>,
+    path_meta: Result<(), std::io::ErrorKind>,
+    detail: &str,
+) -> String {
+    match path_meta {
+        Ok(()) => {
+            format!("retained worktree at {wt_display} (branch={branch_display:?}): {detail}")
+        }
+        Err(std::io::ErrorKind::NotFound) => format!(
+            "worktree at {wt_display} is no longer present (branch={branch_display:?}): {detail}"
+        ),
+        Err(kind) => format!(
+            "worktree state at {wt_display} could not be verified ({kind:?}) (branch={branch_display:?}): {detail}"
+        ),
+    }
+}
+
+fn format_rollback_failure(
+    wt_display: &str,
+    branch_display: Option<&str>,
+    path_meta: Result<(), std::io::ErrorKind>,
+    err: &WorktreeError,
+) -> String {
+    match err {
+        WorktreeError::RollbackBranchCleanupFailed { state, source } => match state {
+            RollbackBranchState::Retained => format!(
+                "worktree at {wt_display} was removed, but created branch {branch_display:?} was retained: {source}"
+            ),
+            RollbackBranchState::Absent => format!(
+                "worktree at {wt_display} was removed; created branch cleanup failed and branch {branch_display:?} is no longer present: {source}"
+            ),
+            RollbackBranchState::Unknown => format!(
+                "worktree at {wt_display} was removed; created branch cleanup failed and state of branch {branch_display:?} could not be verified: {source}"
+            ),
+        },
+        other => {
+            format_rollback_path_message(wt_display, branch_display, path_meta, &other.to_string())
+        }
+    }
+}
+
 async fn rollback_created_worktree(
     repo_root: PathBuf,
     wt_path: PathBuf,
     created_branch: Option<String>,
+    expected_identity: Option<WorktreeIdentity>,
 ) -> Result<(), String> {
     let wt_display = wt_path.display().to_string();
     let branch_display = created_branch.clone();
+    let Some(expected_identity) = expected_identity else {
+        let path_meta = std::fs::symlink_metadata(&wt_path)
+            .map(|_| ())
+            .map_err(|e| e.kind());
+        let msg = format_rollback_path_message(
+            &wt_display,
+            branch_display.as_deref(),
+            path_meta,
+            "missing recorded HEAD state; refusing automatic rollback",
+        );
+        eprintln!("oap-server workspace rollback refused: {msg}");
+        return Err(msg);
+    };
+    let wt_path_for_check = wt_path.clone();
     match tokio::task::spawn_blocking(move || {
-        rollback_worktree(&repo_root, &wt_path, created_branch.as_deref())
+        rollback_worktree_checked(
+            &repo_root,
+            &wt_path,
+            created_branch.as_deref(),
+            Some(&expected_identity),
+        )
     })
     .await
     {
         Ok(Ok(())) => Ok(()),
         Ok(Err(rb_err)) => {
-            let msg = format!("{rb_err}");
-            eprintln!(
-                "oap-server workspace rollback failed (path={wt_display}, branch={branch_display:?}): {msg}"
-            );
+            let path_meta = std::fs::symlink_metadata(&wt_path_for_check)
+                .map(|_| ())
+                .map_err(|e| e.kind());
+            let msg =
+                format_rollback_failure(&wt_display, branch_display.as_deref(), path_meta, &rb_err);
+            eprintln!("oap-server workspace rollback failed: {msg}");
             Err(msg)
         }
         Err(join_err) => {
-            let msg = format!("rollback task panicked: {join_err}");
-            eprintln!(
-                "oap-server workspace rollback task panicked (path={wt_display}): {join_err}"
+            let path_meta = std::fs::symlink_metadata(&wt_path_for_check)
+                .map(|_| ())
+                .map_err(|e| e.kind());
+            let detail = format!("rollback task panicked: {join_err}");
+            let msg = format_rollback_path_message(
+                &wt_display,
+                branch_display.as_deref(),
+                path_meta,
+                &detail,
             );
+            eprintln!("oap-server workspace rollback task panicked: {msg}");
             Err(msg)
         }
     }
@@ -819,6 +944,11 @@ fn commit_reserved_workspace_decision(
     payload_sha256: String,
 ) -> Result<Value, RpcCallError> {
     if state.take_workspace_commit_failure() {
+        if let Some(hook) = state.take_workspace_commit_failure_hook()
+            && let DomainCommand::CreateWorkspace { ref path, .. } = cmd
+        {
+            hook(Path::new(path));
+        }
         return Err(RpcCallError::new(
             RpcErrorCode::InternalError,
             "simulated workspace SQLite commit failure",
@@ -906,6 +1036,7 @@ async fn provision_workspace_dir(
             Ok(ProvisionedWorkspace {
                 path: handle.path.to_string_lossy().into_owned(),
                 branch: handle.branch,
+                head_sha: handle.head_sha,
                 created_branch: handle.created_branch,
             })
         }
@@ -919,6 +1050,7 @@ async fn provision_workspace_dir(
             Ok(ProvisionedWorkspace {
                 path: handle.path.to_string_lossy().into_owned(),
                 branch: handle.branch,
+                head_sha: handle.head_sha,
                 created_branch: handle.created_branch,
             })
         }
@@ -5208,4 +5340,68 @@ fn scrub_git_commit_list(
         clean: list.clean,
         commits,
     })
+}
+
+#[cfg(test)]
+mod rollback_format_tests {
+    use super::*;
+
+    #[test]
+    fn rollback_failure_messages_report_exact_branch_and_path_states() {
+        let base_err = |state| WorktreeError::RollbackBranchCleanupFailed {
+            state,
+            source: Box::new(WorktreeError::UnsafeRemoval("boom")),
+        };
+        let retained = format_rollback_failure(
+            "/tmp/wt",
+            Some("feat/a"),
+            Err(std::io::ErrorKind::NotFound),
+            &base_err(RollbackBranchState::Retained),
+        );
+        assert!(retained.contains("was removed, but created branch Some(\"feat/a\") was retained"));
+
+        let absent = format_rollback_failure(
+            "/tmp/wt",
+            Some("feat/a"),
+            Err(std::io::ErrorKind::NotFound),
+            &base_err(RollbackBranchState::Absent),
+        );
+        assert!(absent.contains(
+            "created branch cleanup failed and branch Some(\"feat/a\") is no longer present"
+        ));
+        assert!(!absent.contains("was retained"));
+
+        let unknown = format_rollback_failure(
+            "/tmp/wt",
+            Some("feat/a"),
+            Err(std::io::ErrorKind::NotFound),
+            &base_err(RollbackBranchState::Unknown),
+        );
+        assert!(unknown.contains("state of branch Some(\"feat/a\") could not be verified"));
+        assert!(!unknown.contains("was retained"));
+
+        let other = WorktreeError::DirtyWorktree;
+        assert!(
+            format_rollback_failure("/tmp/wt", Some("feat/a"), Ok(()), &other)
+                .contains("retained worktree at /tmp/wt")
+        );
+        assert!(
+            format_rollback_failure(
+                "/tmp/wt",
+                Some("feat/a"),
+                Err(std::io::ErrorKind::NotFound),
+                &other
+            )
+            .contains("worktree at /tmp/wt is no longer present")
+        );
+        assert!(
+            format_rollback_failure(
+                "/tmp/wt",
+                Some("feat/a"),
+                Err(std::io::ErrorKind::PermissionDenied),
+                &other
+            )
+            .contains("worktree state at /tmp/wt could not be verified (PermissionDenied)")
+        );
+    }
 }

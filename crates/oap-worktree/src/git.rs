@@ -2,10 +2,10 @@
 //! turn-only diff extraction, safe commits, and PR delegation.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ffi::OsStr;
-use std::io::Read;
+use std::ffi::{OsStr, OsString};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use data_encoding::HEXLOWER;
@@ -14,7 +14,7 @@ use oap_domain::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::error::WorktreeError;
+use crate::error::{RollbackBranchState, WorktreeError};
 
 /// Default maximum total bytes of unified patch bodies included in a [`DiffResponse`].
 pub const DEFAULT_MAX_PATCH_BYTES: usize = 512 * 1024;
@@ -30,6 +30,63 @@ const SCAN_OVERLAP_BYTES: usize = 1024;
 const MAX_SYMLINK_HOPS: usize = 40;
 const LOCAL_RECEIVE_PACK_ARG: &str = "--receive-pack=git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c receive.denyCurrentBranch=refuse receive-pack";
 
+/// Expected `HEAD` state of a Git worktree captured before rollback or checked removal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeHead {
+    /// `HEAD` points to an unborn branch (no commit yet).
+    Unborn,
+    /// `HEAD` points at an exact commit object ID.
+    Commit(String),
+}
+
+impl WorktreeHead {
+    /// Converts an optional commit SHA into a [`WorktreeHead`], treating `None`, empty strings,
+    /// and all-zero OIDs as [`Self::Unborn`].
+    #[must_use]
+    pub fn from_option(head_sha: Option<String>) -> Self {
+        match head_sha.filter(|s| !is_all_zero_oid_or_empty(s)) {
+            Some(sha) => Self::Commit(sha),
+            None => Self::Unborn,
+        }
+    }
+}
+
+/// Expected Git worktree identity captured before a rollback or checked removal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeIdentity {
+    /// Expected short branch name (`None` when detached; `Some(name)` when on a branch,
+    /// including an unborn branch).
+    pub branch: Option<String>,
+    /// Expected `HEAD` state (`Unborn` or exact commit SHA).
+    pub head: WorktreeHead,
+}
+
+enum HostHome {
+    Env,
+    #[cfg(test)]
+    Explicit(Option<PathBuf>),
+}
+
+/// Stage at which tainted worktree creation cleanup is invoked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaintedCleanupStage {
+    /// Immediately after `git worktree add --no-checkout` failed config validation (only `.git`
+    /// expected on disk).
+    NoCheckout,
+    /// After `git read-tree -m -u <pinned_sha>` failed while leaving an empty index and only
+    /// unmodified pinned files on disk.
+    PartialCheckout,
+    /// After `git read-tree -m -u <pinned_sha>` failed during checkout with a populated index.
+    PostReset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemovalMode {
+    Safe,
+    Force,
+    Rollback,
+    Tainted(TaintedCleanupStage),
+}
 /// Outcome of probing whether a directory lies inside a safe, readable Git repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitProbe {
@@ -366,18 +423,20 @@ pub fn current_head(dir: &Path) -> Result<Option<String>, WorktreeError> {
         .args(["rev-parse", "--verify", "--quiet", "HEAD"])
         .output()?;
     if out.status.success() {
-        let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if sha.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(sha))
-        }
-    } else {
-        Ok(None)
+        let sha = std::str::from_utf8(&out.stdout)
+            .map_err(|_| WorktreeError::InvalidRef("HEAD object id is not valid UTF-8"))?
+            .trim();
+        validate_commit_sha(sha)?;
+        return Ok(Some(sha.to_owned()));
     }
+    if out.status.code() == Some(1) && out.stderr.is_empty() {
+        return Ok(None);
+    }
+    Err(git_failed("rev-parse", &out.stderr))
 }
 
-/// Returns the current branch name (`None` when detached or unborn).
+/// Returns the current short branch name (`None` when detached; returns `Some(name)` when on a
+/// branch, including an unborn branch).
 pub fn current_branch(dir: &Path) -> Result<Option<String>, WorktreeError> {
     ensure_git_repo(dir)?;
     let out = git_cmd(dir)?
@@ -386,8 +445,11 @@ pub fn current_branch(dir: &Path) -> Result<Option<String>, WorktreeError> {
     if out.status.success() {
         let raw = std::str::from_utf8(&out.stdout)
             .map_err(|_| WorktreeError::InvalidRef("branch name is not valid UTF-8"))?;
-        let without_lf = raw.strip_suffix('\n').unwrap_or(raw);
-        let full = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+        let full = raw
+            .strip_suffix('\n')
+            .unwrap_or(raw)
+            .strip_suffix('\r')
+            .unwrap_or_else(|| raw.strip_suffix('\n').unwrap_or(raw));
         let Some(name) = full.strip_prefix("refs/heads/") else {
             return Ok(None);
         };
@@ -397,8 +459,10 @@ pub fn current_branch(dir: &Path) -> Result<Option<String>, WorktreeError> {
             validate_ref_name(name)?;
             Ok(Some(name.to_owned()))
         }
-    } else {
+    } else if out.status.code() == Some(1) && out.stderr.is_empty() {
         Ok(None)
+    } else {
+        Err(git_failed("symbolic-ref", &out.stderr))
     }
 }
 
@@ -491,8 +555,8 @@ fn is_verified_linked_worktree_dir(dir: &Path) -> bool {
 
 fn list_worktrees_raw(repo_root: &Path) -> Result<Vec<WorktreeInfo>, WorktreeError> {
     ensure_git_repo(repo_root)?;
-    let raw = git_output(repo_root, "worktree", &["list", "--porcelain"])?;
-    Ok(parse_worktree_porcelain(&raw))
+    let raw = git_output_bytes(repo_root, "worktree", &["list", "--porcelain", "-z"])?;
+    parse_worktree_porcelain_z(&raw)
 }
 
 /// Lists safe Git worktrees associated with `repo_root`, skipping nested linked worktrees and
@@ -550,12 +614,135 @@ pub fn preserve_reclaimed_commit(
     Ok(ref_name)
 }
 
+fn prepare_worktree_add_args(
+    repo_root: &Path,
+    target_str: &str,
+    branch: Option<&str>,
+    base_ref: Option<&str>,
+) -> Result<(Vec<String>, Option<String>, WorktreeIdentity), WorktreeError> {
+    let mut args: Vec<String> = vec![
+        "worktree".to_owned(),
+        "add".to_owned(),
+        "--no-checkout".to_owned(),
+    ];
+    let (created_branch, expected_initial) = if let Some(b) = branch {
+        if branch_exists(repo_root, b)? {
+            let full_ref = format!("refs/heads/{b}");
+            let eff_branch = match read_symbolic_ref_base(repo_root, &full_ref)? {
+                Some(target_full) => match target_full.strip_prefix("refs/heads/") {
+                    Some(name) if !name.is_empty() => {
+                        validate_ref_name(name)?;
+                        Some(name.to_owned())
+                    }
+                    _ => None,
+                },
+                None => Some(b.to_owned()),
+            };
+            let head = read_ref_state_base(repo_root, &full_ref)?;
+            args.push(target_str.to_owned());
+            args.push(b.to_owned());
+            (
+                None,
+                WorktreeIdentity {
+                    branch: eff_branch,
+                    head,
+                },
+            )
+        } else {
+            let start_head = read_commit_oid_base(repo_root, base_ref.unwrap_or("HEAD"))?;
+            if base_ref.is_some() && start_head == WorktreeHead::Unborn {
+                return Err(WorktreeError::InvalidRef(
+                    "base_ref does not resolve to a commit",
+                ));
+            }
+            args.push("--no-track".to_owned());
+            args.push("-b".to_owned());
+            args.push(b.to_owned());
+            args.push(target_str.to_owned());
+            if let WorktreeHead::Commit(ref sha) = start_head {
+                args.push(sha.clone());
+            }
+            (
+                Some(b.to_owned()),
+                WorktreeIdentity {
+                    branch: Some(b.to_owned()),
+                    head: start_head,
+                },
+            )
+        }
+    } else {
+        let start_head = read_commit_oid_base(repo_root, base_ref.unwrap_or("HEAD"))?;
+        if base_ref.is_some() && start_head == WorktreeHead::Unborn {
+            return Err(WorktreeError::InvalidRef(
+                "base_ref does not resolve to a commit",
+            ));
+        }
+        args.push("--detach".to_owned());
+        args.push(target_str.to_owned());
+        if let WorktreeHead::Commit(ref sha) = start_head {
+            args.push(sha.clone());
+        }
+        (
+            None,
+            WorktreeIdentity {
+                branch: None,
+                head: start_head,
+            },
+        )
+    };
+    Ok((args, created_branch, expected_initial))
+}
+
+fn describe_worktree_path_presence(path: &Path) -> (&'static str, &'static str) {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => ("retained worktree at", ""),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            ("worktree at", " is no longer present")
+        }
+        Err(_) => ("worktree state could not be verified at", ""),
+    }
+}
+
+fn verify_provisioned_identity(
+    canonical_target: &Path,
+    created_branch: Option<&str>,
+    expected_initial: &WorktreeIdentity,
+    phase: &str,
+) -> Result<WorktreeIdentity, WorktreeError> {
+    let observed = match read_head_and_branch_base(canonical_target) {
+        Ok(id) => id,
+        Err(id_err) => {
+            let (prefix, suffix) = describe_worktree_path_presence(canonical_target);
+            eprintln!(
+                "oap-worktree: {prefix} {}{suffix} (branch={created_branch:?}): could not verify {phase} identity: {id_err}",
+                canonical_target.display()
+            );
+            return Err(id_err);
+        }
+    };
+    if observed != *expected_initial {
+        let (prefix, suffix) = describe_worktree_path_presence(canonical_target);
+        eprintln!(
+            "oap-worktree: {prefix} {}{suffix} (branch={created_branch:?}): worktree branch or HEAD changed during provisioning",
+            canonical_target.display()
+        );
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree branch or HEAD changed during provisioning",
+        ));
+    }
+    Ok(observed)
+}
+
 /// Creates a new isolated Git worktree at `target_dir`.
 ///
-/// Uses `git worktree add --no-checkout` first, validates repo/worktree/conditional-include
-/// Git configuration inside the newly created worktree (catching `[includeIf "onbranch:..."]`
-/// and `[includeIf "gitdir:..."]` before any smudge filter can execute), rolls back on failure,
-/// and only then populates the working tree via `git reset --hard HEAD`.
+/// Pins the starting commit OID before running `git worktree add --no-checkout` (passing
+/// `--no-track` for new branches so `branch.autoSetupMerge` cannot leave tracking config behind),
+/// validates repo/worktree/conditional-include Git configuration inside the newly created worktree
+/// (catching `[includeIf "onbranch:..."]` and `[includeIf "gitdir:..."]` before any smudge filter
+/// can execute), verifies effective git/common/toplevel directories and an untouched no-checkout
+/// slot before running `git read-tree -m -u <pinned_sha>` (bound explicitly to the verified
+/// `--git-dir` and `--work-tree`, honoring `sparse-checkout`), and re-verifies the backlink and
+/// final identity pair. See `docs/v2/SECURITY.md` §2.4 and §6.5 for the threat-model boundary.
 pub fn add_worktree(
     repo_root: &Path,
     target_dir: &Path,
@@ -569,71 +756,87 @@ pub fn add_worktree(
     if let Some(base) = base_ref {
         validate_ref_name(base)?;
     }
-    if let Some(parent) = target_dir.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let target_str = target_dir
+    let final_target = resolve_and_prepare_add_target(repo_root, target_dir)?;
+    let target_str = final_target
         .to_str()
         .ok_or(WorktreeError::InvalidPath("worktree path is not UTF-8"))?;
-    let mut args: Vec<&str> = vec!["worktree", "add", "--no-checkout"];
-    let created_branch = if let Some(b) = branch {
-        if branch_exists(repo_root, b)? {
-            args.push(target_str);
-            args.push(b);
-            None
-        } else {
-            args.push("-b");
-            args.push(b);
-            args.push(target_str);
-            if let Some(base) = base_ref {
-                args.push(base);
-            }
-            Some(b.to_owned())
-        }
-    } else {
-        args.push("--detach");
-        args.push(target_str);
-        if let Some(base) = base_ref {
-            args.push(base);
-        }
-        None
-    };
+    let (args, created_branch, expected_initial) =
+        prepare_worktree_add_args(repo_root, target_str, branch, base_ref)?;
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    git_run(repo_root, "worktree add", &arg_refs)?;
 
-    git_run(repo_root, "worktree add", &args)?;
-
-    let canonical_target = target_dir
+    let canonical_target = final_target
         .canonicalize()
-        .unwrap_or_else(|_| target_dir.to_path_buf());
+        .unwrap_or_else(|_| final_target.clone());
 
     // Inspect the newly created worktree's effective `local` + `worktree` config (including any
     // branch/gitdir `[includeIf]` directives) BEFORE checking out files so smudge filters cannot run.
     if let Err(err) = reject_repo_local_exec_config(&canonical_target) {
-        cleanup_tainted_worktree_best_effort(
+        cleanup_tainted_on_failure(
             repo_root,
             &canonical_target,
             created_branch.as_deref(),
+            &expected_initial,
+            TaintedCleanupStage::NoCheckout,
         );
         return Err(err);
     }
 
-    let head_sha = current_head(&canonical_target)?;
-    if head_sha.is_some()
-        && let Err(err) = git_run(&canonical_target, "reset", &["reset", "--hard", "HEAD"])
-    {
-        cleanup_tainted_worktree_best_effort(
-            repo_root,
-            &canonical_target,
-            created_branch.as_deref(),
+    verify_provisioned_identity(
+        &canonical_target,
+        created_branch.as_deref(),
+        &expected_initial,
+        "provisioning",
+    )?;
+    let canon_gitdir =
+        verify_backlink_or_log(repo_root, &canonical_target, created_branch.as_deref())?;
+
+    if let Err(err) = check_tainted_stage_clean(
+        &canonical_target,
+        &canon_gitdir,
+        &expected_initial.head,
+        TaintedCleanupStage::NoCheckout,
+    ) {
+        log_refused_initial_slot(&canonical_target, created_branch.as_deref(), &err);
+        return Err(err);
+    }
+    let verified_gd =
+        verify_backlink_or_log(repo_root, &canonical_target, created_branch.as_deref())?;
+    if verified_gd != canon_gitdir {
+        let err = WorktreeError::UnsafeRemoval(
+            "worktree git directory, common directory, or working tree does not match target",
         );
+        log_refused_initial_slot(&canonical_target, created_branch.as_deref(), &err);
         return Err(err);
     }
 
-    let actual_branch = current_branch(&canonical_target)?;
+    if let WorktreeHead::Commit(ref pinned_sha) = expected_initial.head {
+        checkout_initial_worktree(
+            repo_root,
+            &canonical_target,
+            &canon_gitdir,
+            created_branch.as_deref(),
+            &expected_initial,
+            pinned_sha,
+        )?;
+    }
+
+    let _ = verify_backlink_or_log(repo_root, &canonical_target, created_branch.as_deref())?;
+
+    let final_identity = verify_provisioned_identity(
+        &canonical_target,
+        created_branch.as_deref(),
+        &expected_initial,
+        "final",
+    )?;
+    let head_sha = match final_identity.head {
+        WorktreeHead::Commit(sha) => Some(sha),
+        WorktreeHead::Unborn => None,
+    };
     Ok(WorktreeInfo {
         path: canonical_target,
         head_sha,
-        branch: actual_branch,
+        branch: final_identity.branch,
         created_branch,
         bare: false,
         locked: false,
@@ -641,27 +844,2695 @@ pub fn add_worktree(
     })
 }
 
-/// Removes a freshly created worktree whose config check failed using `git_base_cmd` directly
-/// (never calling `git_cmd` on the tainted worktree) without running checkout/filters.
-fn cleanup_tainted_worktree_best_effort(
+fn check_add_target_not_protected(
+    candidate: &Path,
+    canon_repo: &Path,
+    canon_home: &Path,
+) -> Result<(), WorktreeError> {
+    if candidate.parent().is_none() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "cannot create worktree at filesystem root",
+        ));
+    }
+    if candidate == canon_repo || canon_repo.starts_with(candidate) {
+        return Err(WorktreeError::UnsafeRemoval(
+            "cannot create worktree at repository root or an ancestor of it",
+        ));
+    }
+    if candidate == canon_home || canon_home.starts_with(candidate) {
+        return Err(WorktreeError::UnsafeRemoval(
+            "cannot create worktree at host home directory or an ancestor of it",
+        ));
+    }
+    Ok(())
+}
+
+fn reject_if_symlink(path: &Path) -> Result<(), WorktreeError> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree path must not be a symlink",
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_and_prepare_add_target(
+    repo_root: &Path,
+    target_dir: &Path,
+) -> Result<PathBuf, WorktreeError> {
+    if target_dir.as_os_str().is_empty() {
+        return Err(WorktreeError::UnsafeRemoval("worktree path is empty"));
+    }
+    let canon_home = resolve_host_home(&HostHome::Env)?;
+    let canon_repo = std::fs::canonicalize(repo_root)?;
+    let raw_abs = if target_dir.is_absolute() {
+        target_dir.to_path_buf()
+    } else {
+        canon_repo.join(target_dir)
+    };
+    let mut resolved = PathBuf::new();
+    for component in raw_abs.components() {
+        match component {
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(seg) => resolved.push(seg),
+            Component::ParentDir => {
+                let meta = std::fs::metadata(&resolved).map_err(|_| {
+                    WorktreeError::UnsafeRemoval(
+                        "worktree path contains unresolved parent traversal",
+                    )
+                })?;
+                if !meta.is_dir() {
+                    return Err(WorktreeError::UnsafeRemoval(
+                        "worktree path parent traversal crosses non-directory",
+                    ));
+                }
+                if resolved.parent().is_none() {
+                    return Err(WorktreeError::UnsafeRemoval(
+                        "cannot create worktree at filesystem root",
+                    ));
+                }
+                resolved = std::fs::canonicalize(resolved.join(".."))?;
+            }
+        }
+    }
+    if resolved.as_os_str().is_empty() || resolved.parent().is_none() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "cannot create worktree at filesystem root",
+        ));
+    }
+    reject_if_symlink(&resolved)?;
+    check_add_target_not_protected(
+        &canonicalize_best_effort(&resolved),
+        &canon_repo,
+        &canon_home,
+    )?;
+    let Some(parent) = resolved.parent() else {
+        return Err(WorktreeError::UnsafeRemoval(
+            "cannot create worktree at filesystem root",
+        ));
+    };
+    std::fs::create_dir_all(parent)?;
+    reject_if_symlink(&resolved)?;
+    let Some(name) = resolved.file_name() else {
+        return Err(WorktreeError::UnsafeRemoval(
+            "cannot create worktree at filesystem root",
+        ));
+    };
+    let final_target = std::fs::canonicalize(parent)?.join(name);
+    reject_if_symlink(&final_target)?;
+    check_add_target_not_protected(&final_target, &canon_repo, &canon_home)?;
+    Ok(final_target)
+}
+
+fn select_failed_checkout_cleanup_stage(
+    canonical_target: &Path,
+    canon_gitdir: &Path,
+) -> TaintedCleanupStage {
+    if check_index_clean_base(canonical_target, canon_gitdir, EMPTY_TREE_SHA, true).is_ok() {
+        if verify_target_contains_only_dot_git(canonical_target).is_ok() {
+            TaintedCleanupStage::NoCheckout
+        } else {
+            TaintedCleanupStage::PartialCheckout
+        }
+    } else {
+        TaintedCleanupStage::PostReset
+    }
+}
+
+fn checkout_initial_worktree(
+    repo_root: &Path,
+    canonical_target: &Path,
+    canon_gitdir: &Path,
+    created_branch: Option<&str>,
+    expected_initial: &WorktreeIdentity,
+    pinned_sha: &str,
+) -> Result<(), WorktreeError> {
+    let mut cmd = match git_bound_cmd(canonical_target, canon_gitdir) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            cleanup_tainted_on_failure(
+                repo_root,
+                canonical_target,
+                created_branch,
+                expected_initial,
+                TaintedCleanupStage::NoCheckout,
+            );
+            return Err(err);
+        }
+    };
+    let out = match cmd.args(["read-tree", "-m", "-u", pinned_sha]).output() {
+        Ok(out) => out,
+        Err(io_err) => {
+            let stage = select_failed_checkout_cleanup_stage(canonical_target, canon_gitdir);
+            cleanup_tainted_on_failure(
+                repo_root,
+                canonical_target,
+                created_branch,
+                expected_initial,
+                stage,
+            );
+            return Err(WorktreeError::Io(io_err));
+        }
+    };
+    if !out.status.success() {
+        let stage = select_failed_checkout_cleanup_stage(canonical_target, canon_gitdir);
+        cleanup_tainted_on_failure(
+            repo_root,
+            canonical_target,
+            created_branch,
+            expected_initial,
+            stage,
+        );
+        return Err(git_failed("read-tree", &out.stderr));
+    }
+    Ok(())
+}
+
+fn verify_backlink_or_log(
+    repo_root: &Path,
+    canonical_target: &Path,
+    created_branch: Option<&str>,
+) -> Result<PathBuf, WorktreeError> {
+    verify_worktree_backlink_in_repo(repo_root, canonical_target).inspect_err(|err| {
+        let (prefix, suffix) = describe_worktree_path_presence(canonical_target);
+        eprintln!(
+            "oap-worktree: {prefix} {}{suffix} (branch={created_branch:?}): {err}",
+            canonical_target.display()
+        );
+    })
+}
+
+fn verify_target_contains_only_dot_git(canon_target: &Path) -> Result<(), WorktreeError> {
+    for entry in std::fs::read_dir(canon_target)? {
+        let entry = entry?;
+        if entry.file_name() != OsStr::new(".git") {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+    }
+    Ok(())
+}
+
+fn log_refused_initial_slot(
+    canon_target: &Path,
+    created_branch: Option<&str>,
+    err: &WorktreeError,
+) {
+    let (prefix, suffix) = describe_worktree_path_presence(canon_target);
+    eprintln!(
+        "oap-worktree: {prefix} {}{suffix} (branch={created_branch:?}): refusing initial checkout into slot: {err}",
+        canon_target.display()
+    );
+}
+
+fn cleanup_tainted_on_failure(
     repo_root: &Path,
     worktree_path: &Path,
     created_branch: Option<&str>,
+    identity: &WorktreeIdentity,
+    stage: TaintedCleanupStage,
 ) {
-    if let Some(target_str) = worktree_path.to_str() {
-        let _ = git_base_cmd(repo_root)
-            .args(["worktree", "remove", "--force", target_str])
-            .output();
+    if let Err(rb_err) =
+        cleanup_tainted_worktree(repo_root, worktree_path, created_branch, identity, stage)
+    {
+        match rb_err {
+            WorktreeError::RollbackBranchCleanupFailed { state, source } => {
+                eprintln!(
+                    "oap-worktree: worktree at {} was removed; created branch cleanup failed for {created_branch:?} ({state}): {source}",
+                    worktree_path.display()
+                );
+            }
+            other => {
+                let (prefix, suffix) = describe_worktree_path_presence(worktree_path);
+                eprintln!(
+                    "oap-worktree: {prefix} {}{suffix} (branch={created_branch:?}): {other}",
+                    worktree_path.display()
+                );
+            }
+        }
     }
-    if worktree_path.exists() {
-        let _ = std::fs::remove_dir_all(worktree_path);
-        let _ = git_base_cmd(repo_root).args(["worktree", "prune"]).output();
+}
+
+fn is_all_zero_oid_or_empty(raw: &str) -> bool {
+    raw.is_empty() || ((raw.len() == 40 || raw.len() == 64) && raw.bytes().all(|b| b == b'0'))
+}
+
+fn head_matches_expected(actual_sha: Option<&str>, expected: &WorktreeHead) -> bool {
+    match expected {
+        WorktreeHead::Unborn => actual_sha.is_none(),
+        WorktreeHead::Commit(exp) => actual_sha == Some(exp.as_str()),
     }
+}
+
+// Fallible on non-Unix targets where non-UTF-8 paths are rejected.
+#[cfg_attr(unix, allow(clippy::unnecessary_wraps))]
+fn bytes_to_path(bytes: &[u8]) -> Result<PathBuf, WorktreeError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(PathBuf::from(OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        let s = std::str::from_utf8(bytes)
+            .map_err(|_| WorktreeError::InvalidPath("worktree path is not UTF-8"))?;
+        Ok(PathBuf::from(s))
+    }
+}
+
+// Fallible on non-Unix targets where non-UTF-8 paths cannot be borrowed as UTF-8 bytes.
+#[cfg_attr(unix, allow(clippy::unnecessary_wraps))]
+fn os_str_to_bytes(s: &OsStr) -> Result<&[u8], WorktreeError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(s.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        s.to_str()
+            .map(str::as_bytes)
+            .ok_or(WorktreeError::InvalidPath("worktree path is not UTF-8"))
+    }
+}
+
+fn read_commit_oid_base(dir: &Path, spec: &str) -> Result<WorktreeHead, WorktreeError> {
+    let commit_spec = format!("{spec}^{{commit}}");
+    read_ref_state_base(dir, &commit_spec)
+}
+
+fn resolve_host_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let raw = std::env::var_os("USERPROFILE")?;
+    #[cfg(not(windows))]
+    let raw = std::env::var_os("HOME")?;
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() || !path.is_dir() {
+        return None;
+    }
+    std::fs::canonicalize(path).ok()
+}
+
+fn resolve_host_home(source: &HostHome) -> Result<PathBuf, WorktreeError> {
+    match source {
+        HostHome::Env => resolve_host_home_dir().ok_or(WorktreeError::UnsafeRemoval(
+            "host home directory could not be resolved",
+        )),
+        #[cfg(test)]
+        HostHome::Explicit(Some(h)) if h.is_absolute() && h.is_dir() => std::fs::canonicalize(h)
+            .map_err(|_| WorktreeError::UnsafeRemoval("host home directory could not be resolved")),
+        #[cfg(test)]
+        HostHome::Explicit(_) => Err(WorktreeError::UnsafeRemoval(
+            "host home directory could not be resolved",
+        )),
+    }
+}
+
+fn read_ref_state_base(dir: &Path, ref_name: &str) -> Result<WorktreeHead, WorktreeError> {
+    let out = git_base_cmd(dir)
+        .args(["rev-parse", "--verify", "--quiet", ref_name])
+        .output()?;
+    if out.status.success() {
+        let sha = std::str::from_utf8(&out.stdout)
+            .map_err(|_| WorktreeError::InvalidRef("ref object id is not valid UTF-8"))?
+            .trim();
+        validate_commit_sha(sha)?;
+        return Ok(WorktreeHead::Commit(sha.to_owned()));
+    }
+    if out.status.code() == Some(1) && out.stderr.is_empty() {
+        return Ok(WorktreeHead::Unborn);
+    }
+    Err(git_failed("rev-parse", &out.stderr))
+}
+
+fn read_symbolic_ref_base(dir: &Path, ref_name: &str) -> Result<Option<String>, WorktreeError> {
+    let out = git_base_cmd(dir)
+        .args(["symbolic-ref", "--quiet", ref_name])
+        .output()?;
+    if out.status.success() {
+        let raw = std::str::from_utf8(&out.stdout)
+            .map_err(|_| WorktreeError::InvalidRef("symbolic ref target is not valid UTF-8"))?;
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return Err(WorktreeError::GitCommandFailed {
+                command: "symbolic-ref",
+                detail: "symbolic-ref returned empty target".to_owned(),
+            });
+        }
+        return Ok(Some(trimmed.to_owned()));
+    }
+    if out.status.code() == Some(1) && out.stderr.is_empty() {
+        return Ok(None);
+    }
+    Err(git_failed("symbolic-ref", &out.stderr))
+}
+
+fn read_head_and_branch_base(dir: &Path) -> Result<WorktreeIdentity, WorktreeError> {
+    let branch_before = read_symbolic_ref_base(dir, "HEAD")?;
+    let head = read_ref_state_base(dir, "HEAD")?;
+    let branch_after = read_symbolic_ref_base(dir, "HEAD")?;
+    if branch_before != branch_after {
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree branch or HEAD changed during identity check",
+        ));
+    }
+    let branch = match branch_before {
+        Some(full) => match full.strip_prefix("refs/heads/") {
+            Some(name) if !name.is_empty() => {
+                validate_ref_name(name)?;
+                Some(name.to_owned())
+            }
+            _ => None,
+        },
+        None => None,
+    };
+    Ok(WorktreeIdentity { branch, head })
+}
+
+fn list_worktrees_raw_base(repo_root: &Path) -> Result<Vec<WorktreeInfo>, WorktreeError> {
+    let out = git_base_cmd(repo_root)
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .output()?;
+    if !out.status.success() {
+        return Err(git_failed("worktree", &out.stderr));
+    }
+    parse_worktree_porcelain_z(&out.stdout)
+}
+
+fn canonicalize_strict_opt(path: &Path) -> Result<Option<PathBuf>, WorktreeError> {
+    match std::fs::canonicalize(path) {
+        Ok(c) => Ok(Some(c)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(WorktreeError::Io(err)),
+    }
+}
+
+fn resolve_git_common_dir_base(repo_root: &Path) -> Result<PathBuf, WorktreeError> {
+    let out = git_base_cmd(repo_root)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()?;
+    if !out.status.success() {
+        return Err(git_failed("rev-parse", &out.stderr));
+    }
+    let stripped = strip_single_output_eol(&out.stdout);
+    if stripped.is_empty() {
+        return Err(WorktreeError::GitCommandFailed {
+            command: "rev-parse",
+            detail: "git rev-parse returned empty git-common-dir".to_owned(),
+        });
+    }
+    let common_path = bytes_to_path(stripped)?;
+    std::fs::canonicalize(common_path).map_err(WorktreeError::Io)
+}
+
+fn strip_single_output_eol(bytes: &[u8]) -> &[u8] {
+    #[cfg(unix)]
+    {
+        bytes.strip_suffix(b"\n").unwrap_or(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        strip_single_crlf_end(bytes)
+    }
+}
+
+fn strip_output_field(bytes: &[u8]) -> &[u8] {
+    #[cfg(unix)]
+    {
+        bytes
+    }
+    #[cfg(not(unix))]
+    {
+        bytes.strip_suffix(b"\r").unwrap_or(bytes)
+    }
+}
+
+fn strip_single_crlf_end(bytes: &[u8]) -> &[u8] {
+    let without_lf = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    without_lf.strip_suffix(b"\r").unwrap_or(without_lf)
+}
+
+fn parse_admin_gitdir_entry(entry_path: &Path) -> Result<PathBuf, WorktreeError> {
+    let entry_meta = std::fs::symlink_metadata(entry_path).map_err(|_| {
+        WorktreeError::UnsafeRemoval("unreadable or tampered worktree admin registration")
+    })?;
+    if entry_meta.file_type().is_symlink() || !entry_meta.is_dir() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "unreadable or tampered worktree admin registration",
+        ));
+    }
+    let gitdir_file = entry_path.join("gitdir");
+    let gitdir_meta = std::fs::symlink_metadata(&gitdir_file).map_err(|_| {
+        WorktreeError::UnsafeRemoval("unreadable or tampered worktree admin registration")
+    })?;
+    if gitdir_meta.file_type().is_symlink() || !gitdir_meta.is_file() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "unreadable or tampered worktree admin registration",
+        ));
+    }
+    let raw_bytes = std::fs::read(&gitdir_file).map_err(|_| {
+        WorktreeError::UnsafeRemoval("unreadable or tampered worktree admin registration")
+    })?;
+    let trimmed = strip_single_crlf_end(&raw_bytes);
+    if trimmed.is_empty() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "unreadable or tampered worktree admin registration",
+        ));
+    }
+    let raw_dot_git = bytes_to_path(trimmed)?;
+    let resolved_dot_git = if raw_dot_git.is_relative() {
+        entry_path.join(raw_dot_git)
+    } else {
+        raw_dot_git
+    };
+    if resolved_dot_git.file_name() != Some(OsStr::new(".git")) {
+        return Err(WorktreeError::UnsafeRemoval(
+            "unreadable or tampered worktree admin registration",
+        ));
+    }
+    let Some(expected_wt_path) = resolved_dot_git.parent() else {
+        return Err(WorktreeError::UnsafeRemoval(
+            "unreadable or tampered worktree admin registration",
+        ));
+    };
+    if expected_wt_path.as_os_str().is_empty() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "unreadable or tampered worktree admin registration",
+        ));
+    }
+    Ok(expected_wt_path.to_path_buf())
+}
+
+fn is_path_strictly_inside(candidate: &Path, canon_target: &Path) -> Result<bool, WorktreeError> {
+    if let Some(canon_cand) = canonicalize_strict_opt(candidate)? {
+        return Ok(canon_cand != canon_target && canon_cand.starts_with(canon_target));
+    }
+    let norm: PathBuf = candidate.components().collect();
+    let best = canonicalize_best_effort(candidate);
+    Ok((norm != canon_target && norm.starts_with(canon_target))
+        || (best != canon_target && best.starts_with(canon_target)))
+}
+
+fn paths_match_inventory_entry(
+    expected_wt_path: &Path,
+    expected_canon: Option<&Path>,
+    entry_path: &Path,
+    entry_canon: Option<&Path>,
+) -> bool {
+    if let (Some(ec), Some(rc)) = (expected_canon, entry_canon) {
+        return ec == rc;
+    }
+    let exp_norm: PathBuf = expected_wt_path.components().collect();
+    let ent_norm: PathBuf = entry_path.components().collect();
+    exp_norm == ent_norm
+        || canonicalize_best_effort(expected_wt_path) == canonicalize_best_effort(entry_path)
+}
+
+fn verify_worktree_inventory_complete(
+    repo_root: &Path,
+    canon_target: Option<&Path>,
+    raw: &[WorktreeInfo],
+) -> Result<(PathBuf, Vec<PathBuf>), WorktreeError> {
+    let canon_common_dir = resolve_git_common_dir_base(repo_root)?;
+    let wt_admin_root = canon_common_dir.join("worktrees");
+    let admin_meta = match std::fs::symlink_metadata(&wt_admin_root) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if raw.len() > 1 {
+                return Err(WorktreeError::UnsafeRemoval(
+                    "worktree inventory does not match admin registrations",
+                ));
+            }
+            return Ok((canon_common_dir, Vec::new()));
+        }
+        Err(_) => {
+            return Err(WorktreeError::UnsafeRemoval(
+                "unreadable or tampered worktree admin registration",
+            ));
+        }
+    };
+    if admin_meta.file_type().is_symlink() || !admin_meta.is_dir() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "unreadable or tampered worktree admin registration",
+        ));
+    }
+
+    let linked_raw = raw.get(1..).unwrap_or(&[]);
+    let mut linked_canon = Vec::with_capacity(linked_raw.len());
+    for wt in linked_raw {
+        linked_canon.push(canonicalize_strict_opt(&wt.path)?);
+    }
+
+    let mut admin_gitdirs = Vec::new();
+    let mut matched_raw_indices = BTreeSet::new();
+    for entry in std::fs::read_dir(&wt_admin_root).map_err(|_| {
+        WorktreeError::UnsafeRemoval("unreadable or tampered worktree admin registration")
+    })? {
+        let entry = entry.map_err(|_| {
+            WorktreeError::UnsafeRemoval("unreadable or tampered worktree admin registration")
+        })?;
+        let entry_path = entry.path();
+        let expected_wt_path = parse_admin_gitdir_entry(&entry_path)?;
+        if let Some(target) = canon_target
+            && is_path_strictly_inside(&expected_wt_path, target)?
+        {
+            return Err(WorktreeError::UnsafeRemoval(
+                "worktree contains a nested registered worktree",
+            ));
+        }
+        let expected_canon = canonicalize_strict_opt(&expected_wt_path)?;
+        let Some(matched_pos) = linked_raw.iter().enumerate().position(|(idx, wt)| {
+            !matched_raw_indices.contains(&idx)
+                && paths_match_inventory_entry(
+                    &expected_wt_path,
+                    expected_canon.as_deref(),
+                    &wt.path,
+                    linked_canon[idx].as_deref(),
+                )
+        }) else {
+            return Err(WorktreeError::UnsafeRemoval(
+                "worktree inventory does not match admin registrations",
+            ));
+        };
+        matched_raw_indices.insert(matched_pos);
+        admin_gitdirs.push(std::fs::canonicalize(&entry_path)?);
+    }
+    if matched_raw_indices.len() != linked_raw.len() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree inventory does not match admin registrations",
+        ));
+    }
+    Ok((canon_common_dir, admin_gitdirs))
+}
+
+fn verify_target_effective_git_dirs(
+    canon_target: &Path,
+    canon_gitdir: &Path,
+    canon_common_dir: &Path,
+) -> Result<(), WorktreeError> {
+    let commondir_file = canon_gitdir.join("commondir");
+    match std::fs::symlink_metadata(&commondir_file) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(WorktreeError::UnsafeRemoval(
+                    "worktree git directory or common directory points to a different repository",
+                ));
+            }
+            let raw = std::fs::read(&commondir_file)?;
+            let trimmed = strip_single_crlf_end(&raw);
+            if trimmed.is_empty() {
+                return Err(WorktreeError::UnsafeRemoval(
+                    "worktree git directory or common directory points to a different repository",
+                ));
+            }
+            let path = bytes_to_path(trimmed)?;
+            let resolved = if path.is_relative() {
+                canon_gitdir.join(path)
+            } else {
+                path
+            };
+            let canon_linked_common = std::fs::canonicalize(resolved).map_err(|_| {
+                WorktreeError::UnsafeRemoval(
+                    "worktree git directory or common directory points to a different repository",
+                )
+            })?;
+            if canon_linked_common != canon_common_dir {
+                return Err(WorktreeError::UnsafeRemoval(
+                    "worktree git directory or common directory points to a different repository",
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(WorktreeError::UnsafeRemoval(
+                "worktree git directory or common directory points to a different repository",
+            ));
+        }
+    }
+
+    let out = git_base_cmd(canon_target)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+            "--show-toplevel",
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(git_failed("rev-parse", &out.stderr));
+    }
+    let trimmed = strip_single_output_eol(&out.stdout);
+    let mut lines = trimmed.split(|&b| b == b'\n');
+    let (Some(gd_bytes), Some(cd_bytes), Some(top_bytes), None) =
+        (lines.next(), lines.next(), lines.next(), lines.next())
+    else {
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree git directory, common directory, or working tree does not match target",
+        ));
+    };
+    let effective_git_dir = std::fs::canonicalize(bytes_to_path(strip_output_field(gd_bytes))?)
+        .map_err(|_| {
+            WorktreeError::UnsafeRemoval(
+                "worktree git directory, common directory, or working tree does not match target",
+            )
+        })?;
+    let effective_common_dir = std::fs::canonicalize(bytes_to_path(strip_output_field(cd_bytes))?)
+        .map_err(|_| {
+            WorktreeError::UnsafeRemoval(
+                "worktree git directory, common directory, or working tree does not match target",
+            )
+        })?;
+    let effective_toplevel = std::fs::canonicalize(bytes_to_path(strip_output_field(top_bytes))?)
+        .map_err(|_| {
+        WorktreeError::UnsafeRemoval(
+            "worktree git directory, common directory, or working tree does not match target",
+        )
+    })?;
+    if effective_git_dir != canon_gitdir
+        || effective_common_dir != canon_common_dir
+        || effective_toplevel != canon_target
+    {
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree git directory, common directory, or working tree does not match target",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_worktree_backlink_in_repo(
+    repo_root: &Path,
+    canon_target: &Path,
+) -> Result<PathBuf, WorktreeError> {
+    let canon_common_dir = resolve_git_common_dir_base(repo_root)?;
+    let canon_wt_admin_root = canon_common_dir.join("worktrees");
+
+    let dot_git = canon_target.join(".git");
+    let dot_git_meta = std::fs::symlink_metadata(&dot_git)
+        .map_err(|_| WorktreeError::UnsafeRemoval("worktree .git backlink verification failed"))?;
+    if dot_git_meta.file_type().is_symlink() || !dot_git_meta.is_file() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree .git backlink verification failed",
+        ));
+    }
+
+    let raw_dot_git = std::fs::read(&dot_git)?;
+    let line_dot_git = strip_single_crlf_end(&raw_dot_git);
+    let Some(gitdir_bytes) = line_dot_git.strip_prefix(b"gitdir:") else {
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree .git backlink verification failed",
+        ));
+    };
+    let start = gitdir_bytes
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t'))
+        .unwrap_or(gitdir_bytes.len());
+    let target_bytes = &gitdir_bytes[start..];
+    if target_bytes.is_empty() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree .git backlink verification failed",
+        ));
+    }
+    let target_path = bytes_to_path(target_bytes)?;
+    let resolved_gitdir = if target_path.is_relative() {
+        canon_target.join(target_path)
+    } else {
+        target_path
+    };
+    let canon_gitdir = std::fs::canonicalize(&resolved_gitdir)
+        .map_err(|_| WorktreeError::UnsafeRemoval("worktree .git backlink verification failed"))?;
+    if !canon_gitdir.is_dir() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree .git backlink verification failed",
+        ));
+    }
+    if canon_gitdir.parent() != Some(canon_wt_admin_root.as_path()) {
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree .git backlink points to a different repository",
+        ));
+    }
+
+    let backlink_file = canon_gitdir.join("gitdir");
+    let backlink_meta = std::fs::symlink_metadata(&backlink_file)
+        .map_err(|_| WorktreeError::UnsafeRemoval("worktree .git backlink verification failed"))?;
+    if backlink_meta.file_type().is_symlink() || !backlink_meta.is_file() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree .git backlink verification failed",
+        ));
+    }
+    let raw_backlink = std::fs::read(&backlink_file)?;
+    let backlink_bytes = strip_single_crlf_end(&raw_backlink);
+    if backlink_bytes.is_empty() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree .git backlink verification failed",
+        ));
+    }
+    let backlink_path = bytes_to_path(backlink_bytes)?;
+    let resolved_backlink = if backlink_path.is_relative() {
+        canon_gitdir.join(backlink_path)
+    } else {
+        backlink_path
+    };
+    let canon_dot_git = std::fs::canonicalize(&dot_git)
+        .map_err(|_| WorktreeError::UnsafeRemoval("worktree .git backlink verification failed"))?;
+    let canon_backlink = std::fs::canonicalize(&resolved_backlink)
+        .map_err(|_| WorktreeError::UnsafeRemoval("worktree .git backlink verification failed"))?;
+    if canon_dot_git != canon_backlink {
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree .git backlink verification failed",
+        ));
+    }
+    verify_target_effective_git_dirs(canon_target, &canon_gitdir, &canon_common_dir)?;
+    Ok(canon_gitdir)
+}
+
+fn validate_created_branch(branch: &str) -> Result<(), WorktreeError> {
+    if branch == "HEAD" {
+        return Err(WorktreeError::InvalidRef(
+            "cannot delete HEAD during rollback",
+        ));
+    }
+    validate_ref_name(branch)
+}
+
+struct VerifiedWorktreeTarget {
+    matched_idx: usize,
+    canon_gitdir: PathBuf,
+    live_identity: WorktreeIdentity,
+}
+
+fn check_worktree_target_safety(
+    repo_root: &Path,
+    canon_repo: &Path,
+    canon_target: &Path,
+    canon_home: &Path,
+    raw: &[WorktreeInfo],
+    expected: Option<&WorktreeIdentity>,
+) -> Result<VerifiedWorktreeTarget, WorktreeError> {
+    if canon_target.parent().is_none() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "cannot remove filesystem root",
+        ));
+    }
+    if canon_target == canon_repo || canon_repo.starts_with(canon_target) {
+        return Err(WorktreeError::UnsafeRemoval(
+            "cannot remove repository root or an ancestor of it",
+        ));
+    }
+    if canon_target == canon_home || canon_home.starts_with(canon_target) {
+        return Err(WorktreeError::UnsafeRemoval(
+            "cannot remove host home directory or an ancestor of it",
+        ));
+    }
+
+    let _ = verify_worktree_inventory_complete(repo_root, Some(canon_target), raw)?;
+
+    let mut matched_entry: Option<(usize, &WorktreeInfo)> = None;
+    let mut canonical_entries = Vec::with_capacity(raw.len());
+    for (idx, wt) in raw.iter().enumerate() {
+        let wt_canon = canonicalize_strict_opt(&wt.path)?;
+        if wt_canon.as_deref() == Some(canon_target) {
+            if matched_entry.is_some() {
+                return Err(WorktreeError::UnsafeRemoval(
+                    "ambiguous duplicate worktree registration",
+                ));
+            }
+            matched_entry = Some((idx, wt));
+        }
+        canonical_entries.push(wt_canon);
+    }
+
+    let Some((matched_idx, matched)) = matched_entry else {
+        return Err(WorktreeError::WorktreeNotFound);
+    };
+    if matched_idx == 0 || matched.bare {
+        return Err(WorktreeError::UnsafeRemoval(
+            "cannot remove main or bare worktree",
+        ));
+    }
+    if matched.locked {
+        return Err(WorktreeError::UnsafeRemoval(
+            "cannot remove locked worktree",
+        ));
+    }
+
+    for (other_idx, other) in raw.iter().enumerate() {
+        if other_idx == matched_idx {
+            continue;
+        }
+        let is_nested = if let Some(other_canon) = &canonical_entries[other_idx] {
+            other_canon != canon_target && other_canon.starts_with(canon_target)
+        } else {
+            let other_norm: PathBuf = other.path.components().collect();
+            let other_best = canonicalize_best_effort(&other.path);
+            (other_norm != canon_target && other_norm.starts_with(canon_target))
+                || (other_best != canon_target && other_best.starts_with(canon_target))
+        };
+        if is_nested {
+            return Err(WorktreeError::UnsafeRemoval(
+                "worktree contains a nested registered worktree",
+            ));
+        }
+    }
+
+    let canon_gitdir = verify_worktree_backlink_in_repo(repo_root, canon_target)?;
+
+    let live_identity = read_head_and_branch_base(canon_target)?;
+    let live_head_opt = match &live_identity.head {
+        WorktreeHead::Unborn => None,
+        WorktreeHead::Commit(sha) => Some(sha.as_str()),
+    };
+    if live_identity.branch != matched.branch || live_head_opt != matched.head_sha.as_deref() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree identity changed or does not match registration",
+        ));
+    }
+    if let Some(exp) = expected
+        && (live_identity.branch != exp.branch || !head_matches_expected(live_head_opt, &exp.head))
+    {
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree branch or HEAD changed before removal",
+        ));
+    }
+
+    Ok(VerifiedWorktreeTarget {
+        matched_idx,
+        canon_gitdir,
+        live_identity,
+    })
+}
+
+fn check_rebase_dir_branch_in_use(rebase_dir: &Path, full_ref: &[u8]) -> Result<(), WorktreeError> {
+    let meta = match std::fs::symlink_metadata(rebase_dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => {
+            return Err(WorktreeError::UnsafeRemoval(
+                "could not verify branch exclusivity across worktrees",
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "could not verify branch exclusivity across worktrees",
+        ));
+    }
+    let head_name_file = rebase_dir.join("head-name");
+    let hn_meta = std::fs::symlink_metadata(&head_name_file).map_err(|_| {
+        WorktreeError::UnsafeRemoval("could not verify branch exclusivity across worktrees")
+    })?;
+    if hn_meta.file_type().is_symlink() || !hn_meta.is_file() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "could not verify branch exclusivity across worktrees",
+        ));
+    }
+    let hn_raw = std::fs::read(&head_name_file).map_err(|_| {
+        WorktreeError::UnsafeRemoval("could not verify branch exclusivity across worktrees")
+    })?;
+    if strip_single_crlf_end(&hn_raw) == full_ref {
+        return Err(WorktreeError::UnsafeRemoval(
+            "created branch is in use by a rebase in another worktree",
+        ));
+    }
+    let update_refs_file = rebase_dir.join("update-refs");
+    match std::fs::symlink_metadata(&update_refs_file) {
+        Ok(ur_meta) => {
+            if ur_meta.file_type().is_symlink() || !ur_meta.is_file() {
+                return Err(WorktreeError::UnsafeRemoval(
+                    "could not verify branch exclusivity across worktrees",
+                ));
+            }
+            let ur_raw = std::fs::read(&update_refs_file).map_err(|_| {
+                WorktreeError::UnsafeRemoval("could not verify branch exclusivity across worktrees")
+            })?;
+            if ur_raw
+                .split(|&b| b == b'\n')
+                .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == full_ref)
+            {
+                return Err(WorktreeError::UnsafeRemoval(
+                    "created branch is in use by a rebase in another worktree",
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(WorktreeError::UnsafeRemoval(
+                "could not verify branch exclusivity across worktrees",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_gitdir_branch_in_use(
+    gitdir: &Path,
+    full_ref: &[u8],
+    branch: &str,
+) -> Result<(), WorktreeError> {
+    let head_file = gitdir.join("HEAD");
+    let head_meta = std::fs::symlink_metadata(&head_file).map_err(|_| {
+        WorktreeError::UnsafeRemoval("could not verify branch exclusivity across worktrees")
+    })?;
+    if head_meta.file_type().is_symlink() || !head_meta.is_file() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "could not verify branch exclusivity across worktrees",
+        ));
+    }
+    let head_raw = std::fs::read(&head_file).map_err(|_| {
+        WorktreeError::UnsafeRemoval("could not verify branch exclusivity across worktrees")
+    })?;
+    if let Some(rest) = strip_single_crlf_end(&head_raw).strip_prefix(b"ref:") {
+        let start = rest
+            .iter()
+            .position(|b| !matches!(b, b' ' | b'\t'))
+            .unwrap_or(rest.len());
+        if &rest[start..] == full_ref {
+            return Err(WorktreeError::UnsafeRemoval(
+                "created branch is checked out in another worktree",
+            ));
+        }
+    }
+
+    for dir_name in ["rebase-merge", "rebase-apply"] {
+        check_rebase_dir_branch_in_use(&gitdir.join(dir_name), full_ref)?;
+    }
+
+    let bisect_file = gitdir.join("BISECT_START");
+    match std::fs::symlink_metadata(&bisect_file) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(WorktreeError::UnsafeRemoval(
+                    "could not verify branch exclusivity across worktrees",
+                ));
+            }
+            let bisect_raw = std::fs::read(&bisect_file).map_err(|_| {
+                WorktreeError::UnsafeRemoval("could not verify branch exclusivity across worktrees")
+            })?;
+            if strip_single_crlf_end(&bisect_raw) == branch.as_bytes() {
+                return Err(WorktreeError::UnsafeRemoval(
+                    "created branch is in use by a bisect in another worktree",
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(WorktreeError::UnsafeRemoval(
+                "could not verify branch exclusivity across worktrees",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_branch_unused_in_worktrees(
+    repo_root: &Path,
+    branch: &str,
+    exclude: Option<(&Path, &Path)>,
+    use_base_cmd: bool,
+) -> Result<(), WorktreeError> {
+    let raw = if use_base_cmd {
+        list_worktrees_raw_base(repo_root)?
+    } else {
+        list_worktrees_raw(repo_root)?
+    };
+    let (canon_common_dir, linked_gitdirs) =
+        verify_worktree_inventory_complete(repo_root, None, &raw)?;
+    let exclude_wt = exclude.map(|(wt, _)| wt);
+    let exclude_gd = exclude.map(|(_, gd)| gd);
+    for wt in &raw {
+        if let Some(ex_wt) = exclude_wt
+            && canonicalize_strict_opt(&wt.path)?.as_deref() == Some(ex_wt)
+        {
+            continue;
+        }
+        if wt.branch.as_deref() == Some(branch) {
+            return Err(WorktreeError::UnsafeRemoval(
+                "created branch is checked out in another worktree",
+            ));
+        }
+    }
+
+    let full_ref = format!("refs/heads/{branch}");
+    for gd in std::iter::once(canon_common_dir).chain(linked_gitdirs) {
+        if exclude_gd.is_some_and(|ex_gd| gd == ex_gd) {
+            continue;
+        }
+        check_gitdir_branch_in_use(&gd, full_ref.as_bytes(), branch)?;
+    }
+    Ok(())
+}
+
+fn validate_created_branch_before_removal(
+    repo_root: &Path,
+    branch: &str,
+    canon_target: &Path,
+    canon_gitdir: &Path,
+    matched_idx: usize,
+    raw: &[WorktreeInfo],
+    use_base_cmd: bool,
+) -> Result<(), WorktreeError> {
+    if raw[matched_idx].branch.as_deref() != Some(branch) {
+        return Err(WorktreeError::UnsafeRemoval(
+            "created branch does not match worktree branch",
+        ));
+    }
+    let ref_name = format!("refs/heads/{branch}");
+    if read_symbolic_ref_base(repo_root, &ref_name)?.is_some() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "created branch is a symbolic ref",
+        ));
+    }
+    verify_branch_unused_in_worktrees(
+        repo_root,
+        branch,
+        Some((canon_target, canon_gitdir)),
+        use_base_cmd,
+    )
+}
+
+fn check_unmerged_worktree(repo_root: &Path, canon_target: &Path) -> Result<(), WorktreeError> {
+    if let Some(wt_head) = current_head(canon_target)? {
+        let is_unmerged = match current_head(repo_root)? {
+            Some(main_head) => {
+                wt_head != main_head && !is_ancestor(repo_root, &wt_head, &main_head)?
+            }
+            None => true,
+        };
+        if is_unmerged {
+            return Err(WorktreeError::UnmergedWorktree);
+        }
+    }
+    Ok(())
+}
+
+fn check_no_untracked_or_ignored_files_base(
+    canon_target: &Path,
+    canon_gitdir: &Path,
+) -> Result<(), WorktreeError> {
+    let out = git_bound_base_cmd(canon_target, canon_gitdir)
+        .args(["-c", "core.ignorecase=false", "ls-files", "--others", "-z"])
+        .output()?;
+    if !out.status.success() {
+        return Err(git_failed("ls-files", &out.stderr));
+    }
+    if !out.stdout.is_empty() {
+        return Err(WorktreeError::DirtyWorktree);
+    }
+    Ok(())
+}
+
+fn run_git_with_nul_stdin<'a>(
+    cmd: &mut Command,
+    items: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<std::process::Output, WorktreeError> {
+    let mut tmp = tempfile::tempfile()?;
+    {
+        let mut writer = BufWriter::new(&mut tmp);
+        for item in items {
+            writer.write_all(item)?;
+            writer.write_all(b"\0")?;
+        }
+        writer.flush()?;
+    }
+    tmp.seek(SeekFrom::Start(0))?;
+    Ok(cmd.stdin(Stdio::from(tmp)).output()?)
+}
+
+fn check_index_clean_base(
+    canon_target: &Path,
+    canon_gitdir: &Path,
+    expected_tree: &str,
+    require_empty_index: bool,
+) -> Result<BTreeSet<Vec<u8>>, WorktreeError> {
+    let flags_out = git_bound_base_cmd(canon_target, canon_gitdir)
+        .args(["ls-files", "-v", "-z"])
+        .output()?;
+    if !flags_out.status.success() {
+        return Err(git_failed("ls-files", &flags_out.stderr));
+    }
+    if require_empty_index {
+        if !flags_out.stdout.is_empty() {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+        return Ok(BTreeSet::new());
+    }
+    let mut skip_worktree_paths = BTreeSet::new();
+    for entry in flags_out.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.starts_with(b"H ") {
+            continue;
+        }
+        if let Some(path) = entry.strip_prefix(b"S ")
+            && !path.is_empty()
+        {
+            skip_worktree_paths.insert(path.to_vec());
+            continue;
+        }
+        return Err(WorktreeError::DirtyWorktree);
+    }
+    if !skip_worktree_paths.is_empty() {
+        let sparse_cfg = git_bound_base_cmd(canon_target, canon_gitdir)
+            .args(["config", "--bool", "--get", "core.sparseCheckout"])
+            .output()?;
+        if !sparse_cfg.status.success() || sparse_cfg.stdout.trim_ascii() != b"true" {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+        let mut rules_cmd = git_bound_base_cmd(canon_target, canon_gitdir);
+        rules_cmd.args(["sparse-checkout", "check-rules", "-z"]);
+        let rules_out = run_git_with_nul_stdin(
+            &mut rules_cmd,
+            skip_worktree_paths.iter().map(Vec::as_slice),
+        )?;
+        if !rules_out.status.success() || !rules_out.stdout.is_empty() {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+    }
+    let diff_out = git_bound_base_cmd(canon_target, canon_gitdir)
+        .args([
+            "diff-index",
+            "--cached",
+            "--quiet",
+            "--ignore-submodules=none",
+            expected_tree,
+            "--",
+        ])
+        .output()?;
+    if diff_out.status.success() {
+        return Ok(skip_worktree_paths);
+    }
+    if diff_out.status.code() == Some(1) && diff_out.stderr.is_empty() {
+        return Err(WorktreeError::DirtyWorktree);
+    }
+    Err(git_failed("diff-index", &diff_out.stderr))
+}
+
+fn check_clean_status_porcelain_z(
+    canon_target: &Path,
+    canon_gitdir: &Path,
+    allow_worktree_delete_only: bool,
+) -> Result<(), WorktreeError> {
+    let out = git_bound_cmd(canon_target, canon_gitdir)?
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "-z",
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(git_failed("status", &out.stderr));
+    }
+    for entry in out.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        if !allow_worktree_delete_only || !entry.starts_with(b" D ") {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+    }
+    Ok(())
+}
+
+struct TreeManifest {
+    regular_files: Vec<Vec<u8>>,
+    symlinks: Vec<Vec<u8>>,
+    gitlinks: BTreeSet<Vec<u8>>,
+}
+
+fn list_tree_entries_base(
+    canon_gitdir: &Path,
+    expected_tree: &str,
+) -> Result<TreeManifest, WorktreeError> {
+    if expected_tree == EMPTY_TREE_SHA {
+        return Ok(TreeManifest {
+            regular_files: Vec::new(),
+            symlinks: Vec::new(),
+            gitlinks: BTreeSet::new(),
+        });
+    }
+    let out = git_base_cmd(canon_gitdir)
+        .arg("--git-dir")
+        .arg(canon_gitdir)
+        .args(["ls-tree", "-r", "-z", expected_tree])
+        .output()?;
+    if !out.status.success() {
+        return Err(git_failed("ls-tree", &out.stderr));
+    }
+    let mut regular_files = Vec::new();
+    let mut symlinks = Vec::new();
+    let mut gitlinks = BTreeSet::new();
+    for entry in out.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
+            return Err(WorktreeError::DirtyWorktree);
+        };
+        let header = &entry[..tab_pos];
+        let rel_path = &entry[tab_pos + 1..];
+        let mut fields = header.split(|&b| b == b' ');
+        let (Some(mode), Some(obj_type), Some(oid_bytes), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(WorktreeError::DirtyWorktree);
+        };
+        if rel_path.is_empty() {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+        let oid_hex = std::str::from_utf8(oid_bytes)
+            .map_err(|_| WorktreeError::DirtyWorktree)?
+            .to_ascii_lowercase();
+        validate_commit_sha(&oid_hex).map_err(|_| WorktreeError::DirtyWorktree)?;
+        if mode == b"160000" && obj_type == b"commit" {
+            if !gitlinks.insert(rel_path.to_vec()) {
+                return Err(WorktreeError::DirtyWorktree);
+            }
+        } else if obj_type == b"blob" && matches!(mode, b"100644" | b"100755") {
+            regular_files.push(rel_path.to_vec());
+        } else if obj_type == b"blob" && mode == b"120000" {
+            symlinks.push(rel_path.to_vec());
+        } else {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+    }
+    Ok(TreeManifest {
+        regular_files,
+        symlinks,
+        gitlinks,
+    })
+}
+
+fn check_partial_checkout_paths_in_manifest(
+    canon_target: &Path,
+    manifest: &TreeManifest,
+) -> Result<(), WorktreeError> {
+    let mut tracked_files = BTreeSet::new();
+    let mut allowed_dirs = BTreeSet::new();
+    for path in manifest.regular_files.iter().chain(&manifest.symlinks) {
+        tracked_files.insert(path.as_slice());
+        add_parent_prefixes(path, &mut allowed_dirs);
+    }
+    for path in &manifest.gitlinks {
+        add_parent_prefixes(path, &mut allowed_dirs);
+    }
+
+    let mut stack = vec![(canon_target.to_path_buf(), Vec::<u8>::new())];
+    while let Some((dir_path, rel_prefix)) = stack.pop() {
+        for entry in std::fs::read_dir(&dir_path)? {
+            let entry = entry?;
+            let name_os = entry.file_name();
+            let name_bytes = os_str_to_bytes(&name_os)?;
+            if rel_prefix.is_empty() && name_bytes == b".git" {
+                continue;
+            }
+            if name_bytes == b".git" {
+                return Err(WorktreeError::DirtyWorktree);
+            }
+            let mut rel = Vec::with_capacity(rel_prefix.len() + 1 + name_bytes.len());
+            if !rel_prefix.is_empty() {
+                rel.extend_from_slice(&rel_prefix);
+                rel.push(b'/');
+            }
+            rel.extend_from_slice(name_bytes);
+            let full_path = entry.path();
+            let meta = std::fs::symlink_metadata(&full_path)?;
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                if manifest.gitlinks.contains(&rel) {
+                    if std::fs::read_dir(&full_path)?.next().is_some() {
+                        return Err(WorktreeError::DirtyWorktree);
+                    }
+                } else if allowed_dirs.contains(&rel) {
+                    stack.push((full_path, rel));
+                } else {
+                    return Err(WorktreeError::DirtyWorktree);
+                }
+            } else if !tracked_files.contains(rel.as_slice()) {
+                return Err(WorktreeError::DirtyWorktree);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_parent_prefixes(path: &[u8], out: &mut BTreeSet<Vec<u8>>) {
+    for (idx, &byte) in path.iter().enumerate() {
+        if byte == b'/' && idx > 0 {
+            out.insert(path[..idx].to_vec());
+        }
+    }
+}
+
+fn check_empty_gitlink_dirs_and_no_nested_dot_git(
+    canon_target: &Path,
+    gitlinks: &BTreeSet<Vec<u8>>,
+) -> Result<(), WorktreeError> {
+    let mut stack = vec![(canon_target.to_path_buf(), Vec::<u8>::new())];
+    while let Some((dir_path, rel_prefix)) = stack.pop() {
+        for entry in std::fs::read_dir(&dir_path)? {
+            let entry = entry?;
+            let name_os = entry.file_name();
+            let name_bytes = os_str_to_bytes(&name_os)?;
+            if rel_prefix.is_empty() && name_bytes == b".git" {
+                continue;
+            }
+            if name_bytes == b".git" {
+                return Err(WorktreeError::DirtyWorktree);
+            }
+            let mut rel = Vec::with_capacity(rel_prefix.len() + 1 + name_bytes.len());
+            if !rel_prefix.is_empty() {
+                rel.extend_from_slice(&rel_prefix);
+                rel.push(b'/');
+            }
+            rel.extend_from_slice(name_bytes);
+            let full_path = entry.path();
+            let meta = std::fs::symlink_metadata(&full_path)?;
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                if gitlinks.contains(&rel) {
+                    if std::fs::read_dir(&full_path)?.next().is_some() {
+                        return Err(WorktreeError::DirtyWorktree);
+                    }
+                } else {
+                    stack.push((full_path, rel));
+                }
+            } else if gitlinks.contains(&rel) {
+                return Err(WorktreeError::DirtyWorktree);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_zero_stat_diff_against_tree(
+    canon_target: &Path,
+    canon_gitdir: &Path,
+    expected_tree: &str,
+    allow_worktree_delete_only: bool,
+    sparse_excluded: &BTreeSet<Vec<u8>>,
+) -> Result<(), WorktreeError> {
+    if expected_tree == EMPTY_TREE_SHA {
+        return Ok(());
+    }
+    let tmp_dir = tempfile::TempDir::new()?;
+    let tmp_index = tmp_dir.path().join("index");
+    let read_out = git_bound_cmd(canon_target, canon_gitdir)?
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args(["read-tree", "-m", expected_tree])
+        .output()?;
+    if !read_out.status.success() {
+        return Err(git_failed("read-tree", &read_out.stderr));
+    }
+    let attr_tree_cfg = format!("attr.tree={expected_tree}");
+    let refresh_out = git_bound_base_cmd(canon_target, canon_gitdir)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args([
+            "-c",
+            "core.filemode=true",
+            "-c",
+            "diff.ignoreSubmodules=none",
+            "-c",
+            &attr_tree_cfg,
+            "update-index",
+            "-q",
+            "--ignore-submodules",
+            "--refresh",
+        ])
+        .output()?;
+    if !matches!(refresh_out.status.code(), Some(0 | 1)) {
+        return Err(git_failed("update-index", &refresh_out.stderr));
+    }
+    let diff_out = git_bound_base_cmd(canon_target, canon_gitdir)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args([
+            "-c",
+            "core.filemode=true",
+            "-c",
+            "diff.ignoreSubmodules=none",
+            "-c",
+            &attr_tree_cfg,
+            "diff-index",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=none",
+            expected_tree,
+            "--",
+        ])
+        .output()?;
+    if !diff_out.status.success() {
+        return Err(git_failed("diff-index", &diff_out.stderr));
+    }
+    let mut parts = diff_out.stdout.split(|&b| b == 0);
+    while let Some(meta) = parts.next() {
+        if meta.is_empty() {
+            continue;
+        }
+        let Some(path) = parts.next() else {
+            return Err(WorktreeError::DirtyWorktree);
+        };
+        if !meta.starts_with(b":") || path.is_empty() {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+        if meta.ends_with(b" D") {
+            if allow_worktree_delete_only {
+                continue;
+            }
+            if sparse_excluded.contains(path)
+                && matches!(
+                    std::fs::symlink_metadata(canon_target.join(bytes_to_path(path)?)),
+                    Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+                )
+            {
+                continue;
+            }
+        }
+        return Err(WorktreeError::DirtyWorktree);
+    }
+    Ok(())
+}
+
+fn check_ident_files_match_pinned_checkout(
+    canon_target: &Path,
+    canon_gitdir: &Path,
+    expected_tree: &str,
+    regular_files: &[Vec<u8>],
+    sparse_excluded: &BTreeSet<Vec<u8>>,
+    allow_worktree_delete_only: bool,
+) -> Result<(), WorktreeError> {
+    if expected_tree == EMPTY_TREE_SHA || regular_files.is_empty() {
+        return Ok(());
+    }
+    let attr_tree_cfg = format!("attr.tree={expected_tree}");
+    let mut attr_cmd = git_bound_base_cmd(canon_target, canon_gitdir);
+    attr_cmd.args(["-c", &attr_tree_cfg, "check-attr", "--stdin", "-z", "ident"]);
+    let attr_out = run_git_with_nul_stdin(&mut attr_cmd, regular_files.iter().map(Vec::as_slice))?;
+    if !attr_out.status.success() {
+        return Err(git_failed("check-attr", &attr_out.stderr));
+    }
+
+    let mut parts = attr_out.stdout.split(|&b| b == 0);
+    while let Some(path) = parts.next() {
+        if path.is_empty() {
+            break;
+        }
+        let (Some(_attr), Some(val)) = (parts.next(), parts.next()) else {
+            return Err(WorktreeError::DirtyWorktree);
+        };
+        if val != b"set" {
+            continue;
+        }
+        let rel_os = bytes_to_path(path)?;
+        let full_path = canon_target.join(&rel_os);
+        match std::fs::symlink_metadata(&full_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if allow_worktree_delete_only || sparse_excluded.contains(path) {
+                    continue;
+                }
+                return Err(WorktreeError::DirtyWorktree);
+            }
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
+            Ok(_) | Err(_) => return Err(WorktreeError::DirtyWorktree),
+        }
+        let mut spec = OsString::from(format!("{expected_tree}:"));
+        spec.push(&rel_os);
+        let expected_out = git_bound_cmd(canon_target, canon_gitdir)?
+            .args(["-c", &attr_tree_cfg, "cat-file", "--filters"])
+            .arg(&spec)
+            .output()?;
+        if !expected_out.status.success() {
+            return Err(git_failed("cat-file", &expected_out.stderr));
+        }
+        if expected_out.stdout != std::fs::read(&full_path)? {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+    }
+    Ok(())
+}
+
+fn check_emulated_symlinks_match_pinned_blob(
+    canon_target: &Path,
+    canon_gitdir: &Path,
+    expected_tree: &str,
+    symlinks: &[Vec<u8>],
+    sparse_excluded: &BTreeSet<Vec<u8>>,
+    allow_worktree_delete_only: bool,
+) -> Result<(), WorktreeError> {
+    if expected_tree == EMPTY_TREE_SHA || symlinks.is_empty() {
+        return Ok(());
+    }
+    for rel in symlinks {
+        let rel_os = bytes_to_path(rel)?;
+        let full_path = canon_target.join(&rel_os);
+        match std::fs::symlink_metadata(&full_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if allow_worktree_delete_only || sparse_excluded.contains(rel) {
+                    continue;
+                }
+                return Err(WorktreeError::DirtyWorktree);
+            }
+            Ok(meta) if meta.file_type().is_symlink() => continue,
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) | Err(_) => return Err(WorktreeError::DirtyWorktree),
+        }
+        // Under `core.symlinks=false`, Git writes the raw mode-120000 blob bytes directly
+        // without running `ident`, `eol`, or encoding filters.
+        let mut spec = OsString::from(format!("{expected_tree}:"));
+        spec.push(&rel_os);
+        let expected_out = git_bound_base_cmd(canon_target, canon_gitdir)
+            .args(["cat-file", "blob"])
+            .arg(&spec)
+            .output()?;
+        if !expected_out.status.success() {
+            return Err(git_failed("cat-file", &expected_out.stderr));
+        }
+        if expected_out.stdout != std::fs::read(&full_path)? {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+    }
+    Ok(())
+}
+
+fn check_no_pending_target_op_markers(canon_gitdir: &Path) -> Result<(), WorktreeError> {
+    for marker in [
+        "MERGE_HEAD",
+        "MERGE_MSG",
+        "MERGE_MODE",
+        "MERGE_AUTOSTASH",
+        "MERGE_RR",
+        "AUTO_MERGE",
+        "SQUASH_MSG",
+        "TAG_EDITMSG",
+        "NOTES_EDITMSG",
+        "REBASE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "BISECT_START",
+        "BISECT_NAMES",
+        "BISECT_EXPECTED_REV",
+        "BISECT_ANCESTORS_OK",
+        "BISECT_RUN",
+        "NOTES_MERGE_WORKTREE",
+        "NOTES_MERGE_PARTIAL",
+        "NOTES_MERGE_REF",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+        "index.lock",
+        "HEAD.lock",
+    ] {
+        match std::fs::symlink_metadata(canon_gitdir.join(marker)) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) | Err(_) => return Err(WorktreeError::DirtyWorktree),
+        }
+    }
+    let entries = std::fs::read_dir(canon_gitdir).map_err(|_| WorktreeError::DirtyWorktree)?;
+    for entry in entries {
+        let entry = entry.map_err(|_| WorktreeError::DirtyWorktree)?;
+        let name = entry.file_name();
+        let bytes = os_str_to_bytes(&name)?;
+        if bytes.ends_with(b"_AUTOSTASH")
+            || bytes.ends_with(b".lock")
+            || bytes.starts_with(b"NOTES_MERGE_")
+            || bytes.starts_with(b"BISECT_")
+        {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+    }
+    Ok(())
+}
+
+fn check_no_pending_target_ops_git_refs(canon_gitdir: &Path) -> Result<(), WorktreeError> {
+    let root_out = git_base_cmd(canon_gitdir)
+        .arg("--git-dir")
+        .arg(canon_gitdir)
+        .args([
+            "for-each-ref",
+            "--include-root-refs",
+            "--exclude=refs/",
+            "--format=%(refname)",
+        ])
+        .output()?;
+    if !root_out.status.success() {
+        return Err(WorktreeError::DirtyWorktree);
+    }
+    for line in root_out.stdout.split(|&b| b == b'\n') {
+        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !matches!(trimmed, b"HEAD" | b"ORIG_HEAD" | b"FETCH_HEAD") {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+    }
+
+    let ns_out = git_base_cmd(canon_gitdir)
+        .arg("--git-dir")
+        .arg(canon_gitdir)
+        .args([
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/bisect",
+            "refs/rewritten",
+            "refs/worktree",
+        ])
+        .output()?;
+    if !ns_out.status.success() || !ns_out.stdout.is_empty() {
+        return Err(WorktreeError::DirtyWorktree);
+    }
+
+    for ref_name in [
+        "MERGE_HEAD",
+        "MERGE_AUTOSTASH",
+        "AUTO_MERGE",
+        "REBASE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_EXPECTED_REV",
+        "NOTES_MERGE_PARTIAL",
+        "NOTES_MERGE_REF",
+    ] {
+        let sym_out = git_base_cmd(canon_gitdir)
+            .arg("--git-dir")
+            .arg(canon_gitdir)
+            .args(["symbolic-ref", "--quiet", ref_name])
+            .output()?;
+        if sym_out.status.code() != Some(1) || !sym_out.stderr.is_empty() {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+        let ex_out = git_base_cmd(canon_gitdir)
+            .arg("--git-dir")
+            .arg(canon_gitdir)
+            .args(["show-ref", "--exists", "--", ref_name])
+            .output()?;
+        if ex_out.status.code() != Some(2) {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+    }
+    check_no_private_or_dangling_worktree_refs(canon_gitdir)
+}
+
+fn check_no_private_or_dangling_worktree_refs(canon_gitdir: &Path) -> Result<(), WorktreeError> {
+    match std::fs::symlink_metadata(canon_gitdir.join("reftable")) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(WorktreeError::DirtyWorktree);
+            }
+            check_reftable_private_refs_empty(&canon_gitdir.join("reftable"))?;
+            for subdir in ["refs/worktree", "refs/bisect", "refs/rewritten"] {
+                check_dir_has_no_non_dir_entries(&canon_gitdir.join(subdir))?;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            check_dir_has_no_non_dir_entries(&canon_gitdir.join("refs"))?;
+            check_no_private_root_ref_files(canon_gitdir)?;
+        }
+        Err(_) => return Err(WorktreeError::DirtyWorktree),
+    }
+    Ok(())
+}
+
+fn check_dir_has_no_non_dir_entries(root: &Path) -> Result<(), WorktreeError> {
+    match std::fs::symlink_metadata(root) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        Ok(_) | Err(_) => return Err(WorktreeError::DirtyWorktree),
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(|_| WorktreeError::DirtyWorktree)? {
+            let entry = entry.map_err(|_| WorktreeError::DirtyWorktree)?;
+            let path = entry.path();
+            let meta =
+                std::fs::symlink_metadata(&path).map_err(|_| WorktreeError::DirtyWorktree)?;
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                stack.push(path);
+            } else {
+                return Err(WorktreeError::DirtyWorktree);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_no_private_root_ref_files(canon_gitdir: &Path) -> Result<(), WorktreeError> {
+    for entry in std::fs::read_dir(canon_gitdir).map_err(|_| WorktreeError::DirtyWorktree)? {
+        let entry = entry.map_err(|_| WorktreeError::DirtyWorktree)?;
+        let name = entry.file_name();
+        let bytes = os_str_to_bytes(&name)?;
+        if matches!(
+            bytes,
+            b"HEAD"
+                | b"ORIG_HEAD"
+                | b"FETCH_HEAD"
+                | b"COMMIT_EDITMSG"
+                | b"gitdir"
+                | b"commondir"
+                | b"index"
+                | b"config.worktree"
+                | b"description"
+                | b"shallow"
+                | b"packed-refs"
+        ) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|_| WorktreeError::DirtyWorktree)?;
+        if !meta.file_type().is_symlink() && meta.is_dir() {
+            continue;
+        }
+        if !meta.file_type().is_symlink() && meta.is_file() {
+            let mut prefix = [0u8; 4];
+            let mut file = std::fs::File::open(&path).map_err(|_| WorktreeError::DirtyWorktree)?;
+            let read_len = file
+                .read(&mut prefix)
+                .map_err(|_| WorktreeError::DirtyWorktree)?;
+            if read_len == 4 && &prefix == b"ref:" {
+                return Err(WorktreeError::DirtyWorktree);
+            }
+        }
+        let ex_out = git_base_cmd(canon_gitdir)
+            .arg("--git-dir")
+            .arg(canon_gitdir)
+            .args(["show-ref", "--exists", "--"])
+            .arg(&name)
+            .output()?;
+        if ex_out.status.code() != Some(2) {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+    }
+    Ok(())
+}
+
+fn check_reftable_private_refs_empty(reftable_dir: &Path) -> Result<(), WorktreeError> {
+    let tables_list_path = reftable_dir.join("tables.list");
+    let list_meta =
+        std::fs::symlink_metadata(&tables_list_path).map_err(|_| WorktreeError::DirtyWorktree)?;
+    if list_meta.file_type().is_symlink() || !list_meta.is_file() {
+        return Err(WorktreeError::DirtyWorktree);
+    }
+    let list_bytes = std::fs::read(&tables_list_path).map_err(|_| WorktreeError::DirtyWorktree)?;
+    let mut live_refs = BTreeSet::new();
+    for raw_line in list_bytes.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        if line.contains(&b'/') || line.contains(&b'\\') || line.contains(&0) || line == b".." {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+        let table_path = reftable_dir.join(bytes_to_path(line)?);
+        let meta =
+            std::fs::symlink_metadata(&table_path).map_err(|_| WorktreeError::DirtyWorktree)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+        let data = std::fs::read(&table_path).map_err(|_| WorktreeError::DirtyWorktree)?;
+        parse_reftable_file_into(&data, &mut live_refs)?;
+    }
+    for ref_name in live_refs {
+        if !matches!(ref_name.as_slice(), b"HEAD" | b"ORIG_HEAD" | b"FETCH_HEAD") {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+    }
+    Ok(())
+}
+
+fn parse_reftable_file_into(
+    data: &[u8],
+    live_refs: &mut BTreeSet<Vec<u8>>,
+) -> Result<(), WorktreeError> {
+    if data.len() < 24 || &data[..4] != b"REFT" {
+        return Err(WorktreeError::DirtyWorktree);
+    }
+    let (hdr_len, footer_len, hash_size) = match data[4] {
+        1 => (24usize, 68usize, 20usize),
+        2 => {
+            if data.len() < 28 {
+                return Err(WorktreeError::DirtyWorktree);
+            }
+            let hs = match &data[24..28] {
+                b"sha1" => 20usize,
+                b"s256" => 32usize,
+                _ => return Err(WorktreeError::DirtyWorktree),
+            };
+            (28usize, 72usize, hs)
+        }
+        _ => return Err(WorktreeError::DirtyWorktree),
+    };
+    let limit = data
+        .len()
+        .checked_sub(footer_len)
+        .ok_or(WorktreeError::DirtyWorktree)?;
+    if limit < hdr_len {
+        return Err(WorktreeError::DirtyWorktree);
+    }
+    if limit == hdr_len {
+        return Ok(());
+    }
+    let block_size =
+        (usize::from(data[5]) << 16) | (usize::from(data[6]) << 8) | usize::from(data[7]);
+    let mut pos = 0usize;
+    let mut first = true;
+    while pos.saturating_add(4) <= limit {
+        let bh = if first { hdr_len } else { pos };
+        if bh.checked_add(4).is_none_or(|end| end > limit) {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+        let btype = data[bh];
+        if btype != b'r' {
+            break;
+        }
+        let blen = (usize::from(data[bh + 1]) << 16)
+            | (usize::from(data[bh + 2]) << 8)
+            | usize::from(data[bh + 3]);
+        let bend = if first {
+            blen
+        } else {
+            pos.checked_add(blen).ok_or(WorktreeError::DirtyWorktree)?
+        };
+        if bend < bh + 6 || bend > limit {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+        parse_reftable_ref_block(&data[bh + 4..bend], hash_size, live_refs)?;
+        pos = if block_size == 0 {
+            bend
+        } else {
+            bend.checked_add(block_size - 1)
+                .and_then(|n| n.checked_div(block_size))
+                .and_then(|q| q.checked_mul(block_size))
+                .ok_or(WorktreeError::DirtyWorktree)?
+        };
+        first = false;
+    }
+    Ok(())
+}
+
+fn parse_reftable_ref_block(
+    block_body: &[u8],
+    hash_size: usize,
+    live_refs: &mut BTreeSet<Vec<u8>>,
+) -> Result<(), WorktreeError> {
+    if block_body.len() < 2 {
+        return Err(WorktreeError::DirtyWorktree);
+    }
+    let rc_off = block_body.len() - 2;
+    let restart_count = usize::from(u16::from_be_bytes([
+        block_body[rc_off],
+        block_body[rc_off + 1],
+    ]));
+    let tail_len = restart_count
+        .checked_mul(3)
+        .and_then(|n| n.checked_add(2))
+        .ok_or(WorktreeError::DirtyWorktree)?;
+    let rec_end = block_body
+        .len()
+        .checked_sub(tail_len)
+        .ok_or(WorktreeError::DirtyWorktree)?;
+    let mut ptr = 0usize;
+    let mut prev = Vec::<u8>::new();
+    while ptr < rec_end {
+        let prefix_len = read_reftable_varint(block_body, &mut ptr, rec_end)?;
+        let suffix_and_type = read_reftable_varint(block_body, &mut ptr, rec_end)?;
+        let suffix_len = suffix_and_type >> 3;
+        let val_type = suffix_and_type & 7;
+        if prefix_len > prev.len() {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+        let suffix_end = ptr
+            .checked_add(suffix_len)
+            .ok_or(WorktreeError::DirtyWorktree)?;
+        if suffix_end > rec_end {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+        let mut key = Vec::with_capacity(prefix_len + suffix_len);
+        key.extend_from_slice(&prev[..prefix_len]);
+        key.extend_from_slice(&block_body[ptr..suffix_end]);
+        ptr = suffix_end;
+        let _update_index_delta = read_reftable_varint(block_body, &mut ptr, rec_end)?;
+        match val_type {
+            0 => {
+                live_refs.remove(&key);
+            }
+            1 => {
+                ptr = ptr
+                    .checked_add(hash_size)
+                    .filter(|&end| end <= rec_end)
+                    .ok_or(WorktreeError::DirtyWorktree)?;
+                live_refs.insert(key.clone());
+            }
+            2 => {
+                let double_hash = hash_size
+                    .checked_mul(2)
+                    .ok_or(WorktreeError::DirtyWorktree)?;
+                ptr = ptr
+                    .checked_add(double_hash)
+                    .filter(|&end| end <= rec_end)
+                    .ok_or(WorktreeError::DirtyWorktree)?;
+                live_refs.insert(key.clone());
+            }
+            3 => {
+                let target_len = read_reftable_varint(block_body, &mut ptr, rec_end)?;
+                ptr = ptr
+                    .checked_add(target_len)
+                    .filter(|&end| end <= rec_end)
+                    .ok_or(WorktreeError::DirtyWorktree)?;
+                live_refs.insert(key.clone());
+            }
+            _ => return Err(WorktreeError::DirtyWorktree),
+        }
+        prev = key;
+    }
+    if ptr != rec_end {
+        return Err(WorktreeError::DirtyWorktree);
+    }
+    Ok(())
+}
+
+fn read_reftable_varint(
+    data: &[u8],
+    pos: &mut usize,
+    limit: usize,
+) -> Result<usize, WorktreeError> {
+    if *pos >= limit {
+        return Err(WorktreeError::DirtyWorktree);
+    }
+    let mut byte = data[*pos];
+    *pos += 1;
+    let mut val = usize::from(byte & 0x7f);
+    while (byte & 0x80) != 0 {
+        if *pos >= limit {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+        byte = data[*pos];
+        *pos += 1;
+        val = val
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(128))
+            .and_then(|v| v.checked_add(usize::from(byte & 0x7f)))
+            .ok_or(WorktreeError::DirtyWorktree)?;
+    }
+    Ok(val)
+}
+
+fn read_commit_body_base(
+    canon_gitdir: &Path,
+    live_head: &WorktreeHead,
+) -> Result<Option<Vec<u8>>, WorktreeError> {
+    let WorktreeHead::Commit(sha) = live_head else {
+        return Ok(None);
+    };
+    let cat_out = git_base_cmd(canon_gitdir)
+        .arg("--git-dir")
+        .arg(canon_gitdir)
+        .args(["cat-file", "commit", sha])
+        .output()?;
+    if !cat_out.status.success() {
+        return Err(WorktreeError::DirtyWorktree);
+    }
+    let Some(split_pos) = cat_out.stdout.windows(2).position(|w| w == b"\n\n") else {
+        return Err(WorktreeError::DirtyWorktree);
+    };
+    Ok(Some(cat_out.stdout[split_pos + 2..].to_vec()))
+}
+
+fn check_no_unmatched_commit_editmsg(
+    canon_gitdir: &Path,
+    live_head: &WorktreeHead,
+) -> Result<(), WorktreeError> {
+    let path = canon_gitdir.join("COMMIT_EDITMSG");
+    match std::fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
+        Ok(_) | Err(_) => return Err(WorktreeError::DirtyWorktree),
+    }
+    let raw_msg = std::fs::read(&path)?;
+    if raw_msg.is_empty() {
+        return Ok(());
+    }
+    let head_body = read_commit_body_base(canon_gitdir, live_head)?;
+    if head_body.as_deref() == Some(raw_msg.as_slice()) {
+        return Ok(());
+    }
+    Err(WorktreeError::DirtyWorktree)
+}
+
+fn check_no_pending_target_operations(
+    canon_gitdir: &Path,
+    live_head: &WorktreeHead,
+) -> Result<(), WorktreeError> {
+    check_no_pending_target_op_markers(canon_gitdir)?;
+    check_no_pending_target_ops_git_refs(canon_gitdir)?;
+    check_no_unmatched_commit_editmsg(canon_gitdir, live_head)
+}
+
+fn check_clean_working_tree(
+    canon_target: &Path,
+    canon_gitdir: &Path,
+    live_head: &WorktreeHead,
+    allow_worktree_delete_only: bool,
+) -> Result<(), WorktreeError> {
+    let (expected_tree, require_empty_index) = match live_head {
+        WorktreeHead::Unborn => (EMPTY_TREE_SHA, true),
+        WorktreeHead::Commit(sha) => (sha.as_str(), false),
+    };
+    check_no_pending_target_operations(canon_gitdir, live_head)?;
+    check_no_untracked_or_ignored_files_base(canon_target, canon_gitdir)?;
+    check_clean_status_porcelain_z(canon_target, canon_gitdir, allow_worktree_delete_only)?;
+    let sparse_excluded = check_index_clean_base(
+        canon_target,
+        canon_gitdir,
+        expected_tree,
+        require_empty_index,
+    )?;
+    let manifest = list_tree_entries_base(canon_gitdir, expected_tree)?;
+    check_empty_gitlink_dirs_and_no_nested_dot_git(canon_target, &manifest.gitlinks)?;
+    check_zero_stat_diff_against_tree(
+        canon_target,
+        canon_gitdir,
+        expected_tree,
+        allow_worktree_delete_only,
+        &sparse_excluded,
+    )?;
+    check_ident_files_match_pinned_checkout(
+        canon_target,
+        canon_gitdir,
+        expected_tree,
+        &manifest.regular_files,
+        &sparse_excluded,
+        allow_worktree_delete_only,
+    )?;
+    check_emulated_symlinks_match_pinned_blob(
+        canon_target,
+        canon_gitdir,
+        expected_tree,
+        &manifest.symlinks,
+        &sparse_excluded,
+        allow_worktree_delete_only,
+    )
+}
+
+fn check_tainted_stage_clean(
+    canon_target: &Path,
+    canon_gitdir: &Path,
+    live_head: &WorktreeHead,
+    stage: TaintedCleanupStage,
+) -> Result<(), WorktreeError> {
+    match stage {
+        TaintedCleanupStage::NoCheckout => {
+            let _ = check_index_clean_base(canon_target, canon_gitdir, EMPTY_TREE_SHA, true)?;
+            check_no_pending_target_operations(canon_gitdir, live_head)?;
+            verify_target_contains_only_dot_git(canon_target)
+        }
+        TaintedCleanupStage::PartialCheckout => {
+            let WorktreeHead::Commit(sha) = live_head else {
+                return Err(WorktreeError::DirtyWorktree);
+            };
+            check_no_pending_target_operations(canon_gitdir, live_head)?;
+            let _ = check_index_clean_base(canon_target, canon_gitdir, EMPTY_TREE_SHA, true)?;
+            let manifest = list_tree_entries_base(canon_gitdir, sha)?;
+            check_partial_checkout_paths_in_manifest(canon_target, &manifest)?;
+            let empty_sparse = BTreeSet::new();
+            check_zero_stat_diff_against_tree(
+                canon_target,
+                canon_gitdir,
+                sha,
+                true,
+                &empty_sparse,
+            )?;
+            check_ident_files_match_pinned_checkout(
+                canon_target,
+                canon_gitdir,
+                sha,
+                &manifest.regular_files,
+                &empty_sparse,
+                true,
+            )?;
+            check_emulated_symlinks_match_pinned_blob(
+                canon_target,
+                canon_gitdir,
+                sha,
+                &manifest.symlinks,
+                &empty_sparse,
+                true,
+            )
+        }
+        TaintedCleanupStage::PostReset => {
+            check_clean_working_tree(canon_target, canon_gitdir, live_head, true)
+        }
+    }
+}
+
+struct RefDeleteTxn {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    finished: bool,
+}
+
+impl RefDeleteTxn {
+    fn spawn(repo_root: &Path, use_base_cmd: bool) -> Result<Self, WorktreeError> {
+        let mut cmd = if use_base_cmd {
+            git_base_cmd(repo_root)
+        } else {
+            git_cmd(repo_root)?
+        };
+        let mut child = cmd
+            .args(["update-ref", "--no-deref", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            WorktreeError::GitCommandFailed {
+                command: "update-ref",
+                detail: "failed to capture stdin pipe".to_owned(),
+            }
+        })?;
+        let Some(stdout) = child.stdout.take() else {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WorktreeError::GitCommandFailed {
+                command: "update-ref",
+                detail: "failed to capture stdout pipe".to_owned(),
+            });
+        };
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+            finished: false,
+        })
+    }
+
+    fn read_ack(&mut self) -> Result<String, WorktreeError> {
+        let mut line = String::new();
+        self.stdout.read_line(&mut line)?;
+        Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+    }
+
+    fn finish_failure(mut self) -> WorktreeError {
+        self.finished = true;
+        drop(self.stdin.take());
+        let mut stderr = Vec::new();
+        if let Some(mut err_pipe) = self.child.stderr.take() {
+            let _ = err_pipe.read_to_end(&mut stderr);
+        }
+        let _ = self.child.wait();
+        git_failed("update-ref", &stderr)
+    }
+
+    fn send_prepare(&mut self, ref_name: &str, old_oid: &str) -> Result<bool, WorktreeError> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Ok(false);
+        };
+        if write!(stdin, "start\ndelete {ref_name} {old_oid}\nprepare\n").is_err()
+            || stdin.flush().is_err()
+        {
+            return Ok(false);
+        }
+        let start_ack = self.read_ack()?;
+        if start_ack != "start: ok" {
+            return Ok(false);
+        }
+        let prepare_ack = self.read_ack()?;
+        Ok(prepare_ack == "prepare: ok")
+    }
+
+    fn abort(mut self) {
+        self.finished = true;
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"abort\n");
+            let _ = stdin.flush();
+        }
+        let mut discard = String::new();
+        let _ = self.stdout.read_line(&mut discard);
+        let _ = self.child.wait();
+    }
+
+    fn commit(mut self) -> Result<(), WorktreeError> {
+        self.finished = true;
+        let Some(mut stdin) = self.stdin.take() else {
+            return Err(WorktreeError::GitCommandFailed {
+                command: "update-ref",
+                detail: "stdin pipe closed before commit".to_owned(),
+            });
+        };
+        stdin.write_all(b"commit\n")?;
+        stdin.flush()?;
+        drop(stdin);
+        let ack = self.read_ack()?;
+        let mut stderr = Vec::new();
+        if let Some(mut err_pipe) = self.child.stderr.take() {
+            let _ = err_pipe.read_to_end(&mut stderr);
+        }
+        let status = self.child.wait()?;
+        if ack != "commit: ok" || !status.success() {
+            return Err(git_failed("update-ref", &stderr));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RefDeleteTxn {
+    fn drop(&mut self) {
+        if !self.finished {
+            drop(self.stdin.take());
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn probe_branch_ref_presence_base(repo_root: &Path, branch: &str) -> RollbackBranchState {
+    let ref_name = format!("refs/heads/{branch}");
+    match read_symbolic_ref_base(repo_root, &ref_name) {
+        Ok(Some(_)) => return RollbackBranchState::Retained,
+        Ok(None) => {}
+        Err(_) => return RollbackBranchState::Unknown,
+    }
+    let Ok(out) = git_base_cmd(repo_root)
+        .args(["show-ref", "--exists", "--", &ref_name])
+        .output()
+    else {
+        return RollbackBranchState::Unknown;
+    };
+    match out.status.code() {
+        Some(0) => RollbackBranchState::Retained,
+        Some(2) => RollbackBranchState::Absent,
+        _ => RollbackBranchState::Unknown,
+    }
+}
+
+fn delete_created_branch_atomic(
+    repo_root: &Path,
+    branch: &str,
+    pin_head: &WorktreeHead,
+    use_base_cmd: bool,
+) -> Result<(), WorktreeError> {
+    let ref_name = format!("refs/heads/{branch}");
+    let WorktreeHead::Commit(old_oid) = pin_head else {
+        if read_symbolic_ref_base(repo_root, &ref_name)?.is_some() {
+            return Err(WorktreeError::UnsafeRemoval(
+                "created branch is a symbolic ref",
+            ));
+        }
+        verify_branch_unused_in_worktrees(repo_root, branch, None, use_base_cmd)?;
+        return match probe_branch_ref_presence_base(repo_root, branch) {
+            RollbackBranchState::Absent => Ok(()),
+            RollbackBranchState::Retained => Err(WorktreeError::UnsafeRemoval(
+                "created branch tip changed before rollback",
+            )),
+            RollbackBranchState::Unknown => Err(WorktreeError::UnsafeRemoval(
+                "could not verify unborn branch state",
+            )),
+        };
+    };
+
+    let mut txn = RefDeleteTxn::spawn(repo_root, use_base_cmd)?;
+    if !txn.send_prepare(&ref_name, old_oid)? {
+        return Err(txn.finish_failure());
+    }
+    match read_symbolic_ref_base(repo_root, &ref_name) {
+        Ok(Some(_)) => {
+            txn.abort();
+            return Err(WorktreeError::UnsafeRemoval(
+                "created branch is a symbolic ref",
+            ));
+        }
+        Ok(None) => {}
+        Err(err) => {
+            txn.abort();
+            return Err(err);
+        }
+    }
+    if let Err(err) = verify_branch_unused_in_worktrees(repo_root, branch, None, use_base_cmd) {
+        txn.abort();
+        return Err(err);
+    }
+    txn.commit()
+}
+
+fn execute_force_removal(ctx: &RemoveContext<'_>) -> Result<(), WorktreeError> {
+    if let WorktreeHead::Commit(ref wt_head) = ctx.live_identity.head
+        && match current_head(ctx.repo_root)? {
+            Some(main_head) => {
+                wt_head != &main_head && !is_ancestor(ctx.repo_root, wt_head, &main_head)?
+            }
+            None => true,
+        }
+    {
+        let resolved = resolve_rev(ctx.repo_root, &format!("{wt_head}^{{commit}}"))?;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let id_suffix: String = wt_head.chars().take(12).collect();
+        validate_id(&id_suffix).map_err(|_| {
+            WorktreeError::InvalidRef("reclaimed id must be 1..=64 ASCII [A-Za-z0-9_-] characters")
+        })?;
+        let ref_name = format!("{RECLAIMED_REF_PREFIX}{ts}-{id_suffix}");
+        validate_ref_name(&ref_name)?;
+        reverify_before_worktree_remove(ctx, false, false)?;
+        let out = git_base_cmd(ctx.repo_root)
+            .args(["update-ref", &ref_name, &resolved])
+            .output()?;
+        if !out.status.success() {
+            return Err(git_failed("update-ref", &out.stderr));
+        }
+    }
+    reverify_before_worktree_remove(ctx, false, false)?;
+    let out = git_base_cmd(ctx.repo_root)
+        .args(["worktree", "remove", "--force"])
+        .arg(ctx.canon_target)
+        .output()?;
+    if !out.status.success() {
+        return Err(git_failed("worktree remove", &out.stderr));
+    }
+    Ok(())
+}
+
+struct RemoveContext<'a> {
+    repo_root: &'a Path,
+    canon_repo: &'a Path,
+    canon_target: &'a Path,
+    canon_gitdir: &'a Path,
+    canon_home: &'a Path,
+    created_branch: Option<&'a str>,
+    expected: Option<&'a WorktreeIdentity>,
+    live_identity: &'a WorktreeIdentity,
+}
+
+fn check_no_nested_dot_git_entries(canon_target: &Path) -> Result<(), WorktreeError> {
+    let mut stack = vec![(canon_target.to_path_buf(), true)];
+    while let Some((dir_path, is_root)) = stack.pop() {
+        let entries = std::fs::read_dir(&dir_path).map_err(|_| {
+            WorktreeError::UnsafeRemoval(
+                "worktree contains unreadable directory during nested-worktree check",
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|_| {
+                WorktreeError::UnsafeRemoval(
+                    "worktree contains unreadable directory during nested-worktree check",
+                )
+            })?;
+            let name_os = entry.file_name();
+            let name_bytes = os_str_to_bytes(&name_os)?;
+            if is_root && name_bytes == b".git" {
+                continue;
+            }
+            if name_bytes == b".git" {
+                return Err(WorktreeError::UnsafeRemoval(
+                    "worktree contains a nested git repository or worktree",
+                ));
+            }
+            let full_path = entry.path();
+            let meta = std::fs::symlink_metadata(&full_path).map_err(|_| {
+                WorktreeError::UnsafeRemoval(
+                    "worktree contains unreadable directory during nested-worktree check",
+                )
+            })?;
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                stack.push((full_path, false));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reverify_before_worktree_remove(
+    ctx: &RemoveContext<'_>,
+    is_tainted: bool,
+    require_no_pending_ops: bool,
+) -> Result<(), WorktreeError> {
+    let meta = match std::fs::symlink_metadata(ctx.canon_target) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(WorktreeError::WorktreeNotFound);
+        }
+        Err(err) => return Err(WorktreeError::Io(err)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree target changed before removal",
+        ));
+    }
+    if std::fs::canonicalize(ctx.canon_target)? != ctx.canon_target {
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree target changed before removal",
+        ));
+    }
+    let raw = if is_tainted {
+        list_worktrees_raw_base(ctx.repo_root)?
+    } else {
+        list_worktrees_raw(ctx.repo_root)?
+    };
+    let check_id = ctx.expected.unwrap_or(ctx.live_identity);
+    let verified = check_worktree_target_safety(
+        ctx.repo_root,
+        ctx.canon_repo,
+        ctx.canon_target,
+        ctx.canon_home,
+        &raw,
+        Some(check_id),
+    )?;
+    if let Some(branch) = ctx.created_branch {
+        validate_created_branch_before_removal(
+            ctx.repo_root,
+            branch,
+            ctx.canon_target,
+            &verified.canon_gitdir,
+            verified.matched_idx,
+            &raw,
+            is_tainted,
+        )?;
+    }
+    if require_no_pending_ops {
+        check_no_pending_target_operations(&verified.canon_gitdir, &verified.live_identity.head)?;
+    } else {
+        check_no_nested_dot_git_entries(ctx.canon_target)?;
+    }
+    Ok(())
+}
+
+fn execute_rollback_or_tainted_removal(
+    ctx: &RemoveContext<'_>,
+    pin_head: &WorktreeHead,
+    tainted_stage: Option<TaintedCleanupStage>,
+    check_unmerged: bool,
+) -> Result<(), WorktreeError> {
+    let use_base_cmd = tainted_stage.is_some();
+    match tainted_stage {
+        None => {
+            check_clean_working_tree(
+                ctx.canon_target,
+                ctx.canon_gitdir,
+                &ctx.live_identity.head,
+                false,
+            )?;
+            if check_unmerged {
+                check_unmerged_worktree(ctx.repo_root, ctx.canon_target)?;
+            }
+        }
+        Some(stage) => check_tainted_stage_clean(
+            ctx.canon_target,
+            ctx.canon_gitdir,
+            &ctx.live_identity.head,
+            stage,
+        )?,
+    }
+    reverify_before_worktree_remove(ctx, use_base_cmd, true)?;
+
+    let mut cmd = git_base_cmd(ctx.repo_root);
+    cmd.args(["worktree", "remove"]);
+    if use_base_cmd {
+        cmd.arg("--force");
+    }
+    let out = cmd.arg(ctx.canon_target).output()?;
+    if !out.status.success() {
+        return Err(git_failed("worktree remove", &out.stderr));
+    }
+
+    if let Some(branch) = ctx.created_branch {
+        delete_created_branch_atomic(ctx.repo_root, branch, pin_head, use_base_cmd).map_err(
+            |err| WorktreeError::RollbackBranchCleanupFailed {
+                state: probe_branch_ref_presence_base(ctx.repo_root, branch),
+                source: Box::new(err),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+struct ResolvedRemovalTarget {
+    canon_repo: PathBuf,
+    canon_home: PathBuf,
+    canon_target: PathBuf,
+    matched_idx: usize,
+    canon_gitdir: PathBuf,
+    live_identity: WorktreeIdentity,
+    raw: Vec<WorktreeInfo>,
+}
+
+fn resolve_removal_target(
+    repo_root: &Path,
+    worktree_path: &Path,
+    is_tainted: bool,
+    expected: Option<&WorktreeIdentity>,
+    home: &HostHome,
+) -> Result<ResolvedRemovalTarget, WorktreeError> {
+    let normalized_target: PathBuf = worktree_path.components().collect();
+    if normalized_target.as_os_str().is_empty() {
+        return Err(WorktreeError::UnsafeRemoval("worktree path is empty"));
+    }
+    let meta = match std::fs::symlink_metadata(&normalized_target) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(WorktreeError::WorktreeNotFound);
+        }
+        Err(err) => return Err(WorktreeError::Io(err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree path must not be a symlink",
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(WorktreeError::UnsafeRemoval(
+            "worktree path is not a directory",
+        ));
+    }
+
+    let canon_home = resolve_host_home(home)?;
+    let canon_repo = std::fs::canonicalize(repo_root)?;
+    let canon_target = std::fs::canonicalize(&normalized_target)?;
+    let raw = if is_tainted {
+        list_worktrees_raw_base(repo_root)?
+    } else {
+        list_worktrees_raw(repo_root)?
+    };
+    let verified = check_worktree_target_safety(
+        repo_root,
+        &canon_repo,
+        &canon_target,
+        &canon_home,
+        &raw,
+        expected,
+    )?;
+    Ok(ResolvedRemovalTarget {
+        canon_repo,
+        canon_home,
+        canon_target,
+        matched_idx: verified.matched_idx,
+        canon_gitdir: verified.canon_gitdir,
+        live_identity: verified.live_identity,
+        raw,
+    })
+}
+
+fn validate_and_remove_worktree(
+    repo_root: &Path,
+    worktree_path: &Path,
+    mode: RemovalMode,
+    created_branch: Option<&str>,
+    expected: Option<&WorktreeIdentity>,
+    home: &HostHome,
+) -> Result<(), WorktreeError> {
+    let is_tainted = matches!(mode, RemovalMode::Tainted(_));
+    if is_tainted {
+        if !repo_root.is_dir() {
+            return Err(WorktreeError::NotGitRepository);
+        }
+    } else {
+        ensure_git_repo(repo_root)?;
+    }
+
     if let Some(branch) = created_branch {
-        let _ = git_base_cmd(repo_root)
-            .args(["branch", "-D", branch])
-            .output();
+        validate_created_branch(branch)?;
     }
+    let resolved = resolve_removal_target(repo_root, worktree_path, is_tainted, expected, home)?;
+    if let Some(branch) = created_branch {
+        validate_created_branch_before_removal(
+            repo_root,
+            branch,
+            &resolved.canon_target,
+            &resolved.canon_gitdir,
+            resolved.matched_idx,
+            &resolved.raw,
+            is_tainted,
+        )?;
+    }
+    let ctx = RemoveContext {
+        repo_root,
+        canon_repo: &resolved.canon_repo,
+        canon_target: &resolved.canon_target,
+        canon_gitdir: &resolved.canon_gitdir,
+        canon_home: &resolved.canon_home,
+        created_branch,
+        expected,
+        live_identity: &resolved.live_identity,
+    };
+    let pin_head = expected.map_or(&resolved.live_identity.head, |exp| &exp.head);
+
+    match mode {
+        RemovalMode::Safe => {
+            check_clean_working_tree(
+                &resolved.canon_target,
+                &resolved.canon_gitdir,
+                &resolved.live_identity.head,
+                false,
+            )?;
+            check_unmerged_worktree(repo_root, &resolved.canon_target)?;
+            reverify_before_worktree_remove(&ctx, false, true)?;
+            let out = git_base_cmd(repo_root)
+                .args(["worktree", "remove"])
+                .arg(&resolved.canon_target)
+                .output()?;
+            if !out.status.success() {
+                return Err(git_failed("worktree remove", &out.stderr));
+            }
+            Ok(())
+        }
+        RemovalMode::Force => execute_force_removal(&ctx),
+        RemovalMode::Rollback => {
+            execute_rollback_or_tainted_removal(&ctx, pin_head, None, expected.is_none())
+        }
+        RemovalMode::Tainted(stage) => {
+            execute_rollback_or_tainted_removal(&ctx, pin_head, Some(stage), false)
+        }
+    }
+}
+
+/// Removes a freshly created worktree whose config validation or initial reset failed, using
+/// `git_base_cmd` directly so tainted config/hooks never execute, while enforcing full ownership,
+/// home, nested-worktree, lock, backlink, identity, and clean-stage checks with zero recursive
+/// `fs::remove_dir_all` fallback.
+pub fn cleanup_tainted_worktree(
+    repo_root: &Path,
+    worktree_path: &Path,
+    created_branch: Option<&str>,
+    expected: &WorktreeIdentity,
+    stage: TaintedCleanupStage,
+) -> Result<(), WorktreeError> {
+    validate_and_remove_worktree(
+        repo_root,
+        worktree_path,
+        RemovalMode::Tainted(stage),
+        created_branch,
+        Some(expected),
+        &HostHome::Env,
+    )
 }
 
 /// Deletes a hidden OAP checkpoint ref (`refs/oap/checkpoints/...`), refusing any ref outside
@@ -1638,93 +4509,75 @@ fn resolve_real_remote_branch_tip(
     Ok(None)
 }
 
-/// Rolls back a freshly provisioned Git worktree by forcibly removing the worktree directory and
-/// deleting any newly created local branch (`git branch -D <branch>`), surfacing any cleanup error
-/// cleanly without swallowing failures.
+/// Rolls back a freshly provisioned Git worktree using non-forced removal after checking
+/// ownership, host home, nested worktrees, lock state, backlink integrity, and working-tree
+/// cleanliness, then deletes any newly created local branch.
 pub fn rollback_worktree(
     repo_root: &Path,
     worktree_path: &Path,
     created_branch: Option<&str>,
 ) -> Result<(), WorktreeError> {
-    ensure_git_repo(repo_root)?;
-    if let Some(branch) = created_branch {
-        if branch == "HEAD" {
-            return Err(WorktreeError::InvalidRef(
-                "cannot delete HEAD during rollback",
-            ));
-        }
-        validate_ref_name(branch)?;
-    }
-
-    remove_worktree(repo_root, worktree_path, true)?;
-
-    if let Some(branch) = created_branch {
-        git_run(repo_root, "branch", &["branch", "-D", branch])?;
-    }
-    Ok(())
+    rollback_worktree_checked(repo_root, worktree_path, created_branch, None)
 }
 
-/// Safely removes a Git worktree, refusing dirty or unmerged worktrees unless `force` is `true`.
+/// Same as [`rollback_worktree`], additionally verifying `expected` (the original provisioning
+/// `(branch, head)` identity) before removal and atomically conditioning deletion of
+/// `created_branch` on the verified tip while skipping `check_unmerged_worktree` when `expected`
+/// is `Some(_)`.
+///
+/// Snapshot / lock boundary: see `docs/v2/SECURITY.md` §2.4 and §6.5. Re-verifies ownership,
+/// identity, and inventory immediately before removal, and deletes created branches under Git's
+/// ref lock via `update-ref --no-deref --stdin` `prepare`.
+pub fn rollback_worktree_checked(
+    repo_root: &Path,
+    worktree_path: &Path,
+    created_branch: Option<&str>,
+    expected: Option<&WorktreeIdentity>,
+) -> Result<(), WorktreeError> {
+    validate_and_remove_worktree(
+        repo_root,
+        worktree_path,
+        RemovalMode::Rollback,
+        created_branch,
+        expected,
+        &HostHome::Env,
+    )
+}
+
+/// Safely removes a Git worktree after verifying ownership, host home, nested worktrees, lock
+/// state, and backlink integrity, refusing dirty or unmerged worktrees unless `force` is `true`.
 pub fn remove_worktree(
     repo_root: &Path,
     worktree_path: &Path,
     force: bool,
 ) -> Result<(), WorktreeError> {
-    ensure_git_repo(repo_root)?;
-    if !worktree_path.exists() {
-        return Err(WorktreeError::WorktreeNotFound);
-    }
+    remove_worktree_checked(repo_root, worktree_path, force, None)
+}
 
-    let canonical_target = worktree_path
-        .canonicalize()
-        .unwrap_or_else(|_| worktree_path.to_path_buf());
-    let worktrees = list_worktrees(repo_root)?;
-    let matched = worktrees
-        .iter()
-        .find(|wt| wt.path.canonicalize().unwrap_or_else(|_| wt.path.clone()) == canonical_target);
-    if matched.is_none() {
-        return Err(WorktreeError::WorktreeNotFound);
-    }
-
-    if force {
-        if let Some(wt_head) = current_head(&canonical_target)?
-            && match current_head(repo_root)? {
-                Some(main_head) => {
-                    wt_head != main_head && !is_ancestor(repo_root, &wt_head, &main_head)?
-                }
-                None => true,
-            }
-        {
-            let ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let id_suffix: String = wt_head.chars().take(12).collect();
-            preserve_reclaimed_commit(repo_root, &wt_head, &id_suffix, ts)?;
-        }
+/// Same as [`remove_worktree`], additionally verifying `expected` `(branch, head)` before
+/// any ref mutation or removal.
+///
+/// Snapshot / lock boundary: see `docs/v2/SECURITY.md` §2.4 and §6.5. Re-verifies ownership,
+/// identity, and inventory immediately before any ref mutation or removal.
+pub fn remove_worktree_checked(
+    repo_root: &Path,
+    worktree_path: &Path,
+    force: bool,
+    expected: Option<&WorktreeIdentity>,
+) -> Result<(), WorktreeError> {
+    let mode = if force {
+        RemovalMode::Force
     } else {
-        let status = git_output(&canonical_target, "status", &["--porcelain"])?;
-        if !status.trim().is_empty() {
-            return Err(WorktreeError::DirtyWorktree);
-        }
-
-        if let (Some(wt_head), Some(main_head)) =
-            (current_head(&canonical_target)?, current_head(repo_root)?)
-            && wt_head != main_head
-            && !is_ancestor(repo_root, &wt_head, &main_head)?
-        {
-            return Err(WorktreeError::UnmergedWorktree);
-        }
-    }
-
-    let target_str = canonical_target
-        .to_str()
-        .ok_or(WorktreeError::InvalidPath("worktree path is not UTF-8"))?;
-    let args: Vec<&str> = if force {
-        vec!["worktree", "remove", "--force", target_str]
-    } else {
-        vec!["worktree", "remove", target_str]
+        RemovalMode::Safe
     };
-    git_run(repo_root, "worktree remove", &args)
+    validate_and_remove_worktree(
+        repo_root,
+        worktree_path,
+        mode,
+        None,
+        expected,
+        &HostHome::Env,
+    )
 }
 
 /// Captures a hidden Git checkpoint into `refs/oap/checkpoints/<thread>/<turn>` using a temporary
@@ -3734,16 +6587,61 @@ fn ensure_git_repo(dir: &Path) -> Result<(), WorktreeError> {
 
 /// Low-level host Git command builder: unconditionally passes `--no-replace-objects` and
 /// `--literal-pathspecs`, disables repository hooks, fsmonitor, `ext::` protocol helpers,
-/// auto-maintenance/GC, path quoting, `push.followTags`, and `push.recurseSubmodules`, and strips
-/// `OAP_AUTH_TOKEN` from every child process.
+/// auto-maintenance/GC, path quoting, `push.followTags`, and `push.recurseSubmodules`, strips
+/// inherited repo/index/worktree/config/attr/diff/pathspec override environment variables
+/// (`GIT_CONFIG`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_ATTR_SOURCE`, `GIT_DIFF_OPTS`,
+/// `GIT_EXTERNAL_DIFF`, `GIT_IMPLICIT_WORK_TREE`, `GIT_QUARANTINE_PATH`, `GIT_ICASE_PATHSPECS`,
+/// `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS`, `GIT_CEILING_DIRECTORIES`,
+/// `GIT_REPLACE_REF_BASE`, `GIT_ALLOW_NULL_SHA1`, `GIT_INDEX_FILE`, `GIT_DIR`, `GIT_WORK_TREE`,
+/// `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_NAMESPACE`,
+/// `GIT_SUPER_PREFIX`, `GIT_PREFIX`, `GIT_TRACE*`, `GIT_TRANSLOOP_DEBUG`,
+/// `GIT_TRANSPORT_HELPER_DEBUG`, `GIT_CURL_VERBOSE`), explicitly sets `GIT_TRACE2=0`,
+/// `GIT_TRACE2_EVENT=0`, and `GIT_TRACE2_PERF=0` so configured `trace2.*Target` sinks stay silent,
+/// and strips `OAP_AUTH_TOKEN` from every child process. Callers may still set explicit temporary
+/// indexes or object directories after calling this builder.
 ///
-/// Only [`git_cmd`], [`probe_git_repo_internal`], [`reject_repo_local_exec_config`],
-/// [`git_config_non_empty`], [`cleanup_tainted_worktree_best_effort`], and checkpoint error
-/// rollback call this directly so config validation never recurses.
+/// Reserved for config validation itself, pre-validation probes against untrusted repo metadata,
+/// low-level ref/inventory/index reads that do not execute filters or hooks, and rollback/tainted
+/// cleanup paths that must never recurse back into [`reject_repo_local_exec_config`]. Callers
+/// inspecting working-tree status (`git status`) MUST go through [`git_cmd`].
 fn git_base_cmd(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"GIT_TRACE") {
+            cmd.env_remove(key);
+        }
+    }
     cmd.current_dir(dir)
+        .env("GIT_TRACE2", "0")
+        .env("GIT_TRACE2_EVENT", "0")
+        .env("GIT_TRACE2_PERF", "0")
         .env_remove("OAP_AUTH_TOKEN")
+        .env_remove("GIT_TRANSLOOP_DEBUG")
+        .env_remove("GIT_TRANSPORT_HELPER_DEBUG")
+        .env_remove("GIT_CURL_VERBOSE")
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_ATTR_SOURCE")
+        .env_remove("GIT_DIFF_OPTS")
+        .env_remove("GIT_EXTERNAL_DIFF")
+        .env_remove("GIT_IMPLICIT_WORK_TREE")
+        .env_remove("GIT_QUARANTINE_PATH")
+        .env_remove("GIT_ICASE_PATHSPECS")
+        .env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_NOGLOB_PATHSPECS")
+        .env_remove("GIT_CEILING_DIRECTORIES")
+        .env_remove("GIT_REPLACE_REF_BASE")
+        .env_remove("GIT_ALLOW_NULL_SHA1")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_NAMESPACE")
+        .env_remove("GIT_SUPER_PREFIX")
+        .env_remove("GIT_PREFIX")
         .env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_GRAFT_FILE", "/dev/null")
@@ -3912,6 +6810,20 @@ fn is_disallowed_repo_config_key(key: &str) -> bool {
         return true;
     }
     false
+}
+
+fn git_bound_base_cmd(canon_target: &Path, canon_gitdir: &Path) -> Command {
+    let mut cmd = git_base_cmd(canon_target);
+    cmd.arg("--git-dir")
+        .arg(canon_gitdir)
+        .arg("--work-tree")
+        .arg(canon_target);
+    cmd
+}
+
+fn git_bound_cmd(canon_target: &Path, canon_gitdir: &Path) -> Result<Command, WorktreeError> {
+    reject_repo_local_exec_config(canon_target)?;
+    Ok(git_bound_base_cmd(canon_target, canon_gitdir))
 }
 
 /// Centralized host Git command builder guarded by [`reject_repo_local_exec_config`].
@@ -4584,23 +7496,23 @@ pub(crate) fn git_failed(command: &'static str, stderr: &[u8]) -> WorktreeError 
     }
 }
 
-fn parse_worktree_porcelain(raw: &str) -> Vec<WorktreeInfo> {
+fn parse_worktree_porcelain_z(raw: &[u8]) -> Result<Vec<WorktreeInfo>, WorktreeError> {
     let mut result = Vec::new();
     let mut current: Option<WorktreeInfo> = None;
 
-    for line in raw.lines() {
-        if line.is_empty() {
+    for token in raw.split(|&b| b == 0) {
+        if token.is_empty() {
             if let Some(info) = current.take() {
                 result.push(info);
             }
             continue;
         }
-        if let Some(path) = line.strip_prefix("worktree ") {
+        if let Some(path_bytes) = token.strip_prefix(b"worktree ") {
             if let Some(info) = current.take() {
                 result.push(info);
             }
             current = Some(WorktreeInfo {
-                path: PathBuf::from(path),
+                path: bytes_to_path(path_bytes)?,
                 head_sha: None,
                 branch: None,
                 created_branch: None,
@@ -4609,16 +7521,20 @@ fn parse_worktree_porcelain(raw: &str) -> Vec<WorktreeInfo> {
                 prunable: false,
             });
         } else if let Some(info) = current.as_mut() {
-            if let Some(head) = line.strip_prefix("HEAD ") {
-                info.head_sha = Some(head.to_owned());
-            } else if let Some(branch) = line.strip_prefix("branch ") {
+            if let Some(head_bytes) = token.strip_prefix(b"HEAD ") {
+                let head = std::str::from_utf8(head_bytes)
+                    .map_err(|_| WorktreeError::InvalidRef("worktree HEAD is not valid UTF-8"))?;
+                info.head_sha = (!is_all_zero_oid_or_empty(head)).then(|| head.to_owned());
+            } else if let Some(branch_bytes) = token.strip_prefix(b"branch ") {
+                let branch = std::str::from_utf8(branch_bytes)
+                    .map_err(|_| WorktreeError::InvalidRef("worktree branch is not valid UTF-8"))?;
                 let short = branch.strip_prefix("refs/heads/").unwrap_or(branch);
                 info.branch = Some(short.to_owned());
-            } else if line == "bare" {
+            } else if token == b"bare" {
                 info.bare = true;
-            } else if line == "locked" || line.starts_with("locked ") {
+            } else if token == b"locked" || token.starts_with(b"locked ") {
                 info.locked = true;
-            } else if line == "prunable" || line.starts_with("prunable ") {
+            } else if token == b"prunable" || token.starts_with(b"prunable ") {
                 info.prunable = true;
             }
         }
@@ -4626,7 +7542,7 @@ fn parse_worktree_porcelain(raw: &str) -> Vec<WorktreeInfo> {
     if let Some(info) = current {
         result.push(info);
     }
-    result
+    Ok(result)
 }
 
 struct ParsedDiffFile {
@@ -4812,4 +7728,217 @@ fn stale_writer_cannot_replace_a_newer_head() -> Result<(), WorktreeError> {
         assert_eq!(current_head(root)?.as_deref(), Some(winner.as_str()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod removal_unit_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn run_git(dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
+        let out = Command::new("git").current_dir(dir).args(args).output()?;
+        if !out.status.success() {
+            return Err(git_failed("git", &out.stderr));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    fn init_repo(parent: &Path, name: &str) -> Result<PathBuf, WorktreeError> {
+        let repo = parent.join(name);
+        std::fs::create_dir_all(&repo)?;
+        run_git(&repo, &["init", "-b", "main"])?;
+        run_git(&repo, &["config", "user.name", "Test"])?;
+        run_git(&repo, &["config", "user.email", "test@example.com"])?;
+        std::fs::write(repo.join("README.md"), "init\n")?;
+        run_git(&repo, &["add", "README.md"])?;
+        run_git(&repo, &["commit", "-m", "init"])?;
+        Ok(repo)
+    }
+
+    #[test]
+    fn explicit_home_guard_rejects_unresolved_home_and_ancestors() -> Result<(), WorktreeError> {
+        let tmp = TempDir::new()?;
+        let repo = init_repo(tmp.path(), "repo")?;
+        let wt = add_worktree(
+            &repo,
+            &tmp.path().join("wt-home"),
+            Some("feat/wt-home"),
+            Some("main"),
+        )?;
+        let id = WorktreeIdentity {
+            branch: wt.branch.clone(),
+            head: WorktreeHead::from_option(wt.head_sha.clone()),
+        };
+
+        for mode in [
+            RemovalMode::Safe,
+            RemovalMode::Force,
+            RemovalMode::Rollback,
+            RemovalMode::Tainted(TaintedCleanupStage::NoCheckout),
+        ] {
+            let err = validate_and_remove_worktree(
+                &repo,
+                &wt.path,
+                mode,
+                wt.created_branch.as_deref(),
+                Some(&id),
+                &HostHome::Explicit(None),
+            );
+            assert!(matches!(err, Err(WorktreeError::UnsafeRemoval(msg)) if msg.contains("home")));
+        }
+
+        let inside = wt.path.join("fake-home");
+        std::fs::create_dir_all(&inside)?;
+        for home in [wt.path.as_path(), inside.as_path()] {
+            let err = validate_and_remove_worktree(
+                &repo,
+                &wt.path,
+                RemovalMode::Force,
+                None,
+                Some(&id),
+                &HostHome::Explicit(Some(home.to_path_buf())),
+            );
+            assert!(matches!(err, Err(WorktreeError::UnsafeRemoval(msg)) if msg.contains("home")));
+            let rb_err = validate_and_remove_worktree(
+                &repo,
+                &wt.path,
+                RemovalMode::Rollback,
+                wt.created_branch.as_deref(),
+                Some(&id),
+                &HostHome::Explicit(Some(home.to_path_buf())),
+            );
+            assert!(
+                matches!(rb_err, Err(WorktreeError::UnsafeRemoval(msg)) if msg.contains("home"))
+            );
+        }
+        assert!(wt.path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn ref_readers_distinguish_unborn_from_corrupt_git_errors() -> Result<(), WorktreeError> {
+        let tmp = TempDir::new()?;
+        let repo = tmp.path().join("unborn");
+        std::fs::create_dir_all(&repo)?;
+        run_git(&repo, &["init", "-b", "main"])?;
+        assert_eq!(read_ref_state_base(&repo, "HEAD")?, WorktreeHead::Unborn);
+        assert_eq!(
+            read_symbolic_ref_base(&repo, "HEAD")?,
+            Some("refs/heads/main".to_owned())
+        );
+
+        let broken_repo = init_repo(tmp.path(), "broken")?;
+        let bad_ref = broken_repo.join(".git/refs/heads/bad");
+        std::fs::write(&bad_ref, "not-a-sha\n")?;
+        assert!(matches!(
+            read_ref_state_base(&broken_repo, "refs/heads/bad"),
+            Err(WorktreeError::GitCommandFailed {
+                command: "rev-parse",
+                ..
+            })
+        ));
+        assert!(matches!(
+            read_symbolic_ref_base(&tmp.path().join("not-a-repo"), "HEAD"),
+            Err(WorktreeError::Io(_))
+        ));
+
+        let sym_repo = init_repo(tmp.path(), "sym-branch")?;
+        let sha = run_git(&sym_repo, &["rev-parse", "main"])?;
+        run_git(&sym_repo, &["branch", "real-target", &sha])?;
+        run_git(
+            &sym_repo,
+            &[
+                "symbolic-ref",
+                "refs/heads/sym-alias",
+                "refs/heads/real-target",
+            ],
+        )?;
+        let err = delete_created_branch_atomic(
+            &sym_repo,
+            "sym-alias",
+            &WorktreeHead::Commit(sha.clone()),
+            true,
+        );
+        assert!(matches!(err, Err(WorktreeError::UnsafeRemoval(msg)) if msg.contains("symbolic")));
+        assert_ne!(
+            run_git(
+                &sym_repo,
+                &["symbolic-ref", "--quiet", "refs/heads/sym-alias"]
+            )?,
+            ""
+        );
+        assert_ne!(
+            run_git(&sym_repo, &["branch", "--list", "real-target"])?,
+            ""
+        );
+        assert_eq!(
+            probe_branch_ref_presence_base(&sym_repo, "sym-alias"),
+            RollbackBranchState::Retained
+        );
+        assert_eq!(
+            probe_branch_ref_presence_base(&sym_repo, "vanished-branch"),
+            RollbackBranchState::Absent
+        );
+        assert!(
+            delete_created_branch_atomic(
+                &sym_repo,
+                "vanished-branch",
+                &WorktreeHead::Commit(sha),
+                true,
+            )
+            .is_err()
+        );
+
+        let corrupt_head_repo = init_repo(tmp.path(), "corrupt-head")?;
+        std::fs::write(corrupt_head_repo.join(".git/HEAD"), "ref: refs/heads/\n")?;
+        assert!(current_branch(&corrupt_head_repo).is_err());
+        std::fs::write(corrupt_head_repo.join(".git/HEAD"), "not-a-sha\n")?;
+        assert!(current_head(&corrupt_head_repo).is_err());
+        assert!(current_branch(&corrupt_head_repo).is_err());
+
+        // Tag literally named `refs/heads/ghost` must NOT shadow absent branch `ghost`.
+        let shadow_repo = init_repo(tmp.path(), "shadow-tag")?;
+        run_git(&shadow_repo, &["tag", "refs/heads/ghost", "main"])?;
+        assert_eq!(
+            probe_branch_ref_presence_base(&shadow_repo, "ghost"),
+            RollbackBranchState::Absent
+        );
+        std::fs::write(
+            shadow_repo.join(".git/refs/heads/corrupt-branch"),
+            "not-a-sha\n",
+        )?;
+        assert_eq!(
+            probe_branch_ref_presence_base(&shadow_repo, "corrupt-branch"),
+            RollbackBranchState::Unknown
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reftable_empty_tables_and_varint_overflow_are_handled_safely() {
+        let mut live_refs = BTreeSet::new();
+        let mut empty_v1 = vec![0u8; 92];
+        empty_v1[..4].copy_from_slice(b"REFT");
+        empty_v1[4] = 1;
+        empty_v1[7] = 0x10;
+        assert!(parse_reftable_file_into(&empty_v1, &mut live_refs).is_ok());
+        assert!(live_refs.is_empty());
+
+        let mut empty_v2 = vec![0u8; 100];
+        empty_v2[..4].copy_from_slice(b"REFT");
+        empty_v2[4] = 2;
+        empty_v2[7] = 0x10;
+        empty_v2[24..28].copy_from_slice(b"s256");
+        assert!(parse_reftable_file_into(&empty_v2, &mut live_refs).is_ok());
+        assert!(live_refs.is_empty());
+
+        let overflow_varint = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
+        ];
+        let mut pos = 0;
+        assert!(matches!(
+            read_reftable_varint(&overflow_varint, &mut pos, overflow_varint.len()),
+            Err(WorktreeError::DirtyWorktree)
+        ));
+    }
 }

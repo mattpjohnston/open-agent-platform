@@ -389,6 +389,1023 @@ async fn git_commit_checks_the_reviewed_diff_before_committing_a_scoped_rename()
     srv.shutdown().await;
 }
 
+async fn rpc_call_error_detail(
+    ws: &mut WsStream,
+    id: &str,
+    method: RpcMethod,
+    params: serde_json::Value,
+) -> (RpcErrorCode, String) {
+    send_frame(
+        ws,
+        &ClientFrame::Rpc {
+            id: id.to_owned(),
+            method,
+            params,
+        },
+    )
+    .await;
+    loop {
+        match recv_frame(ws).await {
+            ServerFrame::RpcError {
+                id: rid,
+                code,
+                message,
+                ..
+            } if rid == id => return (code, message),
+            ServerFrame::RpcResult { id: rid, .. } if rid == id => {
+                panic!("expected RpcError for {id}")
+            }
+            _ => {}
+        }
+    }
+}
+
+fn init_git_repo_in(parent: &Path, name: &str) -> std::path::PathBuf {
+    let dir = parent.join(name);
+    fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-b", "main"]);
+    git(&dir, &["config", "user.name", "Test Author"]);
+    git(&dir, &["config", "user.email", "test@example.com"]);
+    fs::write(dir.join("README.md"), "# initial\n").unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-m", "init"]);
+    dir
+}
+
+#[tokio::test]
+async fn m6_workspace_create_rollback_retains_nested_dirty_locked_and_drifted_worktrees() {
+    let cases = ["nested", "dirty", "locked", "drifted"];
+    for case in cases {
+        let outer = TempDir::new().unwrap();
+        let repo_root = init_git_repo_in(outer.path(), "repo");
+        let original_tip = git(&repo_root, &["rev-parse", "main"]);
+        let repo_for_hook = repo_root.clone();
+        let srv = OapServer::start(ServerConfig {
+            listen_addr: loopback_ephemeral(),
+            ..ServerConfig::default()
+        })
+        .await
+        .unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv.local_addr()))
+            .await
+            .unwrap();
+        let _ = recv_frame(&mut ws).await;
+
+        let reg: ProjectRegisterResult = serde_json::from_value(
+            rpc_call(
+                &mut ws,
+                "reg",
+                RpcMethod::ProjectRegister,
+                serde_json::to_value(ProjectRegisterParams {
+                    command_id: CommandId::new(format!("cmd_reg_{case}")).unwrap(),
+                    root_path: repo_root.to_string_lossy().into_owned(),
+                    name: None,
+                    default_trust_mode: None,
+                    default_harness: Some(HarnessKind::Mock),
+                    harness_id: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+
+        let captured_path = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+        let captured_for_hook = Arc::clone(&captured_path);
+        let drifted_tip = Arc::new(std::sync::Mutex::new(None::<String>));
+        let drifted_for_hook = Arc::clone(&drifted_tip);
+        let branch_name = format!("feat/retain-{case}");
+        srv.state()
+            .inject_workspace_commit_failure_with_hook(Box::new(move |wt_path| {
+                *captured_for_hook.lock().unwrap() = Some(wt_path.to_path_buf());
+                match case {
+                    "nested" => {
+                        let child_dir = wt_path.join("nested-child");
+                        git(
+                            &repo_for_hook,
+                            &[
+                                "worktree",
+                                "add",
+                                "-b",
+                                "feat/nested-child",
+                                child_dir.to_str().unwrap(),
+                                "main",
+                            ],
+                        );
+                        fs::write(child_dir.join("marker.txt"), "keep-nested").unwrap();
+                    }
+                    "dirty" => {
+                        fs::write(wt_path.join("marker.txt"), "keep-dirty").unwrap();
+                    }
+                    "locked" => {
+                        git(
+                            &repo_for_hook,
+                            &["worktree", "lock", wt_path.to_str().unwrap()],
+                        );
+                    }
+                    "drifted" => {
+                        fs::write(wt_path.join("extra.txt"), "keep-commit\n").unwrap();
+                        git(wt_path, &["add", "extra.txt"]);
+                        git(wt_path, &["commit", "-m", "drifted commit"]);
+                        *drifted_for_hook.lock().unwrap() =
+                            Some(git(wt_path, &["rev-parse", "HEAD"]));
+                    }
+                    _ => unreachable!(),
+                }
+            }));
+
+        let (code, msg) = rpc_call_error_detail(
+            &mut ws,
+            "wc",
+            RpcMethod::WorkspaceCreate,
+            serde_json::to_value(WorkspaceCreateParams {
+                command_id: CommandId::new(format!("cmd_wc_{case}")).unwrap(),
+                project_id: reg.project.id,
+                kind: WorkspaceKind::GitWorktree,
+                name: Some(format!("retain-{case}")),
+                branch: Some(branch_name.clone()),
+                base_ref: Some("main".to_owned()),
+                trust_mode: None,
+            })
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(code, RpcErrorCode::InternalError, "case={case}");
+
+        let wt_path = captured_path.lock().unwrap().clone().unwrap();
+        let wt_canon = wt_path.canonicalize().unwrap();
+        assert!(
+            wt_canon.starts_with(outer.path().canonicalize().unwrap()),
+            "sibling worktree must live under outer TempDir so teardown cleans it"
+        );
+        assert!(
+            msg.contains(&format!("retained worktree at {}", wt_path.display())),
+            "case={case} expected exact retained path diagnostic, got: {msg}"
+        );
+        assert!(wt_path.exists(), "case={case} worktree must be retained");
+        let wt_list = git(&repo_root, &["worktree", "list", "--porcelain"]);
+        let expected_record = format!("worktree {}", wt_canon.display());
+        assert!(
+            wt_list.lines().any(|line| line == expected_record),
+            "case={case} missing exact worktree record {expected_record:?} in:\n{wt_list}"
+        );
+        let branch_tip = git(
+            &repo_root,
+            &["rev-parse", &format!("refs/heads/{branch_name}")],
+        );
+        match case {
+            "nested" => {
+                assert_eq!(branch_tip, original_tip);
+                assert_eq!(
+                    fs::read_to_string(wt_path.join("nested-child/marker.txt")).unwrap(),
+                    "keep-nested"
+                );
+                let child_canon = wt_path.join("nested-child").canonicalize().unwrap();
+                let child_record = format!("worktree {}", child_canon.display());
+                assert!(wt_list.lines().any(|line| line == child_record));
+            }
+            "dirty" => {
+                assert_eq!(branch_tip, original_tip);
+                assert_eq!(
+                    fs::read_to_string(wt_path.join("marker.txt")).unwrap(),
+                    "keep-dirty"
+                );
+            }
+            "locked" => {
+                assert_eq!(branch_tip, original_tip);
+                let block = wt_list
+                    .split("\n\n")
+                    .find(|b| b.lines().any(|line| line == expected_record))
+                    .unwrap();
+                assert!(
+                    block
+                        .lines()
+                        .any(|line| line == "locked" || line.starts_with("locked ")),
+                    "locked worktree record must include locked flag:\n{block}"
+                );
+            }
+            "drifted" => {
+                let expected_drifted = drifted_tip.lock().unwrap().clone().unwrap();
+                assert_ne!(expected_drifted, original_tip);
+                assert_eq!(branch_tip, expected_drifted);
+                assert_eq!(
+                    fs::read_to_string(wt_path.join("extra.txt")).unwrap(),
+                    "keep-commit\n"
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        srv.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn m6_workspace_create_rollback_retains_uninitialized_submodule_draft() {
+    let outer = TempDir::new().unwrap();
+    let repo_root = init_git_repo_in(outer.path(), "repo");
+    let sub_root = init_git_repo_in(outer.path(), "sub");
+    git(
+        &repo_root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            sub_root.to_str().unwrap(),
+            "child",
+        ],
+    );
+    git(&repo_root, &["commit", "-am", "add real submodule"]);
+    let original_tip = git(&repo_root, &["rev-parse", "main"]);
+
+    let srv = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws).await;
+
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_sub_reg").unwrap(),
+                root_path: repo_root.to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    let captured_path = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+    let captured_for_hook = Arc::clone(&captured_path);
+    srv.state()
+        .inject_workspace_commit_failure_with_hook(Box::new(move |wt_path| {
+            *captured_for_hook.lock().unwrap() = Some(wt_path.to_path_buf());
+            let draft = wt_path.join("child/draft");
+            fs::create_dir_all(draft.parent().unwrap()).unwrap();
+            fs::write(&draft, "precious-submodule-draft").unwrap();
+        }));
+
+    let (code, msg) = rpc_call_error_detail(
+        &mut ws,
+        "wc_sub",
+        RpcMethod::WorkspaceCreate,
+        serde_json::to_value(WorkspaceCreateParams {
+            command_id: CommandId::new("cmd_sub_wc").unwrap(),
+            project_id: reg.project.id,
+            kind: WorkspaceKind::GitWorktree,
+            name: Some("sub-draft".to_owned()),
+            branch: Some("feat/sub-draft".to_owned()),
+            base_ref: Some("main".to_owned()),
+            trust_mode: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(code, RpcErrorCode::InternalError);
+    let wt_path = captured_path.lock().unwrap().clone().unwrap();
+    assert!(
+        msg.contains(&format!("retained worktree at {}", wt_path.display())),
+        "expected exact retained path diagnostic, got: {msg}"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_path.join("child/draft")).unwrap(),
+        "precious-submodule-draft"
+    );
+    assert_eq!(
+        git(&repo_root, &["rev-parse", "refs/heads/feat/sub-draft"]),
+        original_tip
+    );
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn m6_workspace_create_rollback_retains_same_mtime_tracked_edit_under_trustctime_false() {
+    for trust_ctime in [false, true] {
+        let label = if trust_ctime {
+            "trust-true"
+        } else {
+            "trust-false"
+        };
+        let outer = TempDir::new().unwrap();
+        let repo_root = init_git_repo_in(outer.path(), "repo");
+        git(
+            &repo_root,
+            &[
+                "config",
+                "--local",
+                "core.trustctime",
+                if trust_ctime { "true" } else { "false" },
+            ],
+        );
+        let srv = OapServer::start(ServerConfig {
+            listen_addr: loopback_ephemeral(),
+            ..ServerConfig::default()
+        })
+        .await
+        .unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv.local_addr()))
+            .await
+            .unwrap();
+        let _ = recv_frame(&mut ws).await;
+
+        let reg: ProjectRegisterResult = serde_json::from_value(
+            rpc_call(
+                &mut ws,
+                "reg",
+                RpcMethod::ProjectRegister,
+                serde_json::to_value(ProjectRegisterParams {
+                    command_id: CommandId::new(format!("cmd_ctime_reg_{label}")).unwrap(),
+                    root_path: repo_root.to_string_lossy().into_owned(),
+                    name: None,
+                    default_trust_mode: None,
+                    default_harness: Some(HarnessKind::Mock),
+                    harness_id: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+
+        let captured_path = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+        let captured_status = Arc::new(std::sync::Mutex::new(None::<String>));
+        let captured_for_hook = Arc::clone(&captured_path);
+        let status_for_hook = Arc::clone(&captured_status);
+        srv.state()
+            .inject_workspace_commit_failure_with_hook(Box::new(move |wt_path| {
+                *captured_for_hook.lock().unwrap() = Some(wt_path.to_path_buf());
+                let readme = wt_path.join("README.md");
+                let before = fs::read(&readme).unwrap();
+                let fixed_mtime =
+                    std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+                fs::File::open(&readme)
+                    .unwrap()
+                    .set_modified(fixed_mtime)
+                    .unwrap();
+                git(wt_path, &["update-index", "--refresh"]);
+                if trust_ctime {
+                    let now_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs();
+                    while std::time::SystemTime::now()
+                        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs()
+                        <= now_secs
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                let draft = b"# my edit\n";
+                assert_eq!(before.len(), draft.len());
+                fs::write(&readme, draft).unwrap();
+                fs::File::open(&readme)
+                    .unwrap()
+                    .set_modified(fixed_mtime)
+                    .unwrap();
+                *status_for_hook.lock().unwrap() = Some(git(wt_path, &["status", "--porcelain"]));
+            }));
+
+        let branch_name = format!("feat/ctime-{label}");
+        let (code, msg) = rpc_call_error_detail(
+            &mut ws,
+            "wc_ctime",
+            RpcMethod::WorkspaceCreate,
+            serde_json::to_value(WorkspaceCreateParams {
+                command_id: CommandId::new(format!("cmd_ctime_wc_{label}")).unwrap(),
+                project_id: reg.project.id,
+                kind: WorkspaceKind::GitWorktree,
+                name: Some(label.to_owned()),
+                branch: Some(branch_name.clone()),
+                base_ref: Some("main".to_owned()),
+                trust_mode: None,
+            })
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(code, RpcErrorCode::InternalError);
+        let observed_status = captured_status.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            observed_status,
+            if trust_ctime { "M README.md" } else { "" },
+            "label={label} unexpected porcelain status"
+        );
+        let wt_path = captured_path.lock().unwrap().clone().unwrap();
+        assert!(
+            msg.contains(&format!("retained worktree at {}", wt_path.display())),
+            "label={label} expected retained path diagnostic, got: {msg}"
+        );
+        assert_eq!(
+            fs::read_to_string(wt_path.join("README.md")).unwrap(),
+            "# my edit\n"
+        );
+        assert_ne!(git(&repo_root, &["branch", "--list", &branch_name]), "");
+        srv.shutdown().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn m6_workspace_create_rollback_retains_autostash_and_owner_exec_mode_drop() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for label in [
+        "autostash",
+        "mode",
+        "notes",
+        "ident",
+        "symlink_ident",
+        "symlink_ident_reftable",
+        "squash",
+        "worktree_ref",
+    ] {
+        let outer = TempDir::new().unwrap();
+        let repo_root = if label == "symlink_ident_reftable" {
+            let repo = outer.path().join("repo");
+            fs::create_dir_all(&repo).unwrap();
+            git(&repo, &["init", "-b", "main", "--ref-format=reftable"]);
+            git(&repo, &["config", "user.name", "Test"]);
+            git(&repo, &["config", "user.email", "test@example.com"]);
+            fs::write(repo.join("README.md"), "hello\n").unwrap();
+            git(&repo, &["add", "README.md"]);
+            git(&repo, &["commit", "-m", "init"]);
+            repo
+        } else {
+            init_git_repo_in(outer.path(), "repo")
+        };
+        if label == "mode" {
+            git(&repo_root, &["update-index", "--chmod=+x", "README.md"]);
+            git(&repo_root, &["commit", "-m", "executable readme"]);
+            git(&repo_root, &["config", "--local", "core.filemode", "false"]);
+        } else if label == "ident" {
+            fs::write(repo_root.join(".gitattributes"), "README.md ident\n").unwrap();
+            fs::write(repo_root.join("README.md"), "key=$Id$\n").unwrap();
+            git(&repo_root, &["add", ".gitattributes", "README.md"]);
+            git(&repo_root, &["commit", "-m", "ident readme"]);
+        } else if matches!(label, "symlink_ident" | "symlink_ident_reftable") {
+            fs::write(repo_root.join(".gitattributes"), "* ident\n").unwrap();
+            std::os::unix::fs::symlink("docs/$Id$", repo_root.join("link")).unwrap();
+            git(&repo_root, &["add", ".gitattributes", "link"]);
+            git(&repo_root, &["commit", "-m", "ident symlink"]);
+            git(&repo_root, &["config", "--local", "core.symlinks", "false"]);
+        }
+        let srv = OapServer::start(ServerConfig {
+            listen_addr: loopback_ephemeral(),
+            ..ServerConfig::default()
+        })
+        .await
+        .unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv.local_addr()))
+            .await
+            .unwrap();
+        let _ = recv_frame(&mut ws).await;
+
+        let reg: ProjectRegisterResult = serde_json::from_value(
+            rpc_call(
+                &mut ws,
+                "reg",
+                RpcMethod::ProjectRegister,
+                serde_json::to_value(ProjectRegisterParams {
+                    command_id: CommandId::new(format!("cmd_r5_reg_{label}")).unwrap(),
+                    root_path: repo_root.to_string_lossy().into_owned(),
+                    name: None,
+                    default_trust_mode: None,
+                    default_harness: Some(HarnessKind::Mock),
+                    harness_id: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+
+        let captured_path = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+        let captured_resolution = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+        let captured_for_hook = Arc::clone(&captured_path);
+        let resolution_for_hook = Arc::clone(&captured_resolution);
+        let repo_for_hook = repo_root.clone();
+        srv.state()
+            .inject_workspace_commit_failure_with_hook(Box::new(move |wt_path| {
+                *captured_for_hook.lock().unwrap() = Some(wt_path.to_path_buf());
+                let readme = wt_path.join("README.md");
+                match label {
+                    "autostash" => {
+                        git(&repo_for_hook, &["commit", "--allow-empty", "-m", "empty"]);
+                        fs::write(&readme, "my unsaved work").unwrap();
+                        git(
+                            wt_path,
+                            &["merge", "--no-ff", "--no-commit", "--autostash", "main"],
+                        );
+                        assert_eq!(
+                            git(wt_path, &["show", "MERGE_AUTOSTASH:README.md"]),
+                            "my unsaved work"
+                        );
+                    }
+                    "mode" => {
+                        fs::set_permissions(&readme, fs::Permissions::from_mode(0o655)).unwrap();
+                        assert!(
+                            git(wt_path, &["-c", "core.filemode=true", "diff", "--summary"])
+                                .contains("mode change 100755 => 100644")
+                        );
+                    }
+                    "notes" => {
+                        git(wt_path, &["notes", "add", "-m", "first"]);
+                        git(wt_path, &["notes", "--ref=other", "add", "-m", "second"]);
+                        let merge_out = Command::new("git")
+                            .current_dir(wt_path)
+                            .args(["notes", "merge", "other"])
+                            .output()
+                            .unwrap();
+                        assert_eq!(merge_out.status.code(), Some(1));
+                        let res_file = std::path::PathBuf::from(git(
+                            wt_path,
+                            &["rev-parse", "--absolute-git-dir"],
+                        ))
+                        .join("NOTES_MERGE_WORKTREE")
+                        .join(git(wt_path, &["rev-parse", "HEAD"]));
+                        assert!(res_file.is_file());
+                        fs::write(&res_file, "precious manual resolution").unwrap();
+                        *resolution_for_hook.lock().unwrap() = Some(res_file);
+                    }
+                    "ident" => {
+                        fs::write(&readme, "key=$Id: precious manual notes $\n").unwrap();
+                    }
+                    "symlink_ident" | "symlink_ident_reftable" => {
+                        fs::write(wt_path.join("link"), "docs/$Id: manual notes $").unwrap();
+                    }
+                    "squash" => {
+                        git(&repo_for_hook, &["commit", "--allow-empty", "-m", "empty"]);
+                        git(wt_path, &["merge", "--squash", "main"]);
+                        let squash_file = std::path::PathBuf::from(git(
+                            wt_path,
+                            &["rev-parse", "--absolute-git-dir"],
+                        ))
+                        .join("SQUASH_MSG");
+                        assert!(squash_file.is_file());
+                        fs::write(&squash_file, "precious squash message").unwrap();
+                        *resolution_for_hook.lock().unwrap() = Some(squash_file);
+                    }
+                    "worktree_ref" => {
+                        fs::write(&readme, "precious").unwrap();
+                        let stash = git(wt_path, &["stash", "create"]);
+                        git(wt_path, &["restore", "README.md"]);
+                        git(wt_path, &["update-ref", "refs/worktree/save", &stash]);
+                        assert_eq!(
+                            git(wt_path, &["show", "refs/worktree/save:README.md"]),
+                            "precious"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(git(wt_path, &["status", "--porcelain"]), "");
+            }));
+
+        let branch_name = format!("feat/r5-{label}");
+        let (code, msg) = rpc_call_error_detail(
+            &mut ws,
+            "wc_r5",
+            RpcMethod::WorkspaceCreate,
+            serde_json::to_value(WorkspaceCreateParams {
+                command_id: CommandId::new(format!("cmd_r5_wc_{label}")).unwrap(),
+                project_id: reg.project.id,
+                kind: WorkspaceKind::GitWorktree,
+                name: Some(label.to_owned()),
+                branch: Some(branch_name.clone()),
+                base_ref: Some("main".to_owned()),
+                trust_mode: None,
+            })
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(code, RpcErrorCode::InternalError);
+        let wt_path = captured_path.lock().unwrap().clone().unwrap();
+        assert!(
+            msg.contains(&format!("retained worktree at {}", wt_path.display())),
+            "label={label} expected retained path diagnostic, got: {msg}"
+        );
+        assert!(wt_path.exists());
+        assert_ne!(git(&repo_root, &["branch", "--list", &branch_name]), "");
+        match label {
+            "autostash" => {
+                assert_eq!(
+                    git(&wt_path, &["show", "MERGE_AUTOSTASH:README.md"]),
+                    "my unsaved work"
+                );
+            }
+            "mode" => {
+                assert_eq!(
+                    fs::metadata(wt_path.join("README.md"))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o655
+                );
+            }
+            "notes" => {
+                let res_file = captured_resolution.lock().unwrap().clone().unwrap();
+                assert_eq!(
+                    fs::read_to_string(&res_file).unwrap(),
+                    "precious manual resolution"
+                );
+            }
+            "ident" => {
+                assert_eq!(
+                    fs::read_to_string(wt_path.join("README.md")).unwrap(),
+                    "key=$Id: precious manual notes $\n"
+                );
+            }
+            "symlink_ident" | "symlink_ident_reftable" => {
+                assert_eq!(
+                    fs::read_to_string(wt_path.join("link")).unwrap(),
+                    "docs/$Id: manual notes $"
+                );
+            }
+            "squash" => {
+                let squash_file = captured_resolution.lock().unwrap().clone().unwrap();
+                assert_eq!(
+                    fs::read_to_string(&squash_file).unwrap(),
+                    "precious squash message"
+                );
+            }
+            "worktree_ref" => {
+                assert_eq!(
+                    git(&wt_path, &["show", "refs/worktree/save:README.md"]),
+                    "precious"
+                );
+            }
+            _ => unreachable!(),
+        }
+        srv.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn m6_workspace_create_rolls_back_clean_reftable_worktree_when_sqlite_commit_fails() {
+    let outer = TempDir::new().unwrap();
+    let repo_root = outer.path().join("reftable-repo");
+    fs::create_dir_all(&repo_root).unwrap();
+    git(&repo_root, &["init", "--ref-format=reftable", "-b", "main"]);
+    git(&repo_root, &["config", "user.name", "Test"]);
+    git(&repo_root, &["config", "user.email", "test@example.com"]);
+    fs::write(repo_root.join("README.md"), "# reftable\n").unwrap();
+    git(&repo_root, &["add", "README.md"]);
+    git(&repo_root, &["commit", "-m", "init"]);
+
+    let srv = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws).await;
+
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_reftable_reg").unwrap(),
+                root_path: repo_root.to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    srv.state().inject_workspace_commit_failure_once();
+    let (code, msg) = rpc_call_error_detail(
+        &mut ws,
+        "wc_reftable",
+        RpcMethod::WorkspaceCreate,
+        serde_json::to_value(WorkspaceCreateParams {
+            command_id: CommandId::new("cmd_reftable_wc").unwrap(),
+            project_id: reg.project.id,
+            kind: WorkspaceKind::GitWorktree,
+            name: Some("reftable-clean".to_owned()),
+            branch: Some("feat/reftable-clean".to_owned()),
+            base_ref: Some("main".to_owned()),
+            trust_mode: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(code, RpcErrorCode::InternalError);
+    assert!(
+        !msg.contains("retained worktree"),
+        "expected clean reftable rollback, got: {msg}"
+    );
+    assert_eq!(list_worktrees(&repo_root).unwrap().len(), 1);
+    assert_eq!(
+        git(&repo_root, &["branch", "--list", "feat/reftable-clean"]),
+        ""
+    );
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn m6_workspace_create_rolls_back_when_intermediate_persistence_fails() {
+    let outer = TempDir::new().unwrap();
+    let repo_root = init_git_repo_in(outer.path(), "repo");
+    let db_path = outer.path().join("store.db");
+    let srv = OapServer::start(ServerConfig {
+        db_path: Some(db_path.clone()),
+        listen_addr: loopback_ephemeral(),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws).await;
+
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_inter_reg").unwrap(),
+                root_path: repo_root.to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    let trigger_sql = "CREATE TRIGGER stop_inter BEFORE UPDATE OF intermediate_json ON command_receipts WHEN NEW.command_id='cmd_inter_wc' BEGIN SELECT RAISE(ABORT,'r3_intermediate_abort'); END;";
+    let status = Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.executescript(sys.argv[2]); c.close()",
+            db_path.to_str().unwrap(),
+            trigger_sql,
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to install sqlite trigger");
+
+    let (code, msg) = rpc_call_error_detail(
+        &mut ws,
+        "wc_inter",
+        RpcMethod::WorkspaceCreate,
+        serde_json::to_value(WorkspaceCreateParams {
+            command_id: CommandId::new("cmd_inter_wc").unwrap(),
+            project_id: reg.project.id,
+            kind: WorkspaceKind::GitWorktree,
+            name: Some("inter-abort".to_owned()),
+            branch: Some("feat/inter-abort".to_owned()),
+            base_ref: Some("main".to_owned()),
+            trust_mode: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(code, RpcErrorCode::InternalError);
+    assert!(
+        msg.contains("r3_intermediate_abort"),
+        "expected trigger error surfaced, got: {msg}"
+    );
+    assert_eq!(
+        git(&repo_root, &["branch", "--list", "feat/inter-abort"]),
+        ""
+    );
+    assert_eq!(list_worktrees(&repo_root).unwrap().len(), 1);
+    let sibling_root = outer.path().join("repo.oap-worktrees");
+    if sibling_root.exists() {
+        assert_eq!(fs::read_dir(&sibling_root).unwrap().count(), 0);
+    }
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn m6_workspace_create_legacy_reservation_without_head_state_refuses_unborn_rollback() {
+    let outer = TempDir::new().unwrap();
+    let repo_root = init_git_repo_in(outer.path(), "repo");
+    let wt_path = outer.path().join("legacy-unborn-wt");
+    git(
+        &repo_root,
+        &[
+            "worktree",
+            "add",
+            "--orphan",
+            "-b",
+            "feat/legacy-unborn",
+            wt_path.to_str().unwrap(),
+        ],
+    );
+
+    let srv = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws).await;
+
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_legacy_reg").unwrap(),
+                root_path: repo_root.to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    let cmd_id = CommandId::new("cmd_legacy_wc").unwrap();
+    let params = serde_json::to_value(WorkspaceCreateParams {
+        command_id: cmd_id.clone(),
+        project_id: reg.project.id,
+        kind: WorkspaceKind::GitWorktree,
+        name: Some("legacy-unborn".to_owned()),
+        branch: Some("feat/legacy-unborn".to_owned()),
+        base_ref: None,
+        trust_mode: None,
+    })
+    .unwrap();
+    let payload_hash =
+        oap_server::state::hash_rpc_payload(RpcMethod::WorkspaceCreate.as_str(), &params);
+    {
+        let state = srv.state();
+        let mut store = state.store.lock().unwrap();
+        let _ = store
+            .reserve_command(
+                &cmd_id,
+                RpcMethod::WorkspaceCreate.as_str(),
+                &payload_hash,
+                200,
+            )
+            .unwrap();
+        // Legacy reservation format lacks `head_state`.
+        let inter = serde_json::json!({
+            "workspace_id": "ws_legacy_unborn",
+            "path": wt_path.to_string_lossy(),
+            "branch": "feat/legacy-unborn",
+            "created_branch": "feat/legacy-unborn"
+        })
+        .to_string();
+        store
+            .update_reservation_intermediate(&cmd_id, &inter, 201)
+            .unwrap();
+    }
+    srv.state().inject_workspace_commit_failure_once();
+
+    let (code, msg) =
+        rpc_call_error_detail(&mut ws, "wc_legacy", RpcMethod::WorkspaceCreate, params).await;
+    assert_eq!(code, RpcErrorCode::InternalError);
+    assert!(
+        msg.contains("missing recorded HEAD state"),
+        "expected fail-closed legacy HEAD refusal, got: {msg}"
+    );
+    assert!(
+        wt_path.exists(),
+        "clean unborn legacy worktree must be retained"
+    );
+    let wt_list = git(&repo_root, &["worktree", "list", "--porcelain"]);
+    let expected_record = format!("worktree {}", wt_path.canonicalize().unwrap().display());
+    assert!(wt_list.lines().any(|line| line == expected_record));
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn m6_workspace_create_locked_branch_ref_reports_removed_worktree_phase() {
+    let outer = TempDir::new().unwrap();
+    let repo_root = outer.path().join("repo");
+    fs::create_dir_all(&repo_root).unwrap();
+    git(&repo_root, &["init", "-b", "main", "--ref-format=files"]);
+    git(&repo_root, &["config", "user.name", "Test"]);
+    git(&repo_root, &["config", "user.email", "test@example.com"]);
+    fs::write(repo_root.join("README.md"), "hello\n").unwrap();
+    git(&repo_root, &["add", "README.md"]);
+    git(&repo_root, &["commit", "-m", "init"]);
+    let ref_lock = repo_root.join(".git/refs/heads/feat/ref-lock.lock");
+    let ref_lock_hook = ref_lock.clone();
+    let srv = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws).await;
+
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_reflock_reg").unwrap(),
+                root_path: repo_root.to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    let captured_path = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+    let captured_for_hook = Arc::clone(&captured_path);
+    srv.state()
+        .inject_workspace_commit_failure_with_hook(Box::new(move |wt_path| {
+            *captured_for_hook.lock().unwrap() = Some(wt_path.to_path_buf());
+            fs::write(&ref_lock_hook, "locked").unwrap();
+        }));
+
+    let (code, msg) = rpc_call_error_detail(
+        &mut ws,
+        "wc_reflock",
+        RpcMethod::WorkspaceCreate,
+        serde_json::to_value(WorkspaceCreateParams {
+            command_id: CommandId::new("cmd_reflock_wc").unwrap(),
+            project_id: reg.project.id,
+            kind: WorkspaceKind::GitWorktree,
+            name: Some("reflock".to_owned()),
+            branch: Some("feat/ref-lock".to_owned()),
+            base_ref: Some("main".to_owned()),
+            trust_mode: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(code, RpcErrorCode::InternalError);
+    let wt_path = captured_path.lock().unwrap().clone().unwrap();
+    assert!(
+        msg.contains(&format!(
+            "worktree at {} was removed, but created branch",
+            wt_path.display()
+        )),
+        "expected removed-worktree/retained-branch diagnostic, got: {msg}"
+    );
+    assert!(
+        !msg.contains("retained worktree at"),
+        "must not misreport retained worktree: {msg}"
+    );
+    assert!(!wt_path.exists());
+    assert_ne!(git(&repo_root, &["branch", "--list", "feat/ref-lock"]), "");
+
+    fs::remove_file(&ref_lock).unwrap();
+    srv.shutdown().await;
+}
+
 #[tokio::test]
 async fn m6_workspace_create_rolls_back_git_worktree_when_sqlite_commit_fails() {
     let repo = init_git_repo();

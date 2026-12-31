@@ -54,6 +54,10 @@ impl std::fmt::Debug for ActiveHarnessEntry {
     }
 }
 
+/// One-shot callback invoked with the provisioned workspace path right before a simulated
+/// workspace commit failure returns.
+pub type WorkspaceCommitFailureHook = Box<dyn FnOnce(&std::path::Path) + Send>;
+
 /// Shared control-plane state held behind `Arc<AppState>`.
 pub struct AppState {
     /// Validated server configuration.
@@ -98,6 +102,9 @@ pub struct AppState {
     pub checkpoint_notify: Arc<Notify>,
     /// Deterministic one-shot fault injection flag for workspace commit rollback tests.
     fail_next_workspace_commit: AtomicBool,
+    /// Optional hook invoked with the provisioned workspace path right before a simulated
+    /// workspace commit failure returns, enabling deterministic rollback safety tests.
+    workspace_commit_failure_hook: Mutex<Option<WorkspaceCommitFailureHook>>,
     fail_next_revert_commit: AtomicBool,
     /// Deterministic one-shot fault injection flag for workspace ownership verification tests.
     fail_next_workspace_ownership_check: AtomicBool,
@@ -184,6 +191,7 @@ impl AppState {
             provider_notify: Arc::new(Notify::new()),
             checkpoint_notify: Arc::new(Notify::new()),
             fail_next_workspace_commit: AtomicBool::new(false),
+            workspace_commit_failure_hook: Mutex::new(None),
             fail_next_revert_commit: AtomicBool::new(false),
             fail_next_workspace_ownership_check: AtomicBool::new(false),
             fail_next_subscribe_load: AtomicBool::new(false),
@@ -352,10 +360,28 @@ impl AppState {
             .store(true, Ordering::Release);
     }
 
+    /// Arms a one-shot simulated SQLite commit failure with a hook invoked on the newly
+    /// provisioned workspace path immediately before returning the simulated error.
+    pub fn inject_workspace_commit_failure_with_hook(&self, hook: WorkspaceCommitFailureHook) {
+        if let Ok(mut guard) = self.workspace_commit_failure_hook.lock() {
+            *guard = Some(hook);
+        }
+        self.fail_next_workspace_commit
+            .store(true, Ordering::Release);
+    }
+
     /// Consumes the one-shot workspace commit fault flag.
     pub(crate) fn take_workspace_commit_failure(&self) -> bool {
         self.fail_next_workspace_commit
             .swap(false, Ordering::AcqRel)
+    }
+
+    /// Consumes the optional hook attached to a simulated workspace commit failure.
+    pub(crate) fn take_workspace_commit_failure_hook(&self) -> Option<WorkspaceCommitFailureHook> {
+        self.workspace_commit_failure_hook
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
     }
 
     /// Arms a one-shot simulated SQLite read failure during workspace ownership verification.

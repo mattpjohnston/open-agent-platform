@@ -12,7 +12,7 @@ use crate::error::WorktreeError;
 use crate::git::{
     CheckpointRef, CommitOptions, CommitResult, DiffOptions, DiffResponse, OpenPrOptions,
     OpenPrResult, add_worktree, capture_hidden_checkpoint, commit_changes, current_branch,
-    extract_diff, is_git_repository, open_pull_request, remove_worktree,
+    current_head, extract_diff, is_git_repository, open_pull_request, remove_worktree,
 };
 
 /// Provisioning specification for creating a workspace handle.
@@ -49,6 +49,8 @@ pub struct WorkspaceHandle {
     pub repo_root: PathBuf,
     /// Checked-out Git branch if applicable.
     pub branch: Option<String>,
+    /// Current `HEAD` commit SHA if applicable (`None` for non-Git or unborn repositories).
+    pub head_sha: Option<String>,
     /// Newly created Git branch allocated during provisioning (`None` when reusing an existing branch).
     pub created_branch: Option<String>,
     /// Base Git ref if known.
@@ -121,10 +123,10 @@ impl WorkspaceRuntime for LocalDirRuntime {
             .project_root
             .canonicalize()
             .unwrap_or_else(|_| spec.project_root.clone());
-        let branch = if is_git_repository(&canonical) {
-            current_branch(&canonical)?
+        let (branch, head_sha) = if is_git_repository(&canonical) {
+            (current_branch(&canonical)?, current_head(&canonical)?)
         } else {
-            None
+            (None, None)
         };
         Ok(WorkspaceHandle {
             workspace_id: spec.workspace_id.clone(),
@@ -133,6 +135,7 @@ impl WorkspaceRuntime for LocalDirRuntime {
             path: canonical.clone(),
             repo_root: canonical,
             branch,
+            head_sha,
             created_branch: None,
             base_ref: spec.base_ref.clone(),
         })
@@ -227,6 +230,7 @@ impl WorkspaceRuntime for GitWorktreeRuntime {
             path: info.path,
             repo_root,
             branch: info.branch,
+            head_sha: info.head_sha,
             created_branch: info.created_branch,
             base_ref: spec.base_ref.clone(),
         })
