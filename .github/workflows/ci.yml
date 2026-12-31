@@ -448,8 +448,8 @@ jobs:
           set -euo pipefail
           if [[ "${EVENT_NAME}" == "pull_request" && -n "${BASE_SHA}" ]]; then
             range="${BASE_SHA}..${HEAD_SHA}"
-            # Walk patch history first so missing blobs or bad SHAs fail closed; awk reads to EOF to avoid SIGPIPE.
-            has_text_hunks="$(git log --format= --patch --no-ext-diff "${range}" | awk '/^@@ / { found = 1 } END { print found + 0 }')"
+            # Walk patch history first so missing blobs or bad SHAs fail closed; ignore pure-deletion hunks (+0,0) which gitleaks skips, and read to EOF to avoid SIGPIPE.
+            has_text_hunks="$(git log --format= --patch --no-ext-diff "${range}" | awk '/^@@ / && !/^@@ -[0-9,]+ \+0,0 @@/ { found = 1 } END { print found + 0 }')"
             log_file="$(mktemp)"
             trap 'rm -f "${log_file}"' EXIT
             gitleaks git --no-banner --no-color --redact --log-opts="${range}" . 2>&1 | tee "${log_file}"
