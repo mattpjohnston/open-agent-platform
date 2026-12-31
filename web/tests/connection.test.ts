@@ -745,4 +745,90 @@ describe("OapConnection runtime supervisor", () => {
     expect(order).toEqual(["state:connected:subscribe", "onConnected:subscribe"]);
     conn.dispose();
   });
+
+  it("keeps backing off across flapping <10s connects and resets only after 10s healthy", () => {
+    vi.useFakeTimers();
+    const sockets: FakeWebSocket[] = [];
+    const conn = new OapConnection({
+      url: "ws://127.0.0.1:47319/ws",
+      socketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    conn.connect();
+    const expectedDelays = [500, 1000, 2000, 4000, 8000, 10_000];
+    expectedDelays.forEach((delay, idx) => {
+      const ws = sockets[idx]!;
+      ws.emitOpen();
+      ws.emitServerFrame(makeConnected("log_flap", idx + 1));
+      // Stay live strictly shorter than 10s (test 9,999ms on the final flap too).
+      vi.advanceTimersByTime(idx === expectedDelays.length - 1 ? 9_999 : 2_000);
+      ws.emitClose(1006);
+      expect(conn.getState()).toBe("reconnecting");
+
+      vi.advanceTimersByTime(delay - 1);
+      expect(sockets).toHaveLength(idx + 1);
+      vi.advanceTimersByTime(1);
+      expect(sockets).toHaveLength(idx + 2);
+    });
+
+    // Staying healthy for the full 10s resets reconnectAttempt back to the base 500ms delay.
+    const healthyWs = sockets[sockets.length - 1]!;
+    healthyWs.emitOpen();
+    healthyWs.emitServerFrame(makeConnected("log_flap", 99));
+    vi.advanceTimersByTime(10_000);
+    healthyWs.emitClose(1006);
+    expect(conn.getState()).toBe("reconnecting");
+
+    const countBeforeReset = sockets.length;
+    vi.advanceTimersByTime(499);
+    expect(sockets).toHaveLength(countBeforeReset);
+    vi.advanceTimersByTime(1);
+    expect(sockets).toHaveLength(countBeforeReset + 1);
+
+    conn.dispose();
+  });
+
+  it("clears healthy reset timer on explicit disconnect and resets backoff for manual connect", () => {
+    vi.useFakeTimers();
+    const sockets: FakeWebSocket[] = [];
+    const conn = new OapConnection({
+      url: "ws://127.0.0.1:47319/ws",
+      socketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    conn.connect();
+    const ws1 = sockets[0]!;
+    ws1.emitOpen();
+    ws1.emitServerFrame(makeConnected("log_disc", 1));
+    vi.advanceTimersByTime(1_000);
+    ws1.emitClose(1006);
+    vi.advanceTimersByTime(500);
+
+    const ws2 = sockets[1]!;
+    ws2.emitOpen();
+    ws2.emitServerFrame(makeConnected("log_disc", 2));
+    conn.disconnect();
+    vi.advanceTimersByTime(15_000);
+    expect(sockets).toHaveLength(2);
+
+    conn.connect();
+    const ws3 = sockets[2]!;
+    ws3.emitOpen();
+    ws3.emitServerFrame(makeConnected("log_disc", 3));
+    ws3.emitClose(1006);
+    vi.advanceTimersByTime(499);
+    expect(sockets).toHaveLength(3);
+    vi.advanceTimersByTime(1);
+    expect(sockets).toHaveLength(4);
+
+    conn.dispose();
+  });
 });

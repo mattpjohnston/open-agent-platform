@@ -4,6 +4,7 @@ import type {
   ActivityVerbosity,
   ApprovalDecision,
   ApprovalId,
+  ApprovalResolveResult,
   CommandId,
   DiffGetResult,
   DiffScope,
@@ -28,6 +29,7 @@ import type {
   SessionImportParams,
   SessionImportResult,
   Thread,
+  ThreadCreateResult,
   ThreadId,
   TurnId,
   Workspace,
@@ -1311,18 +1313,28 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     }
     const targetThreadId =
       deps.store.getApproval(approvalId)?.thread_id ?? deps.getSelectedThreadId();
+    const normalizedRules = rulePatterns && rulePatterns.length > 0 ? [...rulePatterns] : [];
+    const fp = canonicalJson({
+      approval_id: approvalId,
+      decision,
+      feedback: feedback ?? null,
+      rule_patterns: normalizedRules,
+    });
     deps.store.setApprovalBusy(approvalId, true);
     deps.store.setApprovalError(approvalId, null);
-    return deps.connection
-      .rpc("approval.resolve", {
-        command_id: generateCommandId(),
-        approval_id: approvalId,
-        decision,
-        feedback,
-        ...(rulePatterns && rulePatterns.length > 0 ? { rule_patterns: [...rulePatterns] } : {}),
-      })
+    return pendingApprovalCommand
+      .run(fp, (commandId) =>
+        deps.connection.rpc("approval.resolve", {
+          command_id: commandId,
+          approval_id: approvalId,
+          decision,
+          feedback,
+          ...(normalizedRules.length > 0 ? { rule_patterns: normalizedRules } : {}),
+        }),
+      )
       .then(() => {
         deps.store.setApprovalError(approvalId, null);
+        setNotice(targetThreadId, null);
         return true;
       })
       .catch((err: unknown) => {
@@ -1405,6 +1417,27 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       });
   };
 
+  const upsertThreadIfFresh = (incoming: Thread): void => {
+    const existing = deps.store.getThread(incoming.id);
+    if (!existing || incoming.updated_at_ms > existing.updated_at_ms) {
+      deps.store.upsertThread(incoming);
+    }
+  };
+
+  const selectCreatedThread = (thread: Thread, startSelectionGen: number): void => {
+    // Upsert before selecting so reactive lookup never resolves undefined (P1-12),
+    // and never overwrite newer live thread state with a replayed creation receipt.
+    upsertThreadIfFresh(thread);
+    const latest = deps.store.getThread(thread.id) ?? thread;
+    if (selectionGeneration === startSelectionGen) {
+      selectThread(latest.id, undefined, {
+        workspaceId: latest.workspace_id,
+        latestTurnId: latest.latest_turn_id,
+        freshnessKey: buildDiffFreshnessKey(latest, deps.store.getThreadDiffVersion(latest.id)),
+      });
+    }
+  };
+
   const createThread = (
     workspaceId: WorkspaceId,
     options?: {
@@ -1430,18 +1463,8 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         ...(options?.initialPrompt ? { initial_prompt: options.initialPrompt } : {}),
       })
       .then((res) => {
-        // Upsert before selecting so reactive lookup never resolves undefined (P1-12).
-        deps.store.upsertThread(res.thread);
-        if (selectionGeneration === startSelectionGen) {
-          selectThread(res.thread.id, undefined, {
-            workspaceId: res.thread.workspace_id,
-            latestTurnId: res.thread.latest_turn_id,
-            freshnessKey: buildDiffFreshnessKey(
-              res.thread,
-              deps.store.getThreadDiffVersion(res.thread.id),
-            ),
-          });
-        }
+        setNotice(originThreadId, null);
+        selectCreatedThread(res.thread, startSelectionGen);
         return res.thread;
       })
       .catch((err: unknown) => {
@@ -1450,6 +1473,57 @@ export function createCockpitActions(deps: CockpitActionDeps) {
           text: formatRpcOrTransportError("Could not create thread", err),
         });
         return null;
+      });
+  };
+
+  const launchHandoff = (
+    workspaceId: WorkspaceId,
+    options: {
+      readonly originThreadId?: ThreadId | null;
+      readonly title?: string;
+      readonly harness?: HarnessKind;
+      readonly harnessId?: string;
+      readonly model?: string;
+      readonly interactionMode?: InteractionMode;
+      readonly initialPrompt: string;
+    },
+  ): Promise<Thread> => {
+    const startSelectionGen = selectionGeneration;
+    const originThreadId = options.originThreadId ?? deps.getSelectedThreadId() ?? null;
+    const fp = canonicalJson({
+      origin_thread_id: originThreadId,
+      workspace_id: workspaceId,
+      title: options.title ?? null,
+      harness: options.harness ?? null,
+      harness_id: options.harnessId ?? null,
+      model: options.model ?? null,
+      interaction_mode: options.interactionMode ?? null,
+      initial_prompt: options.initialPrompt,
+    });
+    return pendingHandoffCommand
+      .run(fp, (commandId) =>
+        deps.connection.rpc("thread.create", {
+          command_id: commandId,
+          workspace_id: workspaceId,
+          ...(options.title ? { title: options.title } : {}),
+          ...(options.harness ? { harness: options.harness } : {}),
+          ...(options.harnessId ? { harness_id: options.harnessId } : {}),
+          ...(options.model ? { model: options.model } : {}),
+          ...(options.interactionMode ? { interaction_mode: options.interactionMode } : {}),
+          initial_prompt: options.initialPrompt,
+        }),
+      )
+      .then((res) => {
+        setNotice(originThreadId, null);
+        selectCreatedThread(res.thread, startSelectionGen);
+        return res.thread;
+      })
+      .catch((err: unknown) => {
+        const message = formatRpcOrTransportError("Could not launch handoff thread", err);
+        if (originThreadId) {
+          setNotice(originThreadId, { kind: "error", text: message });
+        }
+        throw new Error(message);
       });
   };
 
@@ -1697,13 +1771,8 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     };
   };
 
-  const upsertThreadIfFresh = (incoming: Thread): void => {
-    const existing = deps.store.getThread(incoming.id);
-    if (!existing || incoming.updated_at_ms > existing.updated_at_ms) {
-      deps.store.upsertThread(incoming);
-    }
-  };
-
+  const pendingApprovalCommand = createPendingCommandTracker<ApprovalResolveResult>();
+  const pendingHandoffCommand = createPendingCommandTracker<ThreadCreateResult>();
   const pendingImportCommand = createPendingCommandTracker<SessionImportResult>();
   const pendingAttachCommand = createPendingCommandTracker<SessionAttachResult>();
   const pendingRestackCommand = createPendingCommandTracker<GitRestackResult>();
@@ -2583,6 +2652,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     promoteQueued,
     removeQueued,
     createThread,
+    launchHandoff,
     createWorktreeThread,
     forkThread,
     revertThread,

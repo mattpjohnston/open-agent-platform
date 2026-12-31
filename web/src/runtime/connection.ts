@@ -92,6 +92,7 @@ export interface OapConnectionOptions {
   readonly foregroundResyncThresholdMs?: number;
   readonly reconnectBaseDelayMs?: number;
   readonly reconnectMaxDelayMs?: number;
+  readonly healthyResetDelayMs?: number;
   readonly socketFactory?: WebSocketFactory;
   readonly now?: () => number;
   readonly onStateChange?: (state: ConnectionState) => void;
@@ -118,6 +119,7 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 const DEFAULT_FOREGROUND_RESYNC_MS = 20_000;
 const DEFAULT_RECONNECT_BASE_MS = 500;
 const DEFAULT_RECONNECT_MAX_MS = 10_000;
+const DEFAULT_HEALTHY_RESET_MS = 10_000;
 
 let commandCounter = 0;
 
@@ -152,6 +154,7 @@ export class OapConnection {
   private readonly foregroundResyncThresholdMs: number;
   private readonly reconnectBaseDelayMs: number;
   private readonly reconnectMaxDelayMs: number;
+  private readonly healthyResetDelayMs: number;
   private readonly socketFactory: WebSocketFactory;
   private readonly now: () => number;
   private readonly onStateChange?: (state: ConnectionState) => void;
@@ -181,6 +184,7 @@ export class OapConnection {
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
   private stallTimer: ReturnType<typeof setTimeout> | undefined;
   private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  private healthyResetTimer: ReturnType<typeof setTimeout> | undefined;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private reconnectAttempt = 0;
   private lastActivityMs = 0;
@@ -202,6 +206,7 @@ export class OapConnection {
       options.foregroundResyncThresholdMs ?? DEFAULT_FOREGROUND_RESYNC_MS;
     this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_MS;
     this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? DEFAULT_RECONNECT_MAX_MS;
+    this.healthyResetDelayMs = options.healthyResetDelayMs ?? DEFAULT_HEALTHY_RESET_MS;
     this.socketFactory = options.socketFactory ?? ((target) => new WebSocket(target));
     this.now = options.now ?? (() => Date.now());
     this.onStateChange = options.onStateChange;
@@ -253,6 +258,7 @@ export class OapConnection {
 
   disconnect(): void {
     this.manuallyClosed = true;
+    this.reconnectAttempt = 0;
     this.clearReconnectTimer();
     this.teardownSocket("Client disconnected");
     this.setState("disconnected");
@@ -498,7 +504,6 @@ export class OapConnection {
   private handleConnectedFrame(frame: ConnectedFrame): void {
     this.handshakeComplete = true;
     this.hasEverConnected = true;
-    this.reconnectAttempt = 0;
 
     const logMismatch = this.eventLogId !== null && this.eventLogId !== frame.event_log_id;
     const seqAhead = this.lastSeq !== null && this.lastSeq > frame.latest_seq;
@@ -510,6 +515,7 @@ export class OapConnection {
     // Send `subscribe` BEFORE transitioning state to `"connected"` so cold-start effects
     // (`pty.list`, `harness.list`) never overtake snapshot subscription on the wire.
     this.startHeartbeat();
+    this.startHealthyResetTimer();
     this.sendSubscribeFrame(false);
     this.setState("connected");
     this.onConnected?.(frame);
@@ -742,6 +748,19 @@ export class OapConnection {
     }, this.heartbeatIntervalMs);
   }
 
+  private startHealthyResetTimer(): void {
+    if (this.healthyResetTimer !== undefined) {
+      clearTimeout(this.healthyResetTimer);
+    }
+    // Reset backoff only after sustained live health so flapping proxies keep backing off.
+    this.healthyResetTimer = setTimeout(() => {
+      this.healthyResetTimer = undefined;
+      if (this.isTransportLive()) {
+        this.reconnectAttempt = 0;
+      }
+    }, this.healthyResetDelayMs);
+  }
+
   private clearTimers(): void {
     if (this.flushTimer !== undefined) {
       clearTimeout(this.flushTimer);
@@ -754,6 +773,10 @@ export class OapConnection {
     if (this.heartbeatTimer !== undefined) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = undefined;
+    }
+    if (this.healthyResetTimer !== undefined) {
+      clearTimeout(this.healthyResetTimer);
+      this.healthyResetTimer = undefined;
     }
   }
 

@@ -5592,3 +5592,227 @@ done
     assert!(saw_msg && saw_ok);
     session.close().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn opencode_acp_stop_during_send_handles_cancel_error_late_end_turn_and_eof() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let write_script = |name: &str, body: &str| {
+        let p = tmp.path().join(name);
+        std::fs::write(&p, body).unwrap();
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&p, perms).unwrap();
+        p
+    };
+
+    // 1. session/cancel -> JSON-RPC error (-32800), then Turn 2 succeeds cleanly.
+    let err_bin = write_script(
+        "opencode-cancel-err.sh",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"oc_err_1"}}'
+      ;;
+    *'"method":"session/cancel"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32800,"message":"Request cancelled"}}'
+      ;;
+    *'"second_turn"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+      ;;
+  esac
+done
+"#,
+    );
+    let err_sess = oap_harness::AcpHarness::with_binary(
+        AcpAgentVariant::OpenCode,
+        err_bin.to_string_lossy().into_owned(),
+    )
+    .start(HarnessSessionConfig {
+        thread_id: ThreadId::new("thr_oc_err").unwrap(),
+        workspace_path: tmp.path().to_path_buf(),
+        trust_mode: TrustMode::NativeLocal,
+        interaction_mode: InteractionMode::Build,
+        model: None,
+        native_session_id: None,
+        canary_token: None,
+    })
+    .await
+    .unwrap();
+    let mut err_rx = err_sess.events();
+    let t1 = turn_id("trn_oc_err_1");
+    err_sess
+        .send_turn(TurnRequest {
+            turn_id: t1.clone(),
+            prompt: "first_turn".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    assert!(err_sess.interrupt(&t1, None).await.unwrap());
+    let ev1 = tokio::time::timeout(Duration::from_secs(3), err_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev1,
+        HarnessEvent::TurnCompleted {
+            ref turn_id,
+            status: TurnCompletionStatus::Interrupted,
+            error_code: None,
+            ..
+        } if turn_id == &t1
+    ));
+    let t2 = turn_id("trn_oc_err_2");
+    err_sess
+        .send_turn(TurnRequest {
+            turn_id: t2.clone(),
+            prompt: "second_turn".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    let ev2 = tokio::time::timeout(Duration::from_secs(3), err_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev2,
+        HarnessEvent::TurnCompleted {
+            ref turn_id,
+            status: TurnCompletionStatus::Succeeded,
+            ..
+        } if turn_id == &t2
+    ));
+    err_sess.close().await.unwrap();
+
+    // 2. session/cancel racing late stopReason: "end_turn" still emits Interrupted.
+    let end_bin = write_script(
+        "opencode-cancel-end.sh",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"oc_end_1"}}'
+      ;;
+    *'"method":"session/cancel"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+      ;;
+  esac
+done
+"#,
+    );
+    let end_sess = oap_harness::AcpHarness::with_binary(
+        AcpAgentVariant::OpenCode,
+        end_bin.to_string_lossy().into_owned(),
+    )
+    .start(HarnessSessionConfig {
+        thread_id: ThreadId::new("thr_oc_end").unwrap(),
+        workspace_path: tmp.path().to_path_buf(),
+        trust_mode: TrustMode::NativeLocal,
+        interaction_mode: InteractionMode::Build,
+        model: None,
+        native_session_id: None,
+        canary_token: None,
+    })
+    .await
+    .unwrap();
+    let mut end_rx = end_sess.events();
+    let te1 = turn_id("trn_oc_end_1");
+    end_sess
+        .send_turn(TurnRequest {
+            turn_id: te1.clone(),
+            prompt: "first_turn".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    assert!(end_sess.interrupt(&te1, None).await.unwrap());
+    let end_ev = tokio::time::timeout(Duration::from_secs(3), end_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        end_ev,
+        HarnessEvent::TurnCompleted {
+            ref turn_id,
+            status: TurnCompletionStatus::Interrupted,
+            error_code: None,
+            ..
+        } if turn_id == &te1
+    ));
+    end_sess.close().await.unwrap();
+
+    // 3. session/cancel causing immediate stdout EOF emits Interrupted (never Failed).
+    let eof_bin = write_script(
+        "opencode-cancel-eof.sh",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"oc_eof_1"}}'
+      ;;
+    *'"method":"session/cancel"'*)
+      exit 0
+      ;;
+  esac
+done
+"#,
+    );
+    let eof_sess = oap_harness::AcpHarness::with_binary(
+        AcpAgentVariant::OpenCode,
+        eof_bin.to_string_lossy().into_owned(),
+    )
+    .start(HarnessSessionConfig {
+        thread_id: ThreadId::new("thr_oc_eof").unwrap(),
+        workspace_path: tmp.path().to_path_buf(),
+        trust_mode: TrustMode::NativeLocal,
+        interaction_mode: InteractionMode::Build,
+        model: None,
+        native_session_id: None,
+        canary_token: None,
+    })
+    .await
+    .unwrap();
+    let mut eof_rx = eof_sess.events();
+    let tf1 = turn_id("trn_oc_eof_1");
+    eof_sess
+        .send_turn(TurnRequest {
+            turn_id: tf1.clone(),
+            prompt: "first_turn".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    assert!(eof_sess.interrupt(&tf1, None).await.unwrap());
+    let eof_ev = tokio::time::timeout(Duration::from_secs(3), eof_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        eof_ev,
+        HarnessEvent::TurnCompleted {
+            ref turn_id,
+            status: TurnCompletionStatus::Interrupted,
+            summary: None,
+            error_code: None,
+            ..
+        } if turn_id == &tf1
+    ));
+}

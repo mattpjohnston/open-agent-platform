@@ -822,6 +822,7 @@ struct AcpTurnState {
     closed: bool,
     active_turn_id: Option<TurnId>,
     pending_prompt: Option<(u64, TurnId)>,
+    cancel_requested_turn_id: Option<TurnId>,
     assistant_text: AcpAssistantTextTracker,
     tools: ToolCalls,
 }
@@ -1210,7 +1211,17 @@ fn handle_acp_prompt_response(
 
         // Validate `error` / `stopReason` BEFORE clearing `active_turn_id` / `pending_prompt`
         // or waking cancellation waiters so malformed responses fail cleanly without stranding.
-        let event = if let Some(err) = error {
+        let was_cancelled = state.cancel_requested_turn_id.as_ref() == Some(&tid);
+        let event = if was_cancelled {
+            HarnessEvent::TurnCompleted {
+                turn_id: tid.clone(),
+                status: TurnCompletionStatus::Interrupted,
+                summary: None,
+                error_code: None,
+                quiet: false,
+                duration_ms: 0,
+            }
+        } else if let Some(err) = error {
             let summary = extract_jsonrpc_error_summary(err, "ACP JSON-RPC error");
             HarnessEvent::TurnCompleted {
                 turn_id: tid.clone(),
@@ -1254,6 +1265,9 @@ fn handle_acp_prompt_response(
         state.pending_prompt = None;
         if state.active_turn_id.as_ref() == Some(&tid) {
             state.active_turn_id = None;
+        }
+        if state.cancel_requested_turn_id.as_ref() == Some(&tid) {
+            state.cancel_requested_turn_id = None;
         }
         state.assistant_text.reset();
         (final_text_event, event)
@@ -1338,22 +1352,34 @@ fn spawn_acp_reader(
             }
         };
 
-        let stranded = if let Ok(mut state) = turn_state.lock() {
+        let (stranded, was_cancelled) = if let Ok(mut state) = turn_state.lock() {
             state.closed = true;
             state.pending_prompt = None;
             state.assistant_text.reset();
-            state.active_turn_id.take()
+            let active = state.active_turn_id.take();
+            let cancelled = state.cancel_requested_turn_id.take();
+            let was_cancelled = active.is_some() && cancelled.as_ref() == active.as_ref();
+            (active, was_cancelled)
         } else {
-            None
+            (None, false)
         };
         cancel_settled.notify_waiters();
         if let Some(turn_id) = stranded {
-            let summary = wait_exit_summary(&child, "acp", read_err.as_deref()).await;
+            let (status, summary, error_code) = if was_cancelled {
+                (TurnCompletionStatus::Interrupted, None, None)
+            } else {
+                let summary = wait_exit_summary(&child, "acp", read_err.as_deref()).await;
+                (
+                    TurnCompletionStatus::Failed,
+                    Some(summary),
+                    Some(RpcErrorCode::InternalError),
+                )
+            };
             let _ = events_tx.send(HarnessEvent::TurnCompleted {
                 turn_id,
-                status: TurnCompletionStatus::Failed,
-                summary: Some(summary),
-                error_code: Some(RpcErrorCode::InternalError),
+                status,
+                summary,
+                error_code,
                 quiet: false,
                 duration_ms: 0,
             });
@@ -1451,6 +1477,7 @@ impl HarnessSession for AcpSession {
             }
             state.active_turn_id = Some(req.turn_id.clone());
             state.pending_prompt = Some((id, req.turn_id.clone()));
+            state.cancel_requested_turn_id = None;
             state.assistant_text.reset();
             state.tools = ToolCalls::default();
         }
@@ -1460,6 +1487,7 @@ impl HarnessSession for AcpSession {
             {
                 state.active_turn_id = None;
                 state.pending_prompt = None;
+                state.cancel_requested_turn_id = None;
             }
             return Err(HarnessError::Closed);
         };
@@ -1475,6 +1503,7 @@ impl HarnessSession for AcpSession {
             {
                 state.active_turn_id = None;
                 state.pending_prompt = None;
+                state.cancel_requested_turn_id = None;
             }
             return Err(HarnessError::Io(err));
         }
@@ -1525,8 +1554,13 @@ impl HarnessSession for AcpSession {
         {
             let mut stdin_guard = self.stdin.lock().await;
             let matches = {
-                let state = self.turn_state.lock().map_err(|_| HarnessError::Closed)?;
-                state.active_turn_id.as_ref() == Some(expected_turn_id)
+                let mut state = self.turn_state.lock().map_err(|_| HarnessError::Closed)?;
+                if state.active_turn_id.as_ref() == Some(expected_turn_id) {
+                    state.cancel_requested_turn_id = Some(expected_turn_id.clone());
+                    true
+                } else {
+                    false
+                }
             };
             if !matches {
                 return Ok(false);
@@ -1557,6 +1591,7 @@ impl HarnessSession for AcpSession {
                 state.closed = true;
                 state.active_turn_id = None;
                 state.pending_prompt = None;
+                state.cancel_requested_turn_id = None;
                 state.assistant_text.reset();
                 true
             } else {

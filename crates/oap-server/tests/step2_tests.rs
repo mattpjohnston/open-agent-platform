@@ -22,15 +22,16 @@ use oap_domain::{
     WorkspaceKind,
 };
 use oap_harness::{
-    Harness, HarnessCapabilities, HarnessError, HarnessEvent, HarnessProbe, HarnessRegistry,
-    HarnessSession, HarnessSessionConfig, MockHarnessConfig, TurnRequest,
+    AcpAgentVariant, AcpHarness, Harness, HarnessCapabilities, HarnessError, HarnessEvent,
+    HarnessProbe, HarnessRegistry, HarnessSession, HarnessSessionConfig, MockHarnessConfig,
+    TurnRequest,
 };
 use oap_protocol::{
     ApprovalResolveParams, ApprovalResolveResult, ClientFrame, DiffGetParams, DiffGetResult,
     GitCommitParams, GitCommitResult, ProjectRegisterParams, ProjectRegisterResult,
     PtyAttachParams, PtyAttachResult, PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult,
     RpcMethod, ServerFrame, SessionAttachParams, ThreadCreateParams, ThreadCreateResult,
-    ThreadSendParams, ThreadSendResult, WorkspaceCreateParams,
+    ThreadInterruptParams, ThreadSendParams, ThreadSendResult, WorkspaceCreateParams,
 };
 use oap_server::{OapServer, ServerConfig};
 use oap_store::{CommitRequest, EventSink, SqliteEventStore};
@@ -2706,6 +2707,232 @@ async fn m9_ws_reconnect_pty_list_and_attach_restores_scrollback_and_live_stream
         }
     }
     assert!(seen_after.contains("after-reconnect"));
+
+    srv.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn m6_opencode_acp_stop_during_send_interrupts_cleanly_and_allows_next_turn() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = init_git_repo();
+    let bin_dir = TempDir::new().unwrap();
+    let prompt_seen = bin_dir.path().join("turn1_seen");
+    let fake_bin = bin_dir.path().join("opencode");
+    let script = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":false}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"oc_srv_1"}}}}'
+      ;;
+    *'"first_turn"'*)
+      printf 'seen\n' > '{marker}'
+      ;;
+    *'"method":"session/cancel"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"error":{{"code":-32800,"message":"Request cancelled"}}}}'
+      ;;
+    *'"second_turn"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn"}}}}'
+      ;;
+  esac
+done
+"#,
+        marker = prompt_seen.display()
+    );
+    fs::write(&fake_bin, script).unwrap();
+    let mut perms = fs::metadata(&fake_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_bin, perms).unwrap();
+
+    let mut registry = HarnessRegistry::default();
+    registry.register_named(
+        "opencode",
+        Arc::new(AcpHarness::with_binary(
+            AcpAgentVariant::OpenCode,
+            fake_bin.to_string_lossy().into_owned(),
+        )),
+    );
+    let srv = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws).await;
+    send_frame(
+        &mut ws,
+        &ClientFrame::Subscribe {
+            last_seq: None,
+            event_log_id: None,
+            thread_id: None,
+        },
+    )
+    .await;
+    let _ = recv_frame(&mut ws).await;
+
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_oc_reg").unwrap(),
+                root_path: repo.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Acp),
+                harness_id: Some("opencode".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    let created: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "thr",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_oc_thr").unwrap(),
+                workspace_id: reg.default_workspace.id.clone(),
+                title: Some("OpenCode cancel".to_owned()),
+                harness: Some(HarnessKind::Acp),
+                model: None,
+                interaction_mode: None,
+                activity_verbosity: None,
+                parent_thread_id: None,
+                initial_prompt: None,
+                harness_id: Some("opencode".to_owned()),
+                group_id: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let thread_id = created.thread.id;
+
+    let send1: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "s1",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_oc_s1").unwrap(),
+                thread_id: thread_id.clone(),
+                prompt: "first_turn".to_owned(),
+                delivery_mode: Some(DeliveryMode::Queue),
+                review_comment_ids: None,
+                interaction_mode: None,
+                harness: Some(HarnessKind::Acp),
+                model: None,
+                harness_id: Some("opencode".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let turn1 = send1.turn_id.unwrap();
+
+    // Wait for fake opencode acp to receive Turn 1 session/prompt, then interrupt.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !prompt_seen.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "fake opencode never received turn 1 session/prompt"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let _ = rpc_call(
+        &mut ws,
+        "int1",
+        RpcMethod::ThreadInterrupt,
+        serde_json::to_value(ThreadInterruptParams {
+            command_id: CommandId::new("cmd_oc_int1").unwrap(),
+            thread_id: thread_id.clone(),
+            reason: Some("stop during send".to_owned()),
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let t1_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut t1_status = None;
+    while tokio::time::Instant::now() < t1_deadline {
+        let frame = tokio::time::timeout(Duration::from_secs(2), recv_frame(&mut ws))
+            .await
+            .unwrap();
+        if let ServerFrame::Event(env) = frame
+            && let DomainEvent::TurnCompleted {
+                turn_id, status, ..
+            } = env.event
+            && turn_id == turn1
+        {
+            t1_status = Some(status);
+            break;
+        }
+    }
+    assert_eq!(t1_status, Some(TurnCompletionStatus::Interrupted));
+
+    // Turn 2 proceeds cleanly on the same thread.
+    let send2: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "s2",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_oc_s2").unwrap(),
+                thread_id: thread_id.clone(),
+                prompt: "second_turn".to_owned(),
+                delivery_mode: Some(DeliveryMode::Queue),
+                review_comment_ids: None,
+                interaction_mode: None,
+                harness: Some(HarnessKind::Acp),
+                model: None,
+                harness_id: Some("opencode".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let turn2 = send2.turn_id.unwrap();
+
+    let t2_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut t2_status = None;
+    while tokio::time::Instant::now() < t2_deadline {
+        let frame = tokio::time::timeout(Duration::from_secs(2), recv_frame(&mut ws))
+            .await
+            .unwrap();
+        if let ServerFrame::Event(env) = frame
+            && let DomainEvent::TurnCompleted {
+                turn_id, status, ..
+            } = env.event
+            && turn_id == turn2
+        {
+            t2_status = Some(status);
+            break;
+        }
+    }
+    assert_eq!(t2_status, Some(TurnCompletionStatus::Succeeded));
 
     srv.shutdown().await;
 }

@@ -1683,4 +1683,260 @@ describe("createCockpitActions P0/P1/P2 regressions", () => {
       h.cleanup();
     }
   });
+
+  it("reuses command_id for resolveApproval and launchHandoff retries after uncertain drops", async () => {
+    const h = setupHarness({
+      url: "wss://oap.example.com/ws",
+      threads: [makeThread("thr_1")],
+    });
+    try {
+      h.actions.selectThread("thr_1");
+      h.store.applyEventBatch([
+        {
+          seq: 2,
+          event_log_id: "log_act",
+          event: {
+            kind: "approval.requested",
+            approval: {
+              id: "apr_retry",
+              thread_id: "thr_1",
+              kind: "command",
+              status: "pending",
+              title: "Run tests",
+              summary: "Run tests",
+              created_at_ms: 1500,
+            },
+          },
+        },
+      ]);
+      flush();
+
+      const reconnect = () => {
+        h.connection.connect();
+        h.currentSocket().emitOpen();
+        h.currentSocket().emitServerFrame({
+          type: "connected",
+          version: "2.0.0",
+          event_log_id: "log_act",
+          latest_seq: 2,
+          server_time_ms: 2000,
+        });
+      };
+
+      // 1. resolveApproval uncertain drop -> error notice shown, offline not_sent keeps the same
+      // command_id, and successful retry reuses command_id and clears the stale notice.
+      const apr1 = h.actions.resolveApproval("apr_retry", "allow_once", "ship it");
+      const aprRpc1 = h.findRpcs("approval.resolve").at(-1)!;
+      const aprCmdId1 = (aprRpc1.params as { command_id: string }).command_id;
+      window.dispatchEvent(new Event("offline"));
+      expect(await apr1).toBe(false);
+      flush();
+      expect(h.actions.threadNotice("thr_1")?.kind).toBe("error");
+
+      // Offline not_sent right after uncertain drop MUST NOT discard the uncertain command_id.
+      expect(await h.actions.resolveApproval("apr_retry", "allow_once", "ship it")).toBe(false);
+
+      reconnect();
+      const apr2 = h.actions.resolveApproval("apr_retry", "allow_once", "ship it");
+      const aprRpc2 = h.findRpcs("approval.resolve").at(-1)!;
+      expect((aprRpc2.params as { command_id: string }).command_id).toBe(aprCmdId1);
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: aprRpc2.id,
+        result: {
+          approval: {
+            id: "apr_retry",
+            thread_id: "thr_1",
+            kind: "command",
+            status: "allowed_once",
+            title: "Run tests",
+            summary: "Run tests",
+            created_at_ms: 1500,
+            resolved_at_ms: 2001,
+          },
+        },
+      });
+      expect(await apr2).toBe(true);
+      flush();
+      expect(h.actions.threadNotice("thr_1")).toBeNull();
+
+      // approval.resolved over WebSocket without a retry clears its matching error notice
+      // while preserving any unrelated notice on the same thread.
+      h.store.applyEventBatch([
+        {
+          seq: 3,
+          event_log_id: "log_act",
+          event: {
+            kind: "approval.requested",
+            approval: {
+              id: "apr_ws_clear",
+              thread_id: "thr_1",
+              kind: "command",
+              status: "pending",
+              title: "Clear me",
+              summary: "Clear me",
+              created_at_ms: 2100,
+            },
+          },
+        },
+        {
+          seq: 4,
+          event_log_id: "log_act",
+          event: {
+            kind: "approval.requested",
+            approval: {
+              id: "apr_ws_keep",
+              thread_id: "thr_1",
+              kind: "command",
+              status: "pending",
+              title: "Keep unrelated",
+              summary: "Keep unrelated",
+              created_at_ms: 2101,
+            },
+          },
+        },
+      ]);
+      flush();
+      const wsClearP = h.actions.resolveApproval("apr_ws_clear", "allow_once");
+      window.dispatchEvent(new Event("offline"));
+      expect(await wsClearP).toBe(false);
+      flush();
+      expect(h.actions.threadNotice("thr_1")?.kind).toBe("error");
+      h.store.applyEventBatch([
+        {
+          seq: 5,
+          event_log_id: "log_act",
+          event: {
+            kind: "approval.resolved",
+            approval_id: "apr_ws_clear",
+            thread_id: "thr_1",
+            decision: "allow_once",
+            resolved_at_ms: 2110,
+          },
+        },
+      ]);
+      flush();
+      expect(h.actions.threadNotice("thr_1")).toBeNull();
+
+      const wsKeepP = h.actions.resolveApproval("apr_ws_keep", "allow_once");
+      expect(await wsKeepP).toBe(false);
+      h.store.setThreadNotice("thr_1", { kind: "info", text: "Unrelated notice" });
+      h.store.applyEventBatch([
+        {
+          seq: 6,
+          event_log_id: "log_act",
+          event: {
+            kind: "approval.resolved",
+            approval_id: "apr_ws_keep",
+            thread_id: "thr_1",
+            decision: "allow_once",
+            resolved_at_ms: 2120,
+          },
+        },
+      ]);
+      flush();
+      expect(h.actions.threadNotice("thr_1")?.text).toBe("Unrelated notice");
+      h.store.setThreadNotice("thr_1", null);
+
+      // Disconnected not_sent attempt mints a fresh command_id on the next connected call.
+      reconnect();
+      const apr3 = h.actions.resolveApproval("apr_retry", "allow_once", "ship it");
+      const aprRpc3 = h.findRpcs("approval.resolve").at(-1)!;
+      expect((aprRpc3.params as { command_id: string }).command_id).not.toBe(aprCmdId1);
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: aprRpc3.id,
+        result: {
+          approval: {
+            id: "apr_retry",
+            thread_id: "thr_1",
+            kind: "command",
+            status: "allowed_once",
+            title: "Run tests",
+            summary: "Run tests",
+            created_at_ms: 1500,
+            resolved_at_ms: 2002,
+          },
+        },
+      });
+      expect(await apr3).toBe(true);
+
+      // 2. launchHandoff uncertain drop -> error notice shown, retry reuses command_id, clears
+      // stale origin notice, does not downgrade fresher store state with a replayed creation
+      // receipt, and mints a fresh command_id for a new handoff after success.
+      const ho1 = h.actions.launchHandoff("ws_1", {
+        originThreadId: "thr_1",
+        title: "Handoff (Codex): Auth",
+        harness: "codex",
+        initialPrompt: "Continue cookie auth work",
+      });
+      const hoRpc1 = h.findRpcs("thread.create").at(-1)!;
+      const hoCmdId1 = (hoRpc1.params as { command_id: string }).command_id;
+      window.dispatchEvent(new Event("offline"));
+      await expect(ho1).rejects.toThrow("Could not launch handoff thread");
+      flush();
+      expect(h.actions.threadNotice("thr_1")?.kind).toBe("error");
+
+      // Simulate newer live thread state already arriving before the replayed receipt returns.
+      h.store.upsertThread(
+        makeThread("thr_handoff_1", {
+          title: "Handoff (Codex): Auth",
+          harness: "codex",
+          status: "working",
+          latest_turn_id: "trn_live",
+          updated_at_ms: 9999,
+        }),
+      );
+
+      reconnect();
+      const ho2 = h.actions.launchHandoff("ws_1", {
+        originThreadId: "thr_1",
+        title: "Handoff (Codex): Auth",
+        harness: "codex",
+        initialPrompt: "Continue cookie auth work",
+      });
+      const hoRpc2 = h.findRpcs("thread.create").at(-1)!;
+      expect((hoRpc2.params as { command_id: string }).command_id).toBe(hoCmdId1);
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: hoRpc2.id,
+        result: {
+          thread: makeThread("thr_handoff_1", {
+            title: "Handoff (Codex): Auth",
+            harness: "codex",
+            status: "ready",
+            updated_at_ms: 1000,
+          }),
+        },
+      });
+      const created = await ho2;
+      flush();
+      expect(created.id).toBe("thr_handoff_1");
+      expect(h.actions.threadNotice("thr_1")).toBeNull();
+      expect(h.store.getThread("thr_handoff_1")?.status).toBe("working");
+      expect(h.store.getThread("thr_handoff_1")?.updated_at_ms).toBe(9999);
+
+      const ho3 = h.actions.launchHandoff("ws_1", {
+        originThreadId: "thr_1",
+        title: "Handoff (Codex): Auth",
+        harness: "codex",
+        initialPrompt: "Continue cookie auth work",
+      });
+      const hoRpc3 = h.findRpcs("thread.create").at(-1)!;
+      expect((hoRpc3.params as { command_id: string }).command_id).not.toBe(hoCmdId1);
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: hoRpc3.id,
+        result: {
+          thread: makeThread("thr_handoff_2", {
+            title: "Handoff (Codex): Auth",
+            harness: "codex",
+          }),
+        },
+      });
+      expect((await ho3).id).toBe("thr_handoff_2");
+    } finally {
+      h.cleanup();
+    }
+  });
 });

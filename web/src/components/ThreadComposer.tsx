@@ -347,15 +347,26 @@ export function ThreadComposer(props: ThreadComposerProps) {
     setEscArmed(false);
   };
 
-  // Disarm pending double-Esc and reset mention highlight when switching threads.
+  // Disarm pending double-Esc, reset mention highlight, and restore saved caret without stealing focus.
   createEffect(
     () => threadKey(),
-    () => {
+    (tid) => {
       disarmEsc();
       setMentionIndex(0);
       setSlashIndex(0);
       setDismissedSlash(null);
       setPreviewWorkflow(null);
+      queueMicrotask(() => {
+        if (!textareaEl || untrack(threadKey) !== tid) {
+          return;
+        }
+        const savedPos = untrack(cursorPosByThread)[tid];
+        const targetPos =
+          savedPos === undefined
+            ? textareaEl.value.length
+            : Math.max(0, Math.min(savedPos, textareaEl.value.length));
+        textareaEl.setSelectionRange(targetPos, targetPos);
+      });
     },
   );
 
@@ -454,6 +465,7 @@ export function ThreadComposer(props: ThreadComposerProps) {
       props.onToggleMode();
     }
     setPreviewWorkflow(null);
+    setThreadCursorPos(threadKey(), nextText.length);
     queueMicrotask(() => {
       if (textareaEl) {
         textareaEl.focus();

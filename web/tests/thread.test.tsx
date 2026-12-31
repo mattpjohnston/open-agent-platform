@@ -895,6 +895,89 @@ describe("ThreadComposer focus hygiene, guards, isolation, Steer now & Pi ergono
     ]);
     expect(sent).not.toHaveBeenCalled();
   });
+
+  it("restores saved caret position per thread without stealing focus and clamps shortened drafts", async () => {
+    const [activeThread, setActiveThread] = createSignal("thr_a");
+    const [drafts, setDrafts] = createSignal<Record<string, ThreadDraft>>({
+      thr_a: { ...EMPTY_THREAD_DRAFT, text: "alpha beta gamma" },
+      thr_b: { ...EMPTY_THREAD_DRAFT, text: "one two three four" },
+      thr_c: { ...EMPTY_THREAD_DRAFT, text: "unvisited draft text" },
+    });
+
+    render(() => (
+      <div>
+        <button type="button">Outside focus anchor</button>
+        <ThreadComposer
+          threadId={activeThread()}
+          interactionMode="build"
+          isActiveTurn={false}
+          queue={[]}
+          draft={drafts()[activeThread()] ?? { ...EMPTY_THREAD_DRAFT }}
+          approvalRedirectNotice={null}
+          onDismissRedirectNotice={() => undefined}
+          onDraftChange={(partial) => {
+            const tid = activeThread();
+            setDrafts((prev) => ({
+              ...prev,
+              [tid]: { ...(prev[tid] ?? EMPTY_THREAD_DRAFT), ...partial },
+            }));
+          }}
+          onSend={() => undefined}
+          onInterrupt={() => undefined}
+          onToggleMode={() => undefined}
+          onEditQueued={() => undefined}
+          onPromoteQueued={() => undefined}
+          onRemoveQueued={() => undefined}
+        />
+      </div>
+    ));
+
+    const composer = screen.getByLabelText("Thread composer") as HTMLTextAreaElement;
+    const anchor = screen.getByRole("button", { name: "Outside focus anchor" });
+
+    // Record mid-draft caret on Thread A (offset 5).
+    composer.focus();
+    composer.setSelectionRange(5, 5);
+    fireEvent.click(composer);
+    flush();
+
+    // Switch to Thread B and record a different caret (offset 11).
+    setActiveThread("thr_b");
+    flush();
+    await Promise.resolve();
+    composer.setSelectionRange(11, 11);
+    fireEvent.keyUp(composer);
+    flush();
+
+    // Move focus away before switching back to verify focus is not stolen.
+    anchor.focus();
+    setActiveThread("thr_a");
+    flush();
+    await Promise.resolve();
+    expect(composer.selectionStart).toBe(5);
+    expect(composer.selectionEnd).toBe(5);
+    expect(document.activeElement).toBe(anchor);
+
+    // Switching to an unvisited thread places the caret at draft.length.
+    setActiveThread("thr_c");
+    flush();
+    await Promise.resolve();
+    expect(composer.selectionStart).toBe("unvisited draft text".length);
+    expect(composer.selectionEnd).toBe("unvisited draft text".length);
+    expect(document.activeElement).toBe(anchor);
+
+    // External shortening clamps Thread B's saved caret (11 -> 3).
+    setDrafts((prev) => ({
+      ...prev,
+      thr_b: { ...(prev.thr_b ?? EMPTY_THREAD_DRAFT), text: "hey" },
+    }));
+    setActiveThread("thr_b");
+    flush();
+    await Promise.resolve();
+    expect(composer.selectionStart).toBe(3);
+    expect(composer.selectionEnd).toBe(3);
+    expect(document.activeElement).toBe(anchor);
+  });
 });
 
 describe("ApprovalCard safety hierarchy, honest scope & focus-scoped 1/2/3 shortcuts", () => {

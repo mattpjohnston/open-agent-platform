@@ -203,6 +203,80 @@ describe("Stage 1 parity components & runtime modules", () => {
     expect(launched[0]).toMatchObject({ prompt: "Edited handoff brief" });
   });
 
+  it("shows HandoffModal error inline on uncertain launch failure and closes cleanly on retry", async () => {
+    let attempts = 0;
+    let closed = 0;
+    const draftResult: SessionHandoffDraftResult = {
+      thread_id: "thr_1",
+      system_instruction: "Summarize concisely",
+      prompt: "Continue auth refactor with cookie exchange.",
+      relevant_files: ["web/src/runtime/auth.ts"],
+      target_harness: "codex",
+      target_trust_mode: "native_local",
+      token_budget: 16_000,
+      estimated_tokens: 420,
+      included_messages: 5,
+      omitted_messages: 0,
+      context_truncated: false,
+      goal_exceeds_budget: false,
+    };
+
+    render(() => (
+      <HandoffModal
+        open={true}
+        thread={SAMPLE_THREAD}
+        harnesses={SAMPLE_HARNESSES}
+        relevantFiles={["web/src/runtime/auth.ts"]}
+        onClose={() => {
+          closed += 1;
+        }}
+        onGenerateDraft={async () => draftResult}
+        onLaunch={async () => {
+          attempts += 1;
+          if (attempts === 1) {
+            throw new Error(
+              "Could not launch handoff thread: connection dropped before confirmation",
+            );
+          }
+          return true;
+        }}
+      />
+    ));
+    flush();
+
+    fireEvent.input(screen.getByLabelText("Goal for the next session"), {
+      target: { value: "Verify retry safety" },
+    });
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Generate draft" }));
+    await Promise.resolve();
+    await Promise.resolve();
+    flush();
+
+    fireEvent.input(screen.getByLabelText("Editable handoff brief"), {
+      target: { value: "Keep this edited handoff brief" },
+    });
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Launch handoff thread" }));
+    await Promise.resolve();
+    await Promise.resolve();
+    flush();
+
+    expect(closed).toBe(0);
+    expect(screen.getByRole("alert").textContent).toContain("connection dropped");
+    expect((screen.getByLabelText("Editable handoff brief") as HTMLTextAreaElement).value).toBe(
+      "Keep this edited handoff brief",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Launch handoff thread" }));
+    await Promise.resolve();
+    await Promise.resolve();
+    flush();
+
+    expect(attempts).toBe(2);
+    expect(closed).toBe(1);
+  });
+
   it("toggles RevertDialog between chat-only and restore-files scopes", () => {
     const confirmed: Array<{ turnId: string; restoreFiles: boolean }> = [];
     render(() => (

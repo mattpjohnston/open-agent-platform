@@ -643,14 +643,15 @@ export function App(props: AppProps) {
     if (!wsId) {
       return false;
     }
-    const created = await actions.createThread(wsId, {
+    await actions.launchHandoff(wsId, {
+      originThreadId: displayThread()?.id ?? null,
       title: opts.title,
       harness: opts.targetHarness,
       harnessId: opts.targetHarnessId,
       model: opts.targetModel,
       initialPrompt: opts.prompt,
     });
-    return created !== null;
+    return true;
   };
 
   const handleAuthSubmit = async (token: string): Promise<boolean> => {

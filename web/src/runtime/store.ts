@@ -801,6 +801,13 @@ export function createCockpitStore(options?: CockpitStoreOptions): CockpitStore 
           approval.feedback = ev.feedback;
           approval.resolved_at_ms = ev.resolved_at_ms;
         }
+        const prevApprovalError = draft.approvalErrorById[ev.approval_id];
+        if (
+          prevApprovalError !== undefined &&
+          draft.threadNotices[ev.thread_id]?.text === prevApprovalError
+        ) {
+          delete draft.threadNotices[ev.thread_id];
+        }
         approvalBusySet.delete(ev.approval_id);
         delete draft.approvalBusyById[ev.approval_id];
         delete draft.approvalErrorById[ev.approval_id];
