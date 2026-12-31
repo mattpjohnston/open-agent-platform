@@ -446,8 +446,21 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
-            gitleaks git --no-banner --redact --log-opts="${BASE_SHA}..${HEAD_SHA}" .
+          if [[ "${EVENT_NAME}" == "pull_request" && -n "${BASE_SHA}" ]]; then
+            range="${BASE_SHA}..${HEAD_SHA}"
+            # Walk patch history first so missing blobs or bad SHAs fail closed; ignore pure-deletion hunks (+0,0) which gitleaks skips, and read to EOF to avoid SIGPIPE.
+            has_text_hunks="$(git log --format= --patch --no-ext-diff "${range}" | awk '/^@@ / && !/^@@ -[0-9,]+ \+0,0 @@/ { found = 1 } END { print found + 0 }')"
+            log_file="$(mktemp)"
+            trap 'rm -f "${log_file}"' EXIT
+            gitleaks git --no-banner --no-color --redact --log-opts="${range}" . 2>&1 | tee "${log_file}"
+            if grep -Eq '(^|[[:space:]])ERR[[:space:]]+(\[git\]|error=)' "${log_file}"; then
+              echo "gitleaks reported a git/scan error" >&2
+              exit 1
+            fi
+            if [[ "${has_text_hunks}" == "1" ]] && grep -Eq '(^|[[:space:]])INF[[:space:]]+0 commits scanned\.' "${log_file}"; then
+              echo "gitleaks scanned 0 commits despite text diffs in ${range}" >&2
+              exit 1
+            fi
           else
             gitleaks dir --no-banner --redact .
           fi
