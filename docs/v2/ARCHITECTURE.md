@@ -243,6 +243,7 @@ Single binary exposing human-friendly and `--json` scriptable subcommands (see *
 - `oap db`. Database maintenance commands (epoch rotation after backup restore).
 - Planned in Stage 1 (`#147`): `oap thread saved ... --json`.
 - Planned in Stage 1b (`#156`): `oap worktree list|detach|salvage --out <dir> --json`, `oap thread create --local|--worktree`, and `oap thread handoff --json`.
+- Planned in Stage 2 (`#150`): `oap status --json` and `oap directive set|list|clear --json` (Stage 3 `oap bulletin post|list|resolve --json` is conditional and ships only if `#151` leaves a proven gap).
 
 ### 2.10 `web/`, Solid 2.0 and Vite 8 cockpit
 

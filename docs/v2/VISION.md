@@ -21,6 +21,7 @@ Use one exact name per concept across CLI output, UI copy, wire schemas, and doc
 | `Turn` | One agent execution step inside a `Thread`, producing events, optional approvals, and a hidden-ref checkpoint on Git workspaces (non-Git turns skip checkpoints). |
 | `Loop` | (Stage 3) One durable deterministic outer controller managing queued work, schedules, or idle-fallback verification for a `Project`, with explicit policy and circuit-breaker state. |
 | `Attempt` | (Stage 3) One fresh-context execution of a `Loop` work item or idle sweep under an exclusive `WorkspaceLease`, producing an immutable receipt and torn down before the next attempt. |
+| `Directive` | (Stage 2) A temporary operator rule with an expiry for a `Project` or this OAP installation. Never a sensor reading or agent-authored note. |
 | `Harness` | The pluggable adapter that runs a coding agent CLI or runtime (`claude`, `codex`, `pi`, `acp`, `mock`, or Stage 2 `native`). |
 
 ## Positioning
