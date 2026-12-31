@@ -1668,6 +1668,162 @@ async fn git_restack_allows_existing_trailers_and_rejects_new_ones_when_disabled
         assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]), squashed.new_head);
     }
 
+    // D: Replaying a rejected command_id returns the cached InvalidParams error and leaves HEAD unchanged.
+    let replayed = dispatch_rpc(
+        &st,
+        20,
+        RpcMethod::GitRestack,
+        serde_json::to_value(GitRestackParams {
+            command_id: CommandId::new("cmd_rst_bad_0")?,
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            base_ref: base_sha.clone(),
+            expected_head: Some(squashed.new_head.clone()),
+            expected_branch: Some("main".to_owned()),
+            groups: vec![
+                GitRestackGroupParam {
+                    message: "feat: invent\n\nOAP-Session-ID: thr_hist_1\nOAP-Thread-ID: thr_new"
+                        .to_owned(),
+                    commits: vec![squashed.new_commits[0].clone()],
+                    preserve_original_message: None,
+                },
+                GitRestackGroupParam {
+                    message: String::new(),
+                    commits: vec![squashed.new_commits[1].clone()],
+                    preserve_original_message: Some(true),
+                },
+            ],
+        })?,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(replayed.code, RpcErrorCode::InvalidParams);
+    assert!(
+        replayed.message.contains("OAP-Thread-ID"),
+        "{}",
+        replayed.message
+    );
+    assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]), squashed.new_head);
+
+    // E: Rewording a commit whose original message uses CRLF preserves its OAP-Session-ID trailer.
+    let crlf_commit = write_commit(
+        "d.txt",
+        "delta\n",
+        "feat: crlf legacy\r\n\r\nOAP-Session-ID: thr_hist_crlf\r\n",
+    );
+    let crlf_res: GitRestackResult = serde_json::from_value(
+        dispatch_rpc(
+            &st,
+            21,
+            RpcMethod::GitRestack,
+            serde_json::to_value(GitRestackParams {
+                command_id: CommandId::new("cmd_rst_crlf")?,
+                workspace_id: ws_id,
+                thread_id: None,
+                base_ref: base_sha.clone(),
+                expected_head: Some(crlf_commit.clone()),
+                expected_branch: Some("main".to_owned()),
+                groups: vec![
+                    GitRestackGroupParam {
+                        message: String::new(),
+                        commits: vec![squashed.new_commits[0].clone()],
+                        preserve_original_message: Some(true),
+                    },
+                    GitRestackGroupParam {
+                        message: String::new(),
+                        commits: vec![squashed.new_commits[1].clone()],
+                        preserve_original_message: Some(true),
+                    },
+                    GitRestackGroupParam {
+                        message: "feat: crlf reworded\n\nOAP-Session-ID: thr_hist_crlf".to_owned(),
+                        commits: vec![crlf_commit],
+                        preserve_original_message: None,
+                    },
+                ],
+            })?,
+        )
+        .await
+        .map_err(|e| e.message)?,
+    )?;
+    let crlf_body = git(
+        repo.path(),
+        &["show", "-s", "--format=%B", &crlf_res.new_commits[2]],
+    );
+    assert!(
+        crlf_body.contains("OAP-Session-ID: thr_hist_crlf"),
+        "{crlf_body:?}"
+    );
     srv.shutdown().await;
+
+    // F: With thread_trailer_enabled = true, git.restack accepts adding a new OAP-Thread-ID trailer.
+    let srv_on = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        default_harness: HarnessKind::Mock,
+        thread_trailer_enabled: true,
+        ..ServerConfig::default()
+    })
+    .await?;
+    let st_on = srv_on.state();
+    let proj_on: ProjectRegisterResult = serde_json::from_value(
+        dispatch_rpc(
+            &st_on,
+            1,
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_rst_on_proj")?,
+                root_path: repo.path().to_string_lossy().into_owned(),
+                name: Some("restack-trailer-on".to_owned()),
+                default_trust_mode: Some(TrustMode::NativeLocal),
+                default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
+            })?,
+        )
+        .await
+        .map_err(|e| e.message)?,
+    )?;
+    let enabled_res: GitRestackResult = serde_json::from_value(
+        dispatch_rpc(
+            &st_on,
+            2,
+            RpcMethod::GitRestack,
+            serde_json::to_value(GitRestackParams {
+                command_id: CommandId::new("cmd_rst_on_add")?,
+                workspace_id: proj_on.default_workspace.id,
+                thread_id: None,
+                base_ref: base_sha,
+                expected_head: Some(crlf_res.new_head),
+                expected_branch: Some("main".to_owned()),
+                groups: vec![
+                    GitRestackGroupParam {
+                        message: String::new(),
+                        commits: vec![crlf_res.new_commits[0].clone()],
+                        preserve_original_message: Some(true),
+                    },
+                    GitRestackGroupParam {
+                        message: String::new(),
+                        commits: vec![crlf_res.new_commits[1].clone()],
+                        preserve_original_message: Some(true),
+                    },
+                    GitRestackGroupParam {
+                        message: "feat: added trailer\n\nOAP-Thread-ID: thr_enabled_add".to_owned(),
+                        commits: vec![crlf_res.new_commits[2].clone()],
+                        preserve_original_message: None,
+                    },
+                ],
+            })?,
+        )
+        .await
+        .map_err(|e| e.message)?,
+    )?;
+    let enabled_body = git(
+        repo.path(),
+        &["show", "-s", "--format=%B", &enabled_res.new_commits[2]],
+    );
+    assert!(
+        enabled_body.contains("OAP-Thread-ID: thr_enabled_add"),
+        "{enabled_body:?}"
+    );
+
+    srv_on.shutdown().await;
     Ok(())
 }

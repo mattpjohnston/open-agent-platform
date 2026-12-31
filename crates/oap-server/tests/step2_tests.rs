@@ -2152,7 +2152,7 @@ async fn h4_m3_replay_1500_events_and_concurrent_commits_stay_ordered_without_40
         .unwrap();
     let _ = recv_frame(&mut ws).await;
 
-    // Subscribe from seq=0 while concurrently committing live events and session.attach RPCs!
+    // Subscribe from seq=0 while concurrently committing live events and thread.attach RPCs!
     send_frame(
         &mut ws,
         &ClientFrame::Subscribe {
@@ -2231,7 +2231,7 @@ async fn h4_m3_replay_1500_events_and_concurrent_commits_stay_ordered_without_40
     attacher.await.unwrap();
     assert_eq!(
         saw_attached, 5,
-        "all session.attach events must arrive in-order"
+        "all thread.attach events must arrive in-order"
     );
     srv.shutdown().await;
 }

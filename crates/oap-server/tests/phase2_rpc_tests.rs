@@ -309,7 +309,7 @@ async fn session_find_and_read_scrub_secrets_and_block_canaries() {
     .await;
     wait_for_checkpoint(&mut ws, thr.turn_id.as_ref().unwrap()).await;
 
-    // session.find returns scrubbed snippet and title.
+    // thread.find returns scrubbed snippet and title.
     let found: ThreadFindResult = serde_json::from_value(
         rpc_call(
             &mut ws,
@@ -331,7 +331,7 @@ async fn session_find_and_read_scrub_secrets_and_block_canaries() {
     assert!(!found.hits[0].snippet.contains(FAKE_GH_SECRET));
     assert!(found.hits[0].snippet.contains("[REDACTED]"));
 
-    // session.read returns scrubbed turns and records.
+    // thread.read returns scrubbed turns and records.
     let read: ThreadReadResult = serde_json::from_value(
         rpc_call(
             &mut ws,
@@ -368,7 +368,7 @@ async fn session_find_and_read_scrub_secrets_and_block_canaries() {
     .unwrap_err();
     assert_eq!(missing_code, RpcErrorCode::NotFound);
 
-    // Injecting an active canary blocks both session.find and session.read fail-closed.
+    // Injecting an active canary blocks both thread.find and thread.read fail-closed.
     state.set_thread_canary(thr.thread.id.clone(), FAKE_CANARY.to_owned());
     state
         .append_and_broadcast_event(DomainEvent::TurnMessage {
@@ -872,7 +872,7 @@ async fn session_import_and_handoff_draft_over_ws() {
         })
         .unwrap();
 
-    // session.handoff_draft preserves goal verbatim, applies context edit, and scrubs secrets.
+    // thread.handoff_draft preserves goal verbatim, applies context edit, and scrubs secrets.
     let draft: ThreadHandoffDraftResult = serde_json::from_value(
         rpc_call(
             &mut ws,
@@ -1275,7 +1275,7 @@ async fn c2_atomic_touched_files_and_c3_import_emits_thread_updated() {
     let mut ws = connect_ws(server.local_addr()).await;
     let proj = register_project(&mut ws, "cmd_c23_proj", repo.path()).await;
 
-    // C3: observe live WebSocket events for session.import and verify final ThreadUpdated.
+    // C3: observe live WebSocket events for thread.import and verify final ThreadUpdated.
     send_frame(
         &mut ws,
         &ClientFrame::Rpc {

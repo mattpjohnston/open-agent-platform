@@ -266,7 +266,7 @@ struct UpArgs {
     /// Do not automatically open the cockpit URL in a browser on interactive startup.
     #[arg(long)]
     no_open: bool,
-    /// Append `OAP-Thread-ID` trailers to host-created Git commits (disabled by default).
+    /// Append `OAP-Thread-ID` trailers to commits created by `git.commit` (disabled by default).
     #[arg(long)]
     thread_trailer: bool,
 }
@@ -288,7 +288,7 @@ struct ServerArgs {
     /// Default harness backend.
     #[arg(long, value_enum, default_value_t = HarnessArg::Mock)]
     harness: HarnessArg,
-    /// Append `OAP-Thread-ID` trailers to host-created Git commits (disabled by default).
+    /// Append `OAP-Thread-ID` trailers to commits created by `git.commit` (disabled by default).
     #[arg(long)]
     thread_trailer: bool,
 }

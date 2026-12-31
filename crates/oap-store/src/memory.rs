@@ -67,10 +67,8 @@ pub fn extract_thread_id_from_commit_message(message: &str) -> Option<ThreadId> 
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .collect();
     let end = lines.iter().rposition(|l| !l.trim().is_empty())?;
-    let start = lines[..=end]
-        .iter()
-        .rposition(|l| l.trim().is_empty())
-        .map_or(0, |idx| idx + 1);
+    let blank_idx = lines[..=end].iter().rposition(|l| l.trim().is_empty())?;
+    let start = blank_idx + 1;
     let mut canonical_hit = None;
     let mut legacy_hit = None;
     for line in &lines[start..=end] {

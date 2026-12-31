@@ -472,30 +472,8 @@ impl ValidatedRestackPlan {
             .ok_or(WorktreeError::InvalidRef(
                 "restack group index out of range",
             ))?;
-        let mut messages = Vec::with_capacity(group.commits.len());
-        for sha in &group.commits {
-            let out = git_cmd(&self.repo_root)?
-                .args([
-                    "-c",
-                    "i18n.logOutputEncoding=UTF-8",
-                    "show",
-                    "-s",
-                    "--no-show-signature",
-                    "--encoding=UTF-8",
-                    "--format=%B",
-                    sha,
-                ])
-                .output()?;
-            if !out.status.success() {
-                return Err(git_failed("show", &out.stderr));
-            }
-            let msg_bytes = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
-            let message = String::from_utf8_lossy(msg_bytes)
-                .trim_end_matches('\n')
-                .to_owned();
-            messages.push(message);
-        }
-        Ok(messages)
+        let summaries = read_commit_summaries(&self.repo_root, &group.commits)?;
+        Ok(summaries.into_iter().map(|s| s.message).collect())
     }
 }
 

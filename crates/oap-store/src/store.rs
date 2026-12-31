@@ -570,7 +570,7 @@ pub trait EventSink {
     /// Lists append-only context edits for a thread in insertion order.
     fn list_context_edits(&self, thread_id: &ThreadId) -> Result<Vec<ContextEdit>, StoreError>;
 
-    /// Queries the FTS5 `thread_fts` index for session memory search.
+    /// Queries the FTS5 `thread_fts` index for thread memory search.
     fn search_threads(&self, query: &str, limit: usize)
     -> Result<Vec<ThreadSearchHit>, StoreError>;
 }

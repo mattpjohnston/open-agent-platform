@@ -562,6 +562,14 @@ fn thread_trailer_defaults_and_historical_session_trailer_reading() -> TestResul
         extract_thread_id_from_commit_message("feat: redacted\n\nOAP-Thread-ID: [REDACTED]\n"),
         None
     );
+    assert_eq!(
+        extract_thread_id_from_commit_message("OAP-Thread-ID: thr_subject_only"),
+        None
+    );
+    assert_eq!(
+        extract_thread_id_from_commit_message("OAP-Session-ID: thr_subject_only"),
+        None
+    );
     Ok(())
 }
 

@@ -41,7 +41,8 @@ pub struct ServerConfig {
     pub paths: Option<OapPaths>,
     /// Whether host-owned `git.commit` appends `OAP-Thread-ID: <thread_id>` trailers.
     /// Defaults to `false`; when `false`, manual `OAP-Thread-ID:` and `OAP-Session-ID:` trailers
-    /// are actively rejected.
+    /// are rejected on `git.commit` and `git.restack`, except for existing trailer lines already
+    /// present in a restack group's source commits.
     pub thread_trailer_enabled: bool,
 }
 
