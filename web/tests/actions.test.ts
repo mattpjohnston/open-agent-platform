@@ -550,7 +550,8 @@ describe("createCockpitActions P0/P1/P2 regressions", () => {
       window.dispatchEvent(new Event("offline"));
       h.drafts.patch("thr_2", { text: "Offline prompt" }, true);
       const sentBeforeOffline = h.findRpcs("thread.send").length;
-      await h.actions.sendPrompt(h.drafts.get("thr_2"));
+      const offlineDisposition = await h.actions.sendPrompt(h.drafts.get("thr_2"));
+      expect(offlineDisposition).toBeUndefined();
       expect(h.findRpcs("thread.send")).toHaveLength(sentBeforeOffline);
       expect(h.actions.threadNotice("thr_2")?.kind).toBe("error");
       expect(h.actions.threadNotice("thr_2")?.text).toContain("Offline");
@@ -686,7 +687,7 @@ describe("createCockpitActions P0/P1/P2 regressions", () => {
         id: switchedRpc.id,
         result: { thread_id: "thr_1", turn_id: "trn_sw", disposition: "started" },
       });
-      await switched;
+      expect(await switched).toBe("started");
 
       // B1: clearModel sends clear_model: true and uses a fresh command_id distinct from setting a model.
       h.drafts.patch("thr_1", { text: "Back to CLI default" }, true);
@@ -696,7 +697,7 @@ describe("createCockpitActions P0/P1/P2 regressions", () => {
       const clearedFirstRpc = h.findRpcs("thread.send").at(-1)!;
       const setModelCmdId = (clearedFirstRpc.params as { command_id: string }).command_id;
       window.dispatchEvent(new Event("offline"));
-      await clearedFirst;
+      expect(await clearedFirst).toBeUndefined();
 
       h.connection.connect();
       h.currentSocket().emitOpen();
@@ -718,9 +719,9 @@ describe("createCockpitActions P0/P1/P2 regressions", () => {
       h.currentSocket().emitServerFrame({
         type: "rpc_result",
         id: clearedRpc.id,
-        result: { thread_id: "thr_1", turn_id: "trn_clr", disposition: "started" },
+        result: { thread_id: "thr_1", turn_id: "trn_clr", disposition: "steered" },
       });
-      await clearedRetry;
+      expect(await clearedRetry).toBe("steered");
     } finally {
       h.cleanup();
     }

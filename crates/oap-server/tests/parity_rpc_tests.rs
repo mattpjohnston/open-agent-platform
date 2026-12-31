@@ -1848,10 +1848,8 @@ fn write_exec_script(path: &Path, body: &str) {
 async fn thread_send_clear_model_resets_native_session_and_starts_fresh()
 -> Result<(), Box<dyn std::error::Error>> {
     use oap_harness::{AcpAgentVariant, AcpHarness, HarnessRegistry, MockHarnessConfig};
-    use oap_protocol::ThreadSteerParams;
     use oap_server::rpc::dispatch_rpc;
 
-    let _ = std::mem::size_of::<ThreadSteerParams>();
     let repo = init_temp_repo();
     let tmp = TempDir::new()?;
     let log_path = tmp.path().join("acp_clear_model.log");

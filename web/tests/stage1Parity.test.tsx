@@ -1702,4 +1702,215 @@ describe("Stage 1 parity components & runtime modules", () => {
       }
     }
   });
+
+  it("sends clear_model when thread.model is unset (NB3) and retains overrides after steered send (NB1)", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    let activeWs: { emitOpen: () => void; emitFrame: (f: unknown) => void } | null = null;
+    const store = createCockpitStore();
+    const conn = new OapConnection({
+      url: "ws://127.0.0.1:47319/ws",
+      socketFactory: () => {
+        const ws: WebSocketLike & { emitOpen: () => void; emitFrame: (f: unknown) => void } = {
+          readyState: 0,
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+          send: (d) => sent.push(JSON.parse(d) as Record<string, unknown>),
+          close: () => undefined,
+          emitOpen: () => {
+            (ws as { readyState: number }).readyState = 1;
+            ws.onopen?.(new Event("open"));
+          },
+          emitFrame: (f) => {
+            ws.onmessage?.(new MessageEvent("message", { data: JSON.stringify(f) }));
+          },
+        };
+        activeWs = ws;
+        return ws;
+      },
+      onStateChange: (st) => store.setConnectionState(st),
+      onSnapshot: (snap) => store.applySnapshot(snap),
+      onEventBatch: (evs) => store.applyEventBatch(evs),
+    });
+
+    try {
+      conn.connect();
+      render(() => <App store={store} connection={conn} />);
+      activeWs!.emitOpen();
+      activeWs!.emitFrame({
+        type: "connected",
+        version: "2.0.0",
+        event_log_id: "log_cm_ui",
+        latest_seq: 1,
+        server_time_ms: 1000,
+      });
+      activeWs!.emitFrame({
+        type: "snapshot",
+        event_log_id: "log_cm_ui",
+        latest_seq: 1,
+        projects: [
+          {
+            id: "proj_1",
+            name: "oap",
+            root_path: "/repo",
+            default_trust_mode: "native_local",
+            default_harness: "pi",
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+          },
+        ],
+        workspaces: [
+          {
+            id: "ws_1",
+            project_id: "proj_1",
+            name: "main",
+            kind: "local_dir",
+            trust_mode: "native_local",
+            path: "/repo",
+            archived: false,
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+          },
+        ],
+        threads: [
+          { ...SAMPLE_THREAD, id: "thr_unset", harness: "pi", status: "ready" },
+          {
+            ...SAMPLE_THREAD,
+            id: "thr_active",
+            title: "Active pinned",
+            harness: "pi",
+            model: "openrouter/pinned",
+            status: "working",
+          },
+        ],
+        approvals: [],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      flush();
+
+      const listRpc = sent.find((f) => f.type === "rpc" && f.method === "harness.list");
+      expect(listRpc).toBeTruthy();
+      activeWs!.emitFrame({
+        type: "rpc_result",
+        id: listRpc!.id,
+        result: {
+          harnesses: [
+            {
+              id: "pi",
+              kind: "pi",
+              display_name: "Pi",
+              binary_name: "pi",
+              available: true,
+              is_custom: false,
+              models: [],
+              capabilities: {
+                supports_steer: true,
+                supports_resume: true,
+                supports_fork: true,
+                supports_permission_mediation: true,
+                supports_plan_mode: false,
+              },
+            },
+          ],
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      flush();
+
+      // NB3: clearing a typed model override on a thread with unset model still sends clear_model: true.
+      const modelInput = screen.getByLabelText("Model") as HTMLInputElement;
+      fireEvent.input(modelInput, { target: { value: "openrouter/temp" } });
+      fireEvent.input(modelInput, { target: { value: "" } });
+      fireEvent.input(screen.getByLabelText("Thread composer"), {
+        target: { value: "Use CLI default" },
+      });
+      flush();
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      flush();
+      const nb3Rpc = sent.filter((f) => f.type === "rpc" && f.method === "thread.send").at(-1)!;
+      expect(nb3Rpc.params).toMatchObject({ thread_id: "thr_unset", clear_model: true });
+      expect((nb3Rpc.params as { model?: string }).model).toBeUndefined();
+      activeWs!.emitFrame({
+        type: "rpc_result",
+        id: nb3Rpc.id,
+        result: { thread_id: "thr_unset", turn_id: "trn_nb3", disposition: "started" },
+      });
+      await vi.waitFor(() => {
+        flush();
+        expect(screen.getByRole("button", { name: "Send" })).toBeTruthy();
+      });
+
+      // NB1: steered send preserves the pending cleared model override for the next started turn.
+      fireEvent.click(screen.getByText("Active pinned"));
+      flush();
+      const activeModelInput = screen.getByLabelText("Model") as HTMLInputElement;
+      expect(activeModelInput.value).toBe("openrouter/pinned");
+      fireEvent.input(activeModelInput, { target: { value: "" } });
+      fireEvent.input(screen.getByLabelText("Thread composer"), {
+        target: { value: "Mid-turn steer" },
+      });
+      flush();
+      fireEvent.click(screen.getByRole("button", { name: "Steer" }));
+      flush();
+      const steerRpc = sent.filter((f) => f.type === "rpc" && f.method === "thread.send").at(-1)!;
+      expect(steerRpc.params).toMatchObject({ thread_id: "thr_active", clear_model: true });
+      activeWs!.emitFrame({
+        type: "rpc_result",
+        id: steerRpc.id,
+        result: { thread_id: "thr_active", disposition: "steered" },
+      });
+      await vi.waitFor(() => {
+        flush();
+        expect(screen.getByRole("button", { name: "Steer" })).toBeTruthy();
+      });
+      expect((screen.getByLabelText("Model") as HTMLInputElement).value).toBe("");
+
+      activeWs!.emitFrame({
+        type: "event",
+        event_log_id: "log_cm_ui",
+        seq: 2,
+        event: {
+          kind: "thread.updated",
+          thread: {
+            ...SAMPLE_THREAD,
+            id: "thr_active",
+            title: "Active pinned",
+            harness: "pi",
+            model: "openrouter/pinned",
+            status: "ready",
+          },
+        },
+      });
+      await vi.waitFor(() => {
+        flush();
+        expect(screen.getByRole("button", { name: "Send" })).toBeTruthy();
+      });
+
+      fireEvent.input(screen.getByLabelText("Thread composer"), {
+        target: { value: "Next turn uses default" },
+      });
+      flush();
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      flush();
+      const nextRpc = sent.filter((f) => f.type === "rpc" && f.method === "thread.send").at(-1)!;
+      expect(nextRpc.params).toMatchObject({ thread_id: "thr_active", clear_model: true });
+      activeWs!.emitFrame({
+        type: "rpc_result",
+        id: nextRpc.id,
+        result: { thread_id: "thr_active", turn_id: "trn_nb1", disposition: "started" },
+      });
+      // Once the started turn is accepted, the cleared override is dropped and the thread projection shows.
+      await vi.waitFor(() => {
+        flush();
+        expect((screen.getByLabelText("Model") as HTMLInputElement).value).toBe(
+          "openrouter/pinned",
+        );
+      });
+    } finally {
+      conn.dispose();
+    }
+  });
 });

@@ -761,27 +761,62 @@ async fn m6_workspace_create_rollback_retains_same_mtime_tracked_edit_under_trus
                     .set_modified(fixed_mtime)
                     .unwrap();
                 git(wt_path, &["update-index", "--refresh"]);
-                if trust_ctime {
-                    let now_secs = std::time::SystemTime::now()
-                        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs();
-                    while std::time::SystemTime::now()
-                        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs()
-                        <= now_secs
-                    {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                }
+                #[cfg(unix)]
+                let before_ctime = {
+                    use std::os::unix::fs::MetadataExt;
+                    fs::metadata(&readme).unwrap().ctime()
+                };
                 let draft = b"# my edit\n";
                 assert_eq!(before.len(), draft.len());
-                fs::write(&readme, draft).unwrap();
-                fs::File::open(&readme)
-                    .unwrap()
-                    .set_modified(fixed_mtime)
-                    .unwrap();
+                if trust_ctime {
+                    // Linux inode ctime uses CLOCK_REALTIME_COARSE, which can lag SystemTime across a second boundary.
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                        loop {
+                            fs::write(&readme, draft).unwrap();
+                            fs::File::open(&readme)
+                                .unwrap()
+                                .set_modified(fixed_mtime)
+                                .unwrap();
+                            if fs::metadata(&readme).unwrap().ctime() > before_ctime {
+                                break;
+                            }
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "timed out waiting for inode ctime second to advance"
+                            );
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let now_secs = std::time::SystemTime::now()
+                            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs();
+                        while std::time::SystemTime::now()
+                            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs()
+                            <= now_secs
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        fs::write(&readme, draft).unwrap();
+                        fs::File::open(&readme)
+                            .unwrap()
+                            .set_modified(fixed_mtime)
+                            .unwrap();
+                    }
+                } else {
+                    fs::write(&readme, draft).unwrap();
+                    fs::File::open(&readme)
+                        .unwrap()
+                        .set_modified(fixed_mtime)
+                        .unwrap();
+                }
                 *status_for_hook.lock().unwrap() = Some(git(wt_path, &["status", "--porcelain"]));
             }));
 

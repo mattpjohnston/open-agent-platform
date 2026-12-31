@@ -2881,7 +2881,7 @@ fn send_prompt_clear_model_resets_model_and_native_session_for_immediate_and_que
     .unwrap_err();
     assert!(matches!(err, DomainError::InvalidParams(_)), "{err:?}");
 
-    // Immediate clear_model resets model and clears native_session_id.
+    // Immediate clear_model resets model and clears native_session_id with a system notice.
     let d_clear = run(
         &mut state,
         DomainCommand::SendPrompt {
@@ -2908,8 +2908,18 @@ fn send_prompt_clear_model_resets_model_and_native_session_for_immediate_and_que
             .iter()
             .any(|e| matches!(e, DomainEvent::TurnStarted { model: None, .. }))
     );
+    assert!(d_clear.events.iter().any(|e| matches!(
+        e,
+        DomainEvent::TurnMessage {
+            item_id,
+            role: oap_domain::MessageRole::System,
+            content,
+            ..
+        } if item_id == "sys_model_reset_trn_cm_1"
+            && content == "Model reset to CLI default; started a fresh session."
+    )));
 
-    // Calling clear_model when model is already None preserves native_session_id.
+    // Calling clear_model when model is already None preserves native_session_id without a notice.
     run(
         &mut state,
         DomainCommand::RecordTurnCompleted {
@@ -2946,7 +2956,7 @@ fn send_prompt_clear_model_resets_model_and_native_session_for_immediate_and_que
         .get_mut(&tid("thr_cm"))
         .unwrap()
         .native_session_id = Some("sess_default".to_owned());
-    run(
+    let d_noop = run(
         &mut state,
         DomainCommand::SendPrompt {
             command_id: cid("cmd_cm_noop"),
@@ -2966,8 +2976,12 @@ fn send_prompt_clear_model_resets_model_and_native_session_for_immediate_and_que
     let thr = state.threads.get(&tid("thr_cm")).unwrap();
     assert_eq!(thr.model, None);
     assert_eq!(thr.native_session_id.as_deref(), Some("sess_default"));
+    assert!(!d_noop.events.iter().any(|e| matches!(
+        e,
+        DomainEvent::TurnMessage { item_id, .. } if item_id.starts_with("sys_model_reset_")
+    )));
 
-    // Queued clear_model clears a model on dequeue.
+    // Queued clear_model clears a model on dequeue and emits a system notice.
     run(
         &mut state,
         DomainCommand::RecordTurnCompleted {
@@ -3016,6 +3030,11 @@ fn send_prompt_clear_model_resets_model_and_native_session_for_immediate_and_que
         },
         1_700,
     );
+    state
+        .threads
+        .get_mut(&tid("thr_cm"))
+        .unwrap()
+        .native_session_id = Some("sess_custom".to_owned());
     run(
         &mut state,
         DomainCommand::SendPrompt {
@@ -3073,4 +3092,76 @@ fn send_prompt_clear_model_resets_model_and_native_session_for_immediate_and_que
             .iter()
             .any(|e| matches!(e, DomainEvent::TurnStarted { model: None, .. }))
     );
+    assert!(d_ckpt3.events.iter().any(|e| matches!(
+        e,
+        DomainEvent::TurnMessage {
+            item_id,
+            role: oap_domain::MessageRole::System,
+            content,
+            ..
+        } if item_id == "sys_model_reset_trn_cm_4"
+            && content == "Model reset to CLI default; started a fresh session."
+    )));
+
+    // Harness switch plus clear_model resets model and native_session_id without sys_model_reset_.
+    run(
+        &mut state,
+        DomainCommand::RecordTurnCompleted {
+            command_id: cid("cmd_cm_done4"),
+            thread_id: tid("thr_cm"),
+            turn_id: turn_id("trn_cm_4"),
+            status: TurnCompletionStatus::Succeeded,
+            summary: None,
+            error_code: None,
+            quiet: false,
+            duration_ms: 10,
+        },
+        2_000,
+    );
+    run(
+        &mut state,
+        DomainCommand::RecordCheckpointCaptured {
+            command_id: cid("cmd_cm_ckpt4"),
+            thread_id: tid("thr_cm"),
+            turn_id: turn_id("trn_cm_4"),
+            git_ref: "refs/oap/checkpoints/thr_cm/trn_cm_4".to_owned(),
+            diff_sha256: "deadbeef".to_owned(),
+            files_changed: 0,
+            insertions: 0,
+            deletions: 0,
+            excluded_base_drift_files: vec![],
+            skipped_non_git: true,
+            next_turn_id: None,
+        },
+        2_010,
+    );
+    let thr_mut = state.threads.get_mut(&tid("thr_cm")).unwrap();
+    thr_mut.model = Some("stale-pi-model".to_owned());
+    thr_mut.native_session_id = Some("sess_pi_2".to_owned());
+    let d_switch = run(
+        &mut state,
+        DomainCommand::SendPrompt {
+            command_id: cid("cmd_cm_switch"),
+            thread_id: tid("thr_cm"),
+            turn_id: turn_id("trn_cm_5"),
+            queue_item_id: "q_5".to_owned(),
+            prompt: "switch to codex default".to_owned(),
+            delivery_mode: DeliveryMode::Steer,
+            interaction_mode: None,
+            harness: Some(HarnessKind::Codex),
+            harness_id: Some("codex".to_owned()),
+            model: None,
+            clear_model: true,
+        },
+        2_100,
+    );
+    let thr = state.threads.get(&tid("thr_cm")).unwrap();
+    assert_eq!(thr.harness, HarnessKind::Codex);
+    assert_eq!(thr.harness_id.as_deref(), Some("codex"));
+    assert_eq!(thr.model, None);
+    assert_eq!(thr.native_session_id, None);
+    assert!(!d_switch.events.iter().any(|e| matches!(
+        e,
+        DomainEvent::TurnMessage { item_id, .. } if item_id.starts_with("sys_model_reset_")
+    )));
 }

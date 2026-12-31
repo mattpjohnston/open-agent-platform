@@ -3124,6 +3124,52 @@ fn resolve_queued_harness(thread: &Thread, queued: &QueuedTurn) -> (HarnessKind,
     (item_harness, item_harness_id)
 }
 
+fn apply_turn_model_and_session(
+    thread: &mut Thread,
+    next_harness: HarnessKind,
+    next_harness_id: Option<String>,
+    model: Option<String>,
+    clear_model: bool,
+) -> bool {
+    let harness_changed = !HarnessKind::same_identity(
+        thread.harness,
+        thread.harness_id.as_deref(),
+        next_harness,
+        next_harness_id.as_deref(),
+    );
+    let model_reset_session = !harness_changed
+        && clear_model
+        && thread.model.is_some()
+        && thread.native_session_id.is_some();
+    if harness_changed {
+        thread.native_session_id = None;
+        // Never leak the previous harness's model name into a different provider when switching.
+        thread.model = if clear_model { None } else { model };
+    } else if clear_model {
+        // Start a fresh native session so resumed CLIs cannot remain pinned to the prior model.
+        if thread.model.is_some() {
+            thread.native_session_id = None;
+        }
+        thread.model = None;
+    } else if let Some(m) = model {
+        thread.model = Some(m);
+    }
+    thread.harness = next_harness;
+    thread.harness_id = next_harness_id;
+    model_reset_session
+}
+
+fn model_reset_notice(thread_id: &ThreadId, turn_id: &TurnId, now_ms: u64) -> DomainEvent {
+    DomainEvent::TurnMessage {
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+        item_id: format!("sys_model_reset_{turn_id}"),
+        role: MessageRole::System,
+        content: "Model reset to CLI default; started a fresh session.".to_owned(),
+        created_at_ms: now_ms,
+    }
+}
+
 fn progress_queued_turn_after_checkpoint(
     state: &DomainSnapshot,
     updated_thread: &mut Thread,
@@ -3155,26 +3201,13 @@ fn progress_queued_turn_after_checkpoint(
         let item_mode = item
             .interaction_mode
             .unwrap_or(updated_thread.interaction_mode);
-        let harness_changed = !HarnessKind::same_identity(
-            updated_thread.harness,
-            updated_thread.harness_id.as_deref(),
+        let model_reset_session = apply_turn_model_and_session(
+            updated_thread,
             item_harness,
-            item_harness_id.as_deref(),
+            item_harness_id,
+            item.model,
+            item.clear_model == Some(true),
         );
-        let item_clear_model = item.clear_model == Some(true);
-        if harness_changed {
-            updated_thread.native_session_id = None;
-            updated_thread.model = if item_clear_model { None } else { item.model };
-        } else if item_clear_model {
-            if updated_thread.model.is_some() {
-                updated_thread.native_session_id = None;
-            }
-            updated_thread.model = None;
-        } else if let Some(m) = item.model {
-            updated_thread.model = Some(m);
-        }
-        updated_thread.harness = item_harness;
-        updated_thread.harness_id = item_harness_id;
         updated_thread.interaction_mode = item_mode;
         updated_thread.status = ThreadStatus::Working;
         updated_thread.settled = false;
@@ -3198,6 +3231,9 @@ fn progress_queued_turn_after_checkpoint(
             model: updated_thread.model.clone(),
             started_at_ms: now_ms,
         });
+        if model_reset_session {
+            events.push(model_reset_notice(&updated_thread.id, &next_tid, now_ms));
+        }
         effects.push(OutboxEffect {
             lane: OutboxLane::ProviderTurn,
             thread_id: Some(updated_thread.id.clone()),
@@ -3447,33 +3483,21 @@ fn start_turn_on_thread(
     if let Some(mode) = args.interaction_mode {
         updated.interaction_mode = mode;
     }
-    if let Some(hid) = args.harness_id {
-        updated.harness_id = Some(hid);
+    let next_harness_id = if let Some(hid) = args.harness_id {
+        Some(hid)
     } else if args.harness.is_some_and(|h| h != existing.harness) {
-        updated.harness_id = None;
-    }
-    if let Some(harness) = args.harness {
-        updated.harness = harness;
-    }
-    let harness_changed = !HarnessKind::same_identity(
-        existing.harness,
-        existing.harness_id.as_deref(),
-        updated.harness,
-        updated.harness_id.as_deref(),
+        None
+    } else {
+        existing.harness_id.clone()
+    };
+    let next_harness = args.harness.unwrap_or(existing.harness);
+    let model_reset_session = apply_turn_model_and_session(
+        &mut updated,
+        next_harness,
+        next_harness_id,
+        args.model,
+        args.clear_model,
     );
-    if harness_changed {
-        updated.native_session_id = None;
-        // Never leak the previous harness's model name into a different provider when switching.
-        updated.model = if args.clear_model { None } else { args.model };
-    } else if args.clear_model {
-        // Start a fresh native session so resumed CLIs cannot remain pinned to the prior model.
-        if updated.model.is_some() {
-            updated.native_session_id = None;
-        }
-        updated.model = None;
-    } else if let Some(model) = args.model {
-        updated.model = Some(model);
-    }
     updated.status = ThreadStatus::Working;
     updated.settled = false;
     updated.snoozed = false;
@@ -3489,22 +3513,27 @@ fn start_turn_on_thread(
     let model = updated.model.clone();
     let interaction_mode = updated.interaction_mode;
 
+    let mut events = vec![
+        DomainEvent::ThreadUpdated { thread: updated },
+        DomainEvent::TurnStarted {
+            thread_id: args.thread_id.clone(),
+            turn_id: args.turn_id.clone(),
+            prompt: prompt.clone(),
+            delivery_mode: args.delivery_mode,
+            interaction_mode,
+            harness,
+            model: model.clone(),
+            started_at_ms: now_ms,
+        },
+    ];
+    if model_reset_session {
+        events.push(model_reset_notice(&args.thread_id, &args.turn_id, now_ms));
+    }
+
     Decision {
         command_id: args.command_id,
         method: "thread.send",
-        events: vec![
-            DomainEvent::ThreadUpdated { thread: updated },
-            DomainEvent::TurnStarted {
-                thread_id: args.thread_id.clone(),
-                turn_id: args.turn_id.clone(),
-                prompt: prompt.clone(),
-                delivery_mode: args.delivery_mode,
-                interaction_mode,
-                harness,
-                model: model.clone(),
-                started_at_ms: now_ms,
-            },
-        ],
+        events,
         effects: vec![OutboxEffect {
             lane: OutboxLane::ProviderTurn,
             thread_id: Some(args.thread_id.clone()),
@@ -3624,7 +3653,6 @@ fn apply_queue_op(
     Ok(events)
 }
 
-#[allow(clippy::too_many_arguments)]
 struct EnqueuePromptArgs {
     command_id: CommandId,
     queue_item_id: String,

@@ -28,6 +28,7 @@ import type {
   ThreadHandoffDraftResult,
   ThreadImportParams,
   ThreadImportResult,
+  ThreadSendResult,
   Thread,
   ThreadCreateResult,
   ThreadId,
@@ -1075,19 +1076,19 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       readonly model?: string;
       readonly clearModel?: boolean;
     },
-  ): Promise<void> => {
+  ): Promise<ThreadSendResult["disposition"] | undefined> => {
     const id = threadIdOverride ?? deps.getSelectedThreadId();
     const thread = id ? deps.store.getThread(id) : undefined;
     const text = draft.text.trim();
     if (!thread || !text) {
-      return Promise.resolve();
+      return Promise.resolve(undefined);
     }
     if (deps.store.getPendingApprovalsForThread(thread.id).length > 0) {
       setNotice(thread.id, {
         kind: "warn",
         text: "Resolve the pending approval card before sending a new prompt to this thread.",
       });
-      return Promise.resolve();
+      return Promise.resolve(undefined);
     }
     const connState = deps.connection.getState();
     if (connState !== "connected") {
@@ -1098,11 +1099,11 @@ export function createCockpitActions(deps: CockpitActionDeps) {
             ? "Offline — prompt was not sent. Your draft is preserved."
             : "Connection is not live — prompt was not sent. Your draft is preserved.",
       });
-      return Promise.resolve();
+      return Promise.resolve(undefined);
     }
     const draftRevision = deps.drafts.getRevision(thread.id);
     if (inFlightSends.get(thread.id) === draftRevision) {
-      return Promise.resolve();
+      return Promise.resolve(undefined);
     }
     inFlightSends.set(thread.id, draftRevision);
 
@@ -1150,13 +1151,14 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         ...(options?.model ? { model: options.model } : {}),
         ...(reqClearModel ? { clear_model: true } : {}),
       })
-      .then(() => {
+      .then((res) => {
         if (pendingSendCommands.get(thread.id)?.commandId === commandId) {
           pendingSendCommands.delete(thread.id);
         }
         deps.drafts.pushHistory(thread.id, text);
         deps.drafts.clearIfRevision(thread.id, draftRevision);
         setNotice(thread.id, null);
+        return res.disposition;
       })
       .catch((err: unknown) => {
         if (err instanceof RpcError) {
@@ -1194,6 +1196,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
             text: err instanceof Error && err.message ? err.message : "Failed to send prompt.",
           });
         }
+        return undefined;
       })
       .finally(() => {
         if (inFlightSends.get(thread.id) === draftRevision) {

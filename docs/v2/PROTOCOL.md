@@ -196,6 +196,11 @@ export interface QueuedTurn {
   queue_item_id: string;
   prompt: string;
   delivery_mode: DeliveryMode;
+  interaction_mode?: InteractionMode;
+  harness?: HarnessKind;
+  harness_id?: string;
+  model?: string;
+  clear_model?: boolean;
   state: "starting" | "steering" | "queued" | "stranded";
   created_at_ms: number;
 }
@@ -793,6 +798,7 @@ Loads a thread's projection, pending approvals, and a bounded page of sequenced 
 Submits a user prompt to a thread. If idle, starts a new turn; if active, steers or queues according to `delivery_mode` (default `"steer"`). If a blocking approval is pending on the thread, fails closed with `rpc_error` `code: "approval_pending"` so the UI displays `approvalRedirectNotice` rather than colliding.
 - **Capability enforcement:** Selecting `interaction_mode: "plan"` on a harness with `supports_plan_mode: false` (`codex`, `pi`, `acp`), or submitting `delivery_mode: "steer"` while a turn is active on a harness with `supports_steer: false` (`claude`), fails closed with `rpc_error` `code: "invalid_params"` (instructing the caller to use `"queue"` when mid-turn steering is unsupported).
 - **Validation note (`review_comment_ids`):** Reserved for Phase 2 durable diff review comments. In Phase 1, any non-empty `review_comment_ids` array MUST fail closed with `rpc_error` `code: "invalid_params"` until durable comment storage lands (never silently accepted or dropped).
+- **Validation note (`clear_model`):** `clear_model: true` clears any persisted thread model override so the CLI default applies, and starts a fresh native session if a pinned model had an active native session. Passing both `clear_model: true` and a non-empty `model` fails closed with `rpc_error` `code: "invalid_params"`.
 - **Params:**
   ```ts
   export interface ThreadSendParams {
@@ -802,7 +808,9 @@ Submits a user prompt to a thread. If idle, starts a new turn; if active, steers
     delivery_mode?: DeliveryMode;
     interaction_mode?: InteractionMode;
     harness?: HarnessKind;
+    harness_id?: string;
     model?: string;
+    clear_model?: boolean;
     review_comment_ids?: string[];
   }
   ```

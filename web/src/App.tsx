@@ -1487,15 +1487,13 @@ export function App(props: AppProps) {
               onDraftChange={(partial) => withThread((tid) => drafts.patch(tid, partial))}
               onSend={() => {
                 const tid = selectedThreadId();
-                const thread = tid ? store.getThread(tid) : undefined;
                 const overrideHarnessId = tid ? harnessOverrideByThread()[tid] : undefined;
                 const overrideModel = tid ? modelOverrideByThread()[tid] : undefined;
                 const resolvedHarness = overrideHarnessId
                   ? harnesses().find((h) => h.id === overrideHarnessId)
                   : undefined;
                 const trimmedOverrideModel = overrideModel?.trim();
-                const shouldClearModel =
-                  overrideModel !== undefined && !trimmedOverrideModel && Boolean(thread?.model);
+                const shouldClearModel = overrideModel !== undefined && !trimmedOverrideModel;
                 const sendPromise = actions.sendPrompt(drafts.get(tid ?? ""), undefined, {
                   ...(overrideHarnessId
                     ? {
@@ -1509,12 +1507,20 @@ export function App(props: AppProps) {
                       ? { clearModel: true }
                       : {}),
                 });
-                void sendPromise.then(() => {
-                  if (!tid || drafts.get(tid).text.trim().length > 0) {
+                return sendPromise.then((disposition) => {
+                  if (
+                    !tid ||
+                    disposition === undefined ||
+                    disposition === "steered" ||
+                    drafts.get(tid).text.trim().length > 0
+                  ) {
                     return;
                   }
                   if (overrideHarnessId) {
                     setHarnessOverrideByThread((prev) => {
+                      if (prev[tid] !== overrideHarnessId) {
+                        return prev;
+                      }
                       const next = { ...prev };
                       delete next[tid];
                       return next;
@@ -1522,13 +1528,15 @@ export function App(props: AppProps) {
                   }
                   if (overrideModel !== undefined) {
                     setModelOverrideByThread((prev) => {
+                      if (prev[tid] !== overrideModel) {
+                        return prev;
+                      }
                       const next = { ...prev };
                       delete next[tid];
                       return next;
                     });
                   }
                 });
-                return sendPromise;
               }}
               onInterrupt={actions.interruptThread}
               onToggleMode={actions.toggleMode}
