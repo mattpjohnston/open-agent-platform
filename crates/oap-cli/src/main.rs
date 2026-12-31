@@ -51,7 +51,7 @@ enum Commands {
     Doctor(DoctorArgs),
     /// Inspect discovered `AGENTS.md` guidance, `SKILL.md` index, and `.mcp.json` policy.
     Inspect(InspectArgs),
-    /// Search durable session memory via FTS5 and structured filters.
+    /// Search durable thread memory via FTS5 and structured filters.
     Find(FindArgs),
     /// Reorganize a linear commit range with host-verified byte-equal tree equality.
     Restack(RestackArgs),
@@ -266,6 +266,9 @@ struct UpArgs {
     /// Do not automatically open the cockpit URL in a browser on interactive startup.
     #[arg(long)]
     no_open: bool,
+    /// Append `OAP-Thread-ID` trailers to host-created Git commits (disabled by default).
+    #[arg(long)]
+    thread_trailer: bool,
 }
 
 #[derive(Debug, Args)]
@@ -285,6 +288,9 @@ struct ServerArgs {
     /// Default harness backend.
     #[arg(long, value_enum, default_value_t = HarnessArg::Mock)]
     harness: HarnessArg,
+    /// Append `OAP-Thread-ID` trailers to host-created Git commits (disabled by default).
+    #[arg(long)]
+    thread_trailer: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -496,6 +502,7 @@ async fn run_up(args: UpArgs) -> Result<(), String> {
         web_dist_dir: web_dist,
         auth_token: args.token,
         default_harness,
+        thread_trailer_enabled: args.thread_trailer,
         ..ServerConfig::default()
     };
 
@@ -619,6 +626,7 @@ async fn run_server(args: ServerArgs) -> Result<(), String> {
         web_dist_dir: web_dist,
         auth_token: args.token,
         default_harness: args.harness.into(),
+        thread_trailer_enabled: args.thread_trailer,
         ..ServerConfig::default()
     };
 
@@ -1241,7 +1249,7 @@ fn run_find(args: &FindArgs) -> Result<(), String> {
             serde_json::to_string_pretty(&payload).map_err(|err| err.to_string())?
         );
     } else if scrubbed.is_empty() {
-        println!("No matching sessions.");
+        println!("No matching threads.");
     } else {
         for hit in scrubbed {
             println!(

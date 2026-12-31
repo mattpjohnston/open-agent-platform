@@ -6,8 +6,10 @@ pub mod schema;
 pub mod store;
 
 pub use memory::{
-    FindSessionQuery, ReadSessionRequest, SessionRecord, SessionSearchHit, SessionTranscriptView,
-    format_session_trailer, fts5_snippet_for_scrubbed_text, validate_commit_message_trailer,
+    FindSessionQuery, LEGACY_SESSION_TRAILER_KEY, ReadSessionRequest, SessionRecord,
+    SessionSearchHit, SessionTranscriptView, THREAD_TRAILER_KEY,
+    extract_thread_id_from_commit_message, format_thread_trailer, fts5_snippet_for_scrubbed_text,
+    validate_commit_message_trailer, validate_commit_message_trailer_with_existing,
 };
 pub use schema::{SCHEMA_VERSION, StorePragmas};
 pub use store::{

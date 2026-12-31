@@ -1266,8 +1266,8 @@ export function App(props: AppProps) {
             },
             {
               id: "cmd-session-inspector",
-              group: "Session",
-              label: "Inspect session history & context edits",
+              group: "Thread",
+              label: "Inspect thread history & context edits",
               onSelect: () => openSessionInspector(tid, tTitle),
             },
           ]
@@ -1276,7 +1276,7 @@ export function App(props: AppProps) {
         ? [
             {
               id: "cmd-session-import",
-              group: "Session",
+              group: "Thread",
               label: "Import or attach CLI session",
               onSelect: () => setImportOpen(true),
             },
@@ -1286,7 +1286,7 @@ export function App(props: AppProps) {
         ? [
             {
               id: "cmd-guidance-inspector",
-              group: "Session",
+              group: "Workspace",
               label: "Inspect guidance & skills",
               onSelect: () => setGuidanceOpen(true),
             },

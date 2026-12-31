@@ -1043,7 +1043,7 @@ delta: string,
  */
 created_at_ms: number, };
 
-export type RpcMethod = "system.health" | "project.register" | "project.list" | "workspace.create" | "thread.create" | "thread.list" | "thread.get" | "thread.send" | "thread.steer" | "thread.queue" | "thread.interrupt" | "thread.set_triage" | "thread.retry_checkpoint" | "thread.fork" | "thread.revert" | "thread.export" | "approval.resolve" | "pty.open" | "pty.close" | "pty.attach" | "pty.list" | "diff.get" | "git.commit" | "git.open_pr" | "session.find" | "session.read" | "guidance.inspect" | "git.restack" | "session.import" | "session.attach" | "git.list_commits" | "session.handoff_draft" | "harness.list" | "workspace.trust_status" | "workspace.grant_trust";
+export type RpcMethod = "system.health" | "project.register" | "project.list" | "workspace.create" | "thread.create" | "thread.list" | "thread.get" | "thread.send" | "thread.steer" | "thread.queue" | "thread.interrupt" | "thread.set_triage" | "thread.retry_checkpoint" | "thread.fork" | "thread.revert" | "thread.export" | "approval.resolve" | "pty.open" | "pty.close" | "pty.attach" | "pty.list" | "diff.get" | "git.commit" | "git.open_pr" | "thread.find" | "thread.read" | "guidance.inspect" | "git.restack" | "thread.import" | "thread.attach" | "git.list_commits" | "thread.handoff_draft" | "harness.list" | "workspace.trust_status" | "workspace.grant_trust";
 
 export type ClientFrame = { "type": "rpc",
 /**
@@ -2179,7 +2179,7 @@ pr_url: string,
  */
 draft: boolean, };
 
-export type FindSessionParams = {
+export type ThreadFindParams = {
 /**
  * Literal keywords and optional `project:`, `repo:`, `commit:`, `pr:`, `after:`, `--file` filters.
  */
@@ -2213,7 +2213,7 @@ file?: string,
  */
 limit?: number, };
 
-export type SessionSearchHitItem = {
+export type ThreadSearchHitItem = {
 /**
  * Matching thread identifier.
  */
@@ -2243,13 +2243,13 @@ matched_paths: Array<string>,
  */
 latest_at_ms: number, };
 
-export type FindSessionResult = {
+export type ThreadFindResult = {
 /**
  * Secret-scrubbed search hits ordered by BM25 rank and recency.
  */
-hits: Array<SessionSearchHitItem>, };
+hits: Array<ThreadSearchHitItem>, };
 
-export type ReadSessionParams = {
+export type ThreadReadParams = {
 /**
  * Target thread identifier.
  */
@@ -2259,7 +2259,7 @@ thread_id: ThreadId,
  */
 branch_id?: string, };
 
-export type SessionTurnItem = {
+export type ThreadTurnItem = {
 /**
  * Turn identifier.
  */
@@ -2333,7 +2333,7 @@ checkpoint_diff_sha256?: string,
  */
 checkpoint_error?: string, };
 
-export type SessionRecordItem = {
+export type ThreadRecordItem = {
 /**
  * Monotonic event sequence number.
  */
@@ -2347,7 +2347,7 @@ event: DomainEvent,
  */
 superseded_by_edit_id?: string, };
 
-export type SessionContextEditItem = {
+export type ThreadContextEditItem = {
 /**
  * Unique edit identifier.
  */
@@ -2377,7 +2377,7 @@ replacement_text?: string,
  */
 created_at_ms: number, };
 
-export type ReadSessionResult = {
+export type ThreadReadResult = {
 /**
  * Read thread identifier.
  */
@@ -2385,15 +2385,15 @@ thread_id: ThreadId,
 /**
  * Ordered secret-scrubbed turns.
  */
-turns: Array<SessionTurnItem>,
+turns: Array<ThreadTurnItem>,
 /**
  * Ordered secret-scrubbed transcript records.
  */
-records: Array<SessionRecordItem>,
+records: Array<ThreadRecordItem>,
 /**
  * Append-only secret-scrubbed context edits.
  */
-context_edits: Array<SessionContextEditItem>, };
+context_edits: Array<ThreadContextEditItem>, };
 
 export type GuidanceInspectParams = {
 /**
@@ -2491,7 +2491,7 @@ tree_sha: string,
  */
 new_commits: Array<string>, };
 
-export type SessionImportParams = {
+export type ThreadImportParams = {
 /**
  * Durable client idempotency key.
  */
@@ -2513,7 +2513,7 @@ raw_jsonl: string,
  */
 title?: string, };
 
-export type SessionImportResult = {
+export type ThreadImportResult = {
 /**
  * Persisted (or deduplicated existing) thread projection.
  */
@@ -2543,7 +2543,7 @@ touched_files: Array<string>,
  */
 already_imported: boolean, };
 
-export type SessionHandoffDraftParams = {
+export type ThreadHandoffDraftParams = {
 /**
  * Source thread identifier to draft a handoff from.
  */
@@ -2573,7 +2573,7 @@ branch_id?: string,
  */
 max_tokens?: number, };
 
-export type SessionHandoffDraftResult = {
+export type ThreadHandoffDraftResult = {
 /**
  * Source thread identifier.
  */
@@ -2707,7 +2707,7 @@ trusted: boolean,
  */
 granted_at_ms: number, };
 
-export type SessionAttachParams = {
+export type ThreadAttachParams = {
 /**
  * Durable client idempotency key.
  */
@@ -2737,7 +2737,7 @@ model?: string,
  */
 title?: string, };
 
-export type SessionAttachResult = {
+export type ThreadAttachResult = {
 /**
  * Newly created thread projection bound to `native_session_id`.
  */
@@ -2785,7 +2785,11 @@ author_name: string,
 /**
  * Author timestamp formatted as strict ISO 8601.
  */
-authored_at_iso: string, };
+authored_at_iso: string,
+/**
+ * Optional thread ID parsed from an `OAP-Thread-ID` or historical `OAP-Session-ID` trailer.
+ */
+trailer_thread_id?: ThreadId, };
 
 export type GitListCommitsResult = {
 /**
@@ -2846,14 +2850,14 @@ export interface RpcMethodMap {
   "diff.get": { params: DiffGetParams; result: DiffGetResult };
   "git.commit": { params: GitCommitParams; result: GitCommitResult };
   "git.open_pr": { params: GitOpenPrParams; result: GitOpenPrResult };
-  "session.find": { params: FindSessionParams; result: FindSessionResult };
-  "session.read": { params: ReadSessionParams; result: ReadSessionResult };
+  "thread.find": { params: ThreadFindParams; result: ThreadFindResult };
+  "thread.read": { params: ThreadReadParams; result: ThreadReadResult };
   "guidance.inspect": { params: GuidanceInspectParams; result: GuidanceInspectResult };
   "git.restack": { params: GitRestackParams; result: GitRestackResult };
-  "session.import": { params: SessionImportParams; result: SessionImportResult };
-  "session.attach": { params: SessionAttachParams; result: SessionAttachResult };
+  "thread.import": { params: ThreadImportParams; result: ThreadImportResult };
+  "thread.attach": { params: ThreadAttachParams; result: ThreadAttachResult };
   "git.list_commits": { params: GitListCommitsParams; result: GitListCommitsResult };
-  "session.handoff_draft": { params: SessionHandoffDraftParams; result: SessionHandoffDraftResult };
+  "thread.handoff_draft": { params: ThreadHandoffDraftParams; result: ThreadHandoffDraftResult };
   "harness.list": { params: HarnessListParams; result: HarnessListResult };
   "workspace.trust_status": { params: WorkspaceTrustStatusParams; result: WorkspaceTrustStatusResult };
   "workspace.grant_trust": { params: WorkspaceGrantTrustParams; result: WorkspaceGrantTrustResult };
@@ -2877,7 +2881,7 @@ export const MUTATING_RPC_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "git.commit",
   "git.open_pr",
   "git.restack",
-  "session.import",
-  "session.attach",
+  "thread.import",
+  "thread.attach",
   "workspace.grant_trust",
 ]);

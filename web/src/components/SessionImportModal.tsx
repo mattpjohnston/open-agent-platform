@@ -3,10 +3,10 @@ import type {
   ForeignSessionFormatWire,
   HarnessDescriptor,
   HarnessKind,
-  SessionAttachParams,
-  SessionAttachResult,
-  SessionImportParams,
-  SessionImportResult,
+  ThreadAttachParams,
+  ThreadAttachResult,
+  ThreadImportParams,
+  ThreadImportResult,
   ThreadId,
   Workspace,
   WorkspaceId,
@@ -39,11 +39,11 @@ export interface SessionImportModalProps {
   readonly harnesses: readonly HarnessDescriptor[];
   readonly onClose: () => void;
   readonly onImport: (
-    params: Omit<SessionImportParams, "command_id">,
-  ) => Promise<SessionImportResult>;
+    params: Omit<ThreadImportParams, "command_id">,
+  ) => Promise<ThreadImportResult>;
   readonly onAttach: (
-    params: Omit<SessionAttachParams, "command_id">,
-  ) => Promise<SessionAttachResult>;
+    params: Omit<ThreadAttachParams, "command_id">,
+  ) => Promise<ThreadAttachResult>;
   readonly onOpenThread: (threadId: ThreadId) => void;
 }
 
@@ -64,7 +64,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
   const [importTitle, setImportTitle] = createSignal("");
   const [importBusy, setImportBusy] = createSignal(false);
   const [importError, setImportError] = createSignal<string | null>(null);
-  const [importResult, setImportResult] = createSignal<SessionImportResult | null>(null);
+  const [importResult, setImportResult] = createSignal<ThreadImportResult | null>(null);
 
   const [attachHarnessId, setAttachHarnessId] = createSignal("");
   const [attachSessionId, setAttachSessionId] = createSignal("");
@@ -335,7 +335,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
     }
   };
 
-  const prefillAttachFromImport = (res: SessionImportResult): void => {
+  const prefillAttachFromImport = (res: ThreadImportResult): void => {
     if (importBusy() || attachBusy()) {
       return;
     }
@@ -376,7 +376,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
           onKeyDown={handleKeyDown}
         >
           <header class="pane-header">
-            <h2 class="pane-title">Import / attach session</h2>
+            <h2 class="pane-title">Import / attach CLI session</h2>
             <button
               ref={(el) => {
                 closeBtnEl = el;

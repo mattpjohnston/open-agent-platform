@@ -23,24 +23,24 @@ use oap_harness::{
     scan_workspace_config_fingerprint,
 };
 use oap_protocol::{
-    ApprovalResolveParams, ApprovalResolveResult, DiffGetParams, DiffGetResult, FindSessionParams,
-    FindSessionResult, ForeignSessionFormatWire, GitCommitParams, GitCommitResult,
-    GitCommitSummary, GitListCommitsParams, GitListCommitsResult, GitOpenPrParams, GitOpenPrResult,
-    GitRestackParams, GitRestackResult, GuidanceInspectParams, GuidanceInspectResult,
-    HarnessListResult, HealthStatus, ProjectListResult, ProjectRegisterParams,
-    ProjectRegisterResult, PtyAttachParams, PtyAttachResult, PtyCloseParams, PtyCloseResult,
-    PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult, PtySummary, ReadSessionParams,
-    ReadSessionResult, RpcMethod, SessionAttachParams, SessionAttachResult, SessionContextEditItem,
-    SessionHandoffDraftParams, SessionHandoffDraftResult, SessionImportParams, SessionImportResult,
-    SessionRecordItem, SessionSearchHitItem, SessionTurnItem, SystemHealthResult,
-    ThreadCreateParams, ThreadCreateResult, ThreadExportParams, ThreadForkParams, ThreadForkResult,
-    ThreadGetParams, ThreadGetResult, ThreadInterruptParams, ThreadInterruptResult,
-    ThreadListParams, ThreadListResult, ThreadQueueParams, ThreadQueueResult,
-    ThreadRetryCheckpointParams, ThreadRetryCheckpointResult, ThreadRevertParams,
-    ThreadRevertResult, ThreadSendDisposition, ThreadSendParams, ThreadSendResult,
-    ThreadSetTriageParams, ThreadSetTriageResult, ThreadSteerParams, ThreadSteerResult,
-    WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceGrantTrustParams,
-    WorkspaceGrantTrustResult, WorkspaceTrustStatusParams, WorkspaceTrustStatusResult,
+    ApprovalResolveParams, ApprovalResolveResult, DiffGetParams, DiffGetResult,
+    ForeignSessionFormatWire, GitCommitParams, GitCommitResult, GitCommitSummary,
+    GitListCommitsParams, GitListCommitsResult, GitOpenPrParams, GitOpenPrResult, GitRestackParams,
+    GitRestackResult, GuidanceInspectParams, GuidanceInspectResult, HarnessListResult,
+    HealthStatus, ProjectListResult, ProjectRegisterParams, ProjectRegisterResult, PtyAttachParams,
+    PtyAttachResult, PtyCloseParams, PtyCloseResult, PtyListParams, PtyListResult, PtyOpenParams,
+    PtyOpenResult, PtySummary, RpcMethod, SystemHealthResult, ThreadAttachParams,
+    ThreadAttachResult, ThreadContextEditItem, ThreadCreateParams, ThreadCreateResult,
+    ThreadExportParams, ThreadFindParams, ThreadFindResult, ThreadForkParams, ThreadForkResult,
+    ThreadGetParams, ThreadGetResult, ThreadHandoffDraftParams, ThreadHandoffDraftResult,
+    ThreadImportParams, ThreadImportResult, ThreadInterruptParams, ThreadInterruptResult,
+    ThreadListParams, ThreadListResult, ThreadQueueParams, ThreadQueueResult, ThreadReadParams,
+    ThreadReadResult, ThreadRecordItem, ThreadRetryCheckpointParams, ThreadRetryCheckpointResult,
+    ThreadRevertParams, ThreadRevertResult, ThreadSearchHitItem, ThreadSendDisposition,
+    ThreadSendParams, ThreadSendResult, ThreadSetTriageParams, ThreadSetTriageResult,
+    ThreadSteerParams, ThreadSteerResult, ThreadTurnItem, WorkspaceCreateParams,
+    WorkspaceCreateResult, WorkspaceGrantTrustParams, WorkspaceGrantTrustResult,
+    WorkspaceTrustStatusParams, WorkspaceTrustStatusResult,
 };
 use oap_pty::{PtyAttachInfo, PtyOpenRequest, PtyOutputEvent};
 use oap_store::{
@@ -52,12 +52,12 @@ use oap_worktree::git::{
 };
 use oap_worktree::{
     CommitOptions, DEFAULT_MAX_PATCH_BYTES, DiffOptions, GitWorktreeRuntime, LocalDirRuntime,
-    OpenPrOptions, OpenPrResult, RestackGroup, RestackOptions, RollbackBranchState,
-    WorkspaceRuntime, WorkspaceSpec, WorktreeError, WorktreeHead, WorktreeIdentity,
-    apply_prepared_restack, apply_restack_recovery_cas, checkpoint_ref_name, commit_local_changes,
-    current_branch, current_head, extract_diff, list_restack_commits, open_pull_request,
-    prepare_restack_plan, push_commit_sha, rollback_worktree_checked, scan_outgoing_push_bytes,
-    scan_workspace_candidate_bytes,
+    OpenPrOptions, OpenPrResult, PreparedRestack, RestackGroup, RestackOptions,
+    RollbackBranchState, WorkspaceRuntime, WorkspaceSpec, WorktreeError, WorktreeHead,
+    WorktreeIdentity, apply_prepared_restack, apply_restack_recovery_cas, checkpoint_ref_name,
+    commit_local_changes, current_branch, current_head, extract_diff, list_restack_commits,
+    open_pull_request, prepare_validated_restack_plan, push_commit_sha, rollback_worktree_checked,
+    scan_outgoing_push_bytes, scan_workspace_candidate_bytes, validate_restack_plan,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -146,14 +146,14 @@ pub async fn dispatch_rpc(
         RpcMethod::DiffGet => handle_diff_get(state, params).await,
         RpcMethod::GitCommit => handle_git_commit(state, params).await,
         RpcMethod::GitOpenPr => handle_git_open_pr(state, params).await,
-        RpcMethod::SessionFind => handle_session_find(state, params),
-        RpcMethod::SessionRead => handle_session_read(state, params),
+        RpcMethod::ThreadFind => handle_session_find(state, params),
+        RpcMethod::ThreadRead => handle_session_read(state, params),
         RpcMethod::GuidanceInspect => handle_guidance_inspect(state, params).await,
         RpcMethod::GitRestack => handle_git_restack(state, params).await,
-        RpcMethod::SessionImport => handle_session_import(state, params),
-        RpcMethod::SessionAttach => handle_session_attach(state, params),
+        RpcMethod::ThreadImport => handle_session_import(state, params),
+        RpcMethod::ThreadAttach => handle_session_attach(state, params),
         RpcMethod::GitListCommits => handle_git_list_commits(state, params).await,
-        RpcMethod::SessionHandoffDraft => handle_session_handoff_draft(state, params),
+        RpcMethod::ThreadHandoffDraft => handle_session_handoff_draft(state, params),
         RpcMethod::HarnessList => handle_harness_list(state).await,
         RpcMethod::WorkspaceTrustStatus => handle_workspace_trust_status(state, params).await,
         RpcMethod::WorkspaceGrantTrust => handle_workspace_grant_trust(state, params).await,
@@ -2691,19 +2691,21 @@ async fn execute_local_commit_and_checkpoint_intermediate(
     }
 
     let message = req.message.clone();
-    let trailer_enabled = state.config.session_trailer_enabled;
+    let trailer_enabled = state.config.thread_trailer_enabled;
     if let Err(err) = oap_store::validate_commit_message_trailer(&message, trailer_enabled) {
         let rpc_err = RpcCallError::new(RpcErrorCode::InvalidParams, err.to_string());
         mark_reservation_failed(state, &req.command_id, &rpc_err);
         return Err(rpc_err);
     }
-    let session_trailer = if trailer_enabled
+    let thread_trailer = if trailer_enabled
         && let Some(ref tid) = req.thread_id
-        && let Some(trailer) = oap_store::format_session_trailer(tid, true)
+        && let Some(trailer) = oap_store::format_thread_trailer(tid, true)
     {
         let has_trailer = message.split(['\r', '\n']).any(|line| {
-            line.split_once(':')
-                .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("OAP-Session-ID"))
+            line.split_once(':').is_some_and(|(key, _)| {
+                key.trim()
+                    .eq_ignore_ascii_case(oap_store::THREAD_TRAILER_KEY)
+            })
         });
         (!has_trailer).then_some(trailer)
     } else {
@@ -2720,7 +2722,7 @@ async fn execute_local_commit_and_checkpoint_intermediate(
     };
     let path_clone = workspace_path.to_path_buf();
     let local_res = tokio::task::spawn_blocking(move || {
-        if let Some(trailer) = session_trailer {
+        if let Some(trailer) = thread_trailer {
             opts.message =
                 oap_worktree::append_git_trailers(&path_clone, &opts.message, &[trailer])?;
         }
@@ -3182,17 +3184,17 @@ fn new_turn_id() -> Result<TurnId, RpcCallError> {
 }
 
 // ---------------------------------------------------------------------------
-// Phase 2 RPCs: session.find, session.read, guidance.inspect, git.restack,
-// session.import, session.handoff_draft
+// Phase 2 RPCs: thread.find, thread.read, guidance.inspect, git.restack,
+// thread.import, thread.handoff_draft
 // ---------------------------------------------------------------------------
 
-/// Maximum inbound JSONL rollout byte size accepted by `session.import` (`512 KiB`).
+/// Maximum inbound JSONL rollout byte size accepted by `thread.import` (`512 KiB`).
 pub const MAX_SESSION_IMPORT_BYTES: usize = 512 * 1024;
 
-/// Maximum number of hits returned by `session.find`.
+/// Maximum number of hits returned by `thread.find`.
 const MAX_SESSION_FIND_LIMIT: usize = 200;
 
-/// Default number of hits returned by `session.find` when `limit` is omitted.
+/// Default number of hits returned by `thread.find` when `limit` is omitted.
 const DEFAULT_SESSION_FIND_LIMIT: usize = 50;
 
 /// Shared input for persisting a foreign JSONL session rollout via RPC or `oap import`.
@@ -3219,8 +3221,8 @@ pub struct ImportSessionRequest<'a> {
 /// Result returned by [`import_session_into_store`].
 #[derive(Debug, Clone)]
 pub struct ImportSessionOutcome {
-    /// Serialized wire result (`SessionImportResult`).
-    pub result: SessionImportResult,
+    /// Serialized wire result (`ThreadImportResult`).
+    pub result: ThreadImportResult,
     /// Newly committed domain events to broadcast (empty on idempotent/dedup hit).
     pub committed_events: Vec<oap_domain::EventEnvelope>,
 }
@@ -3314,7 +3316,7 @@ fn scrub_json_tree(
 }
 
 fn scrub_records_split_deltas(
-    records: &mut [SessionRecordItem],
+    records: &mut [ThreadRecordItem],
     backstop: &SecretBackstop,
     canary: Option<&str>,
 ) -> Result<(), RpcCallError> {
@@ -3348,7 +3350,7 @@ fn scrub_records_split_deltas(
             ScanOutcome::CanaryBlocked { .. } => {
                 return Err(RpcCallError::new(
                     RpcErrorCode::Forbidden,
-                    "session content blocked by canary guard",
+                    "thread content blocked by canary guard",
                 ));
             }
             ScanOutcome::Redacted { scrubbed, .. } => {
@@ -3455,8 +3457,8 @@ pub fn build_scrubbed_snippet(
 }
 
 fn handle_session_find(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCallError> {
-    let req: FindSessionParams = if params.is_null() {
-        FindSessionParams::default()
+    let req: ThreadFindParams = if params.is_null() {
+        ThreadFindParams::default()
     } else {
         parse_params(params)?
     };
@@ -3497,7 +3499,7 @@ fn handle_session_find(state: &Arc<AppState>, params: Value) -> Result<Value, Rp
         with_text
     };
 
-    let block_msg = "session search result blocked by canary guard";
+    let block_msg = "thread search result blocked by canary guard";
     let mut hits = Vec::with_capacity(raw_hits.len());
     for (hit, full_title, full_body) in raw_hits {
         let canary = state.thread_canary(&hit.thread_id);
@@ -3523,7 +3525,7 @@ fn handle_session_find(state: &Arc<AppState>, params: Value) -> Result<Value, Rp
             &matched_paths,
             DEFAULT_SESSION_FIND_SNIPPET_TOKENS,
         );
-        hits.push(SessionSearchHitItem {
+        hits.push(ThreadSearchHitItem {
             thread_id: hit.thread_id,
             project_id: hit.project_id,
             title,
@@ -3534,7 +3536,7 @@ fn handle_session_find(state: &Arc<AppState>, params: Value) -> Result<Value, Rp
         });
     }
 
-    to_value(&FindSessionResult { hits })
+    to_value(&ThreadFindResult { hits })
 }
 
 fn turn_lifecycle_to_str(status: oap_domain::TurnLifecycleStatus) -> String {
@@ -3544,10 +3546,10 @@ fn turn_lifecycle_to_str(status: oap_domain::TurnLifecycleStatus) -> String {
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
-fn map_session_turns(turns: Vec<oap_domain::Turn>) -> Vec<SessionTurnItem> {
+fn map_session_turns(turns: Vec<oap_domain::Turn>) -> Vec<ThreadTurnItem> {
     turns
         .into_iter()
-        .map(|t| SessionTurnItem {
+        .map(|t| ThreadTurnItem {
             id: t.id,
             thread_id: t.thread_id,
             prompt: t.prompt,
@@ -3571,7 +3573,7 @@ fn map_session_turns(turns: Vec<oap_domain::Turn>) -> Vec<SessionTurnItem> {
 }
 
 fn handle_session_read(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCallError> {
-    let req: ReadSessionParams = parse_params(params)?;
+    let req: ThreadReadParams = parse_params(params)?;
     let canary = state.thread_canary(&req.thread_id);
     let view = {
         let store = state
@@ -3585,17 +3587,17 @@ fn handle_session_read(state: &Arc<AppState>, params: Value) -> Result<Value, Rp
             })
             .map_err(|err| match err {
                 StoreError::SessionNotFound => {
-                    RpcCallError::new(RpcErrorCode::NotFound, "session not found")
+                    RpcCallError::new(RpcErrorCode::NotFound, "thread not found")
                 }
                 other => RpcCallError::new(RpcErrorCode::InternalError, other.to_string()),
             })?
     };
 
     let turns = map_session_turns(view.turns);
-    let mut records: Vec<SessionRecordItem> = view
+    let mut records: Vec<ThreadRecordItem> = view
         .records
         .into_iter()
-        .map(|r| SessionRecordItem {
+        .map(|r| ThreadRecordItem {
             seq: r.seq,
             event: r.event,
             superseded_by_edit_id: r.superseded_by_edit_id,
@@ -3609,7 +3611,7 @@ fn handle_session_read(state: &Arc<AppState>, params: Value) -> Result<Value, Rp
             return Err(emit_canary_blocked_rpc_error(
                 state,
                 Some(req.thread_id),
-                "session read blocked by canary guard",
+                "thread read blocked by canary guard",
             ));
         }
         return Err(err);
@@ -3618,7 +3620,7 @@ fn handle_session_read(state: &Arc<AppState>, params: Value) -> Result<Value, Rp
     let context_edits = view
         .context_edits
         .into_iter()
-        .map(|e| SessionContextEditItem {
+        .map(|e| ThreadContextEditItem {
             edit_id: e.edit_id,
             thread_id: e.thread_id,
             branch_id: e.branch_id,
@@ -3629,7 +3631,7 @@ fn handle_session_read(state: &Arc<AppState>, params: Value) -> Result<Value, Rp
         })
         .collect();
 
-    let mut payload = to_value(&ReadSessionResult {
+    let mut payload = to_value(&ThreadReadResult {
         thread_id: req.thread_id.clone(),
         turns,
         records,
@@ -3641,7 +3643,7 @@ fn handle_session_read(state: &Arc<AppState>, params: Value) -> Result<Value, Rp
             return Err(emit_canary_blocked_rpc_error(
                 state,
                 Some(req.thread_id),
-                "session read blocked by canary guard",
+                "thread read blocked by canary guard",
             ));
         }
         return Err(err);
@@ -4233,6 +4235,35 @@ fn persist_pending_restack(
         })
 }
 
+fn prepare_restack_with_trailer_policy(
+    workspace_path: &Path,
+    opts: &RestackOptions,
+    trailer_enabled: bool,
+) -> Result<PreparedRestack, RpcCallError> {
+    let plan = validate_restack_plan(workspace_path, opts)
+        .map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string()))?;
+    if !trailer_enabled {
+        for (idx, group) in opts.groups.iter().enumerate() {
+            if group.preserve_original_message {
+                continue;
+            }
+            if oap_store::validate_commit_message_trailer(&group.message, false).is_err() {
+                let source_messages = plan
+                    .read_group_source_messages(idx)
+                    .map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string()))?;
+                oap_store::validate_commit_message_trailer_with_existing(
+                    &group.message,
+                    false,
+                    &source_messages,
+                )
+                .map_err(|err| RpcCallError::new(RpcErrorCode::InvalidParams, err.to_string()))?;
+            }
+        }
+    }
+    prepare_validated_restack_plan(plan)
+        .map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string()))
+}
+
 async fn execute_reserved_git_restack(
     state: &Arc<AppState>,
     req: &GitRestackParams,
@@ -4248,21 +4279,6 @@ async fn execute_reserved_git_restack(
     }
 
     scan_restack_request_for_canaries(state, req).map_err(|e| (e, true))?;
-    for group in &req.groups {
-        if group.preserve_original_message == Some(true) {
-            continue;
-        }
-        oap_store::validate_commit_message_trailer(
-            &group.message,
-            state.config.session_trailer_enabled,
-        )
-        .map_err(|err| {
-            (
-                RpcCallError::new(RpcErrorCode::InvalidParams, err.to_string()),
-                true,
-            )
-        })?;
-    }
 
     let workspace_path = lookup_workspace_path(state, &req.workspace_id).map_err(|e| (e, true))?;
 
@@ -4292,16 +4308,19 @@ async fn execute_reserved_git_restack(
             })
             .collect(),
     };
+    let trailer_enabled = state.config.thread_trailer_enabled;
     let path_for_prep = workspace_path.clone();
-    let prepared = tokio::task::spawn_blocking(move || prepare_restack_plan(&path_for_prep, &opts))
-        .await
-        .map_err(|_| {
-            fail_locked(RpcCallError::new(
-                RpcErrorCode::InternalError,
-                "git restack task failed",
-            ))
-        })?
-        .map_err(|err| fail_locked(RpcCallError::new(err.rpc_code(), err.to_string())))?;
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare_restack_with_trailer_policy(&path_for_prep, &opts, trailer_enabled)
+    })
+    .await
+    .map_err(|_| {
+        fail_locked(RpcCallError::new(
+            RpcErrorCode::InternalError,
+            "git restack task failed",
+        ))
+    })?
+    .map_err(fail_locked)?;
 
     persist_pending_restack(state, &req.command_id, &req.workspace_id, &prepared)
         .map_err(|(err, _)| fail_locked(err))?;
@@ -4330,13 +4349,13 @@ async fn execute_reserved_git_restack(
 }
 
 fn handle_session_import(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCallError> {
-    let payload_sha256 = hash_rpc_payload(RpcMethod::SessionImport.as_str(), &params);
-    let req: SessionImportParams = parse_params(params)?;
+    let payload_sha256 = hash_rpc_payload(RpcMethod::ThreadImport.as_str(), &params);
+    let req: ThreadImportParams = parse_params(params)?;
 
     match reserve_durable_command(
         state,
         &req.command_id,
-        RpcMethod::SessionImport,
+        RpcMethod::ThreadImport,
         &payload_sha256,
     )? {
         CommandReservationOutcome::AlreadyCompleted { response_json } => {
@@ -4348,7 +4367,7 @@ fn handle_session_import(state: &Arc<AppState>, params: Value) -> Result<Value, 
         CommandReservationOutcome::AlreadyInFlight { .. } => {
             return Err(RpcCallError::new(
                 RpcErrorCode::Conflict,
-                "session.import command_id is already in flight",
+                "thread.import command_id is already in flight",
             ));
         }
         CommandReservationOutcome::Reserved => {}
@@ -4500,7 +4519,7 @@ fn build_imported_thread_and_events(
     turn_id: &TurnId,
     prepared: PreparedImport,
     now_ms: u64,
-) -> (Thread, Vec<DomainEvent>, SessionImportResult) {
+) -> (Thread, Vec<DomainEvent>, ThreadImportResult) {
     let harness = prepared.format.harness_kind();
     let imported_message_count = u32::try_from(prepared.messages.len()).unwrap_or(u32::MAX);
     let initial_thread = Thread {
@@ -4591,7 +4610,7 @@ fn build_imported_thread_and_events(
         thread: thread.clone(),
     });
 
-    let result = SessionImportResult {
+    let result = ThreadImportResult {
         thread: thread.clone(),
         dedup_id: prepared.dedup_id,
         source_format: harness_format_to_wire(prepared.format),
@@ -4604,7 +4623,7 @@ fn build_imported_thread_and_events(
 }
 
 /// Parses, secret-scrubs, deduplicates, and atomically persists a foreign JSONL session rollout
-/// into `store` (shared between `session.import` RPC and `oap import` CLI).
+/// into `store` (shared between `thread.import` RPC and `oap import` CLI).
 pub fn import_session_into_store(
     store: &mut SqliteEventStore,
     backstop: &SecretBackstop,
@@ -4632,7 +4651,7 @@ pub fn import_session_into_store(
 
     if let Some(existing) = snapshot.threads.get(&thread_id) {
         let imported_message_count = u32::try_from(prepared.messages.len()).unwrap_or(u32::MAX);
-        let result = SessionImportResult {
+        let result = ThreadImportResult {
             thread: existing.clone(),
             dedup_id: prepared.dedup_id,
             source_format: harness_format_to_wire(prepared.format),
@@ -4664,7 +4683,7 @@ pub fn import_session_into_store(
 
     let decision = Decision {
         command_id: req.command_id.clone(),
-        method: RpcMethod::SessionImport.as_str(),
+        method: RpcMethod::ThreadImport.as_str(),
         events,
         effects: Vec::new(),
         receipt: DecisionReceipt::ThreadCreated {
@@ -4831,7 +4850,7 @@ fn load_handoff_thread_and_view(
         })
         .map_err(|err| match err {
             StoreError::SessionNotFound => {
-                RpcCallError::new(RpcErrorCode::NotFound, "session not found")
+                RpcCallError::new(RpcErrorCode::NotFound, "thread not found")
             }
             other => RpcCallError::new(RpcErrorCode::InternalError, other.to_string()),
         })?;
@@ -4842,7 +4861,7 @@ fn handle_session_handoff_draft(
     state: &Arc<AppState>,
     params: Value,
 ) -> Result<Value, RpcCallError> {
-    let req: SessionHandoffDraftParams = parse_params(params)?;
+    let req: ThreadHandoffDraftParams = parse_params(params)?;
     if req.goal.trim().is_empty() {
         return Err(RpcCallError::new(
             RpcErrorCode::InvalidParams,
@@ -4916,7 +4935,7 @@ fn handle_session_handoff_draft(
         .validate()
         .map_err(|err| RpcCallError::new(RpcErrorCode::InvalidParams, err.to_string()))?;
 
-    to_value(&SessionHandoffDraftResult {
+    to_value(&ThreadHandoffDraftResult {
         thread_id: req.thread_id,
         system_instruction: safe_system,
         prompt: safe_prompt,
@@ -4957,7 +4976,7 @@ struct PreparedSessionAttach {
 
 fn prepare_session_attach(
     state: &Arc<AppState>,
-    req: &SessionAttachParams,
+    req: &ThreadAttachParams,
 ) -> Result<PreparedSessionAttach, RpcCallError> {
     let validated_sid = validate_native_session_id(&req.native_session_id, true)?;
     if matches!(req.harness, HarnessKind::Mock | HarnessKind::Native) {
@@ -5065,7 +5084,7 @@ fn commit_attached_thread(
     workspace_id: &WorkspaceId,
     payload_sha256: String,
     prepared: PreparedSessionAttach,
-) -> Result<SessionAttachResult, RpcCallError> {
+) -> Result<ThreadAttachResult, RpcCallError> {
     let thread_id = new_thread_id()?;
     let now_ms = AppState::now_ms();
     let mut store = state
@@ -5119,7 +5138,7 @@ fn commit_attached_thread(
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
     };
-    let wire_res = SessionAttachResult {
+    let wire_res = ThreadAttachResult {
         thread: thread.clone(),
     };
     let Ok(response_json) = serde_json::to_string(&wire_res) else {
@@ -5130,7 +5149,7 @@ fn commit_attached_thread(
     };
     let decision = Decision {
         command_id: command_id.clone(),
-        method: RpcMethod::SessionAttach.as_str(),
+        method: RpcMethod::ThreadAttach.as_str(),
         events: vec![DomainEvent::ThreadCreated {
             thread: thread.clone(),
         }],
@@ -5156,13 +5175,13 @@ fn commit_attached_thread(
 }
 
 fn handle_session_attach(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCallError> {
-    let payload_sha256 = hash_rpc_payload(RpcMethod::SessionAttach.as_str(), &params);
-    let req: SessionAttachParams = parse_params(params)?;
+    let payload_sha256 = hash_rpc_payload(RpcMethod::ThreadAttach.as_str(), &params);
+    let req: ThreadAttachParams = parse_params(params)?;
 
     match reserve_durable_command(
         state,
         &req.command_id,
-        RpcMethod::SessionAttach,
+        RpcMethod::ThreadAttach,
         &payload_sha256,
     )? {
         CommandReservationOutcome::AlreadyCompleted { response_json } => {
@@ -5174,7 +5193,7 @@ fn handle_session_attach(state: &Arc<AppState>, params: Value) -> Result<Value, 
         CommandReservationOutcome::AlreadyInFlight { .. } => {
             return Err(RpcCallError::new(
                 RpcErrorCode::Conflict,
-                "session.attach command_id is already in flight",
+                "thread.attach command_id is already in flight",
             ));
         }
         CommandReservationOutcome::Reserved => {}
@@ -5321,6 +5340,7 @@ fn scrub_git_commit_list(
         let message_redacted = message != c.message;
         let author_name = scrub_string(&c.author_name, &state.secret_backstop, None)?;
         let authored_at_iso = scrub_string(&c.authored_at_iso, &state.secret_backstop, None)?;
+        let trailer_thread_id = oap_store::extract_thread_id_from_commit_message(&message);
         commits.push(GitCommitSummary {
             sha: c.sha,
             short_sha: c.short_sha,
@@ -5329,6 +5349,7 @@ fn scrub_git_commit_list(
             message_redacted,
             author_name,
             authored_at_iso,
+            trailer_thread_id,
         });
     }
 

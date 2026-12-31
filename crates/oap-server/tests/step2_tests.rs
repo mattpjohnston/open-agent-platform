@@ -30,7 +30,7 @@ use oap_protocol::{
     ApprovalResolveParams, ApprovalResolveResult, ClientFrame, DiffGetParams, DiffGetResult,
     GitCommitParams, GitCommitResult, ProjectRegisterParams, ProjectRegisterResult,
     PtyAttachParams, PtyAttachResult, PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult,
-    RpcMethod, ServerFrame, SessionAttachParams, ThreadCreateParams, ThreadCreateResult,
+    RpcMethod, ServerFrame, ThreadAttachParams, ThreadCreateParams, ThreadCreateResult,
     ThreadInterruptParams, ThreadSendParams, ThreadSendResult, WorkspaceCreateParams,
 };
 use oap_server::{OapServer, ServerConfig};
@@ -2185,8 +2185,8 @@ async fn h4_m3_replay_1500_events_and_concurrent_commits_stay_ordered_without_40
             let _ = rpc_call(
                 &mut rpc_ws,
                 &format!("att_ord_{i}"),
-                RpcMethod::SessionAttach,
-                serde_json::to_value(SessionAttachParams {
+                RpcMethod::ThreadAttach,
+                serde_json::to_value(ThreadAttachParams {
                     command_id: CommandId::new(format!("cmd_att_ord_{i}")).unwrap(),
                     workspace_id: attach_ws_id.clone(),
                     harness: HarnessKind::Claude,

@@ -9,8 +9,10 @@ use oap_domain::{
     TurnCompletionStatus, TurnId, WorkspaceId,
 };
 use oap_store::{
-    CommitRequest, EventSink, FindSessionQuery, ReadSessionRequest, SqliteEventStore, StoreError,
-    format_session_trailer, validate_commit_message_trailer,
+    CommitRequest, EventSink, FindSessionQuery, LEGACY_SESSION_TRAILER_KEY, ReadSessionRequest,
+    SqliteEventStore, StoreError, THREAD_TRAILER_KEY, extract_thread_id_from_commit_message,
+    format_thread_trailer, validate_commit_message_trailer,
+    validate_commit_message_trailer_with_existing,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -466,23 +468,100 @@ fn read_session_keeps_edited_records_and_tool_outcomes_after_pruning() -> TestRe
 }
 
 #[test]
-fn session_trailer_opt_out_refuses_manual_insertion() -> TestResult {
+fn thread_trailer_defaults_and_historical_session_trailer_reading() -> TestResult {
     let thread = ThreadId::new("thr_memory")?;
     assert_eq!(
-        format_session_trailer(&thread, true).as_deref(),
-        Some("OAP-Session-ID: thr_memory")
+        format_thread_trailer(&thread, true).as_deref(),
+        Some("OAP-Thread-ID: thr_memory")
     );
-    assert_eq!(format_session_trailer(&thread, false), None);
-    for line in [
-        "OAP-Session-ID: thr_memory",
-        "oap-session-id: thr_memory",
-        " OAP-Session-ID: thr_memory",
+    assert_eq!(format_thread_trailer(&thread, false), None);
+    for (expected_key, line) in [
+        (THREAD_TRAILER_KEY, "OAP-Thread-ID: thr_memory"),
+        (THREAD_TRAILER_KEY, "oap-thread-id: thr_memory"),
+        (THREAD_TRAILER_KEY, " OAP-Thread-ID: thr_memory"),
+        (LEGACY_SESSION_TRAILER_KEY, "OAP-Session-ID: thr_memory"),
+        (LEGACY_SESSION_TRAILER_KEY, "oap-session-id: thr_memory"),
+        (LEGACY_SESSION_TRAILER_KEY, " OAP-Session-ID: thr_memory"),
     ] {
         let message = format!("Subject\r\n\r\n{line}\r\n");
-        assert!(validate_commit_message_trailer(&message, false).is_err());
+        let Err(err) = validate_commit_message_trailer(&message, false) else {
+            return Err(format!("expected disabled error for {line:?}").into());
+        };
+        assert!(matches!(
+            err,
+            StoreError::ThreadTrailerDisabled { key } if key == expected_key
+        ));
+        let rendered = err.to_string();
+        assert!(rendered.contains(expected_key), "{rendered}");
+        assert!(
+            rendered.contains(&format!("remove the {expected_key} line")),
+            "{rendered}"
+        );
+        assert!(rendered.contains("--thread-trailer"), "{rendered}");
         validate_commit_message_trailer(&message, true)?;
     }
+    validate_commit_message_trailer("Discuss OAP-Thread-ID: trailer parsing", false)?;
     validate_commit_message_trailer("Discuss OAP-Session-ID: trailer parsing", false)?;
+
+    let sources = vec![
+        "feat: first\r\n\r\nOAP-Session-ID: thr_a\r\n".to_owned(),
+        "feat: second\n\nOAP-Session-ID: thr_a\nOAP-Thread-ID: thr_b\n".to_owned(),
+    ];
+    validate_commit_message_trailer_with_existing(
+        "feat: reworded\n\n oap-session-id: thr_a \nOAP-Session-ID: thr_a\nOAP-Thread-ID: thr_b\n",
+        false,
+        &sources,
+    )?;
+    for (expected_key, rejected_msg) in [
+        (
+            LEGACY_SESSION_TRAILER_KEY,
+            "feat: altered\n\nOAP-Session-ID: thr_other\n",
+        ),
+        (
+            THREAD_TRAILER_KEY,
+            "feat: converted\n\nOAP-Thread-ID: thr_a\n",
+        ),
+        (
+            THREAD_TRAILER_KEY,
+            "feat: extra\n\nOAP-Session-ID: thr_a\nOAP-Thread-ID: thr_new\n",
+        ),
+    ] {
+        let Err(err) = validate_commit_message_trailer_with_existing(rejected_msg, false, &sources)
+        else {
+            return Err(format!("expected disabled error for {rejected_msg:?}").into());
+        };
+        assert!(matches!(
+            err,
+            StoreError::ThreadTrailerDisabled { key } if key == expected_key
+        ));
+    }
+
+    assert_eq!(
+        extract_thread_id_from_commit_message("feat: x\n\nOAP-Thread-ID: thr_new\n"),
+        Some(ThreadId::new("thr_new")?)
+    );
+    assert_eq!(
+        extract_thread_id_from_commit_message(
+            "feat: legacy\r\n\r\nSigned-off-by: A <a@b>\r\nOAP-Session-ID: thr_old\r\n"
+        ),
+        Some(ThreadId::new("thr_old")?)
+    );
+    assert_eq!(
+        extract_thread_id_from_commit_message(
+            "feat: both\n\nOAP-Session-ID: thr_old\nOAP-Thread-ID: thr_new\n"
+        ),
+        Some(ThreadId::new("thr_new")?)
+    );
+    assert_eq!(
+        extract_thread_id_from_commit_message(
+            "feat: body mention\n\nOAP-Thread-ID: thr_body\n\nSigned-off-by: A <a@b>\n"
+        ),
+        None
+    );
+    assert_eq!(
+        extract_thread_id_from_commit_message("feat: redacted\n\nOAP-Thread-ID: [REDACTED]\n"),
+        None
+    );
     Ok(())
 }
 

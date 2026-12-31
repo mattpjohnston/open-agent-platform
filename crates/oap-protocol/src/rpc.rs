@@ -89,12 +89,12 @@ pub enum RpcMethod {
     /// Mutating: push branch and open a pull request via host SCM credentials.
     #[serde(rename = "git.open_pr")]
     GitOpenPr,
-    /// Read-only: search sessions via FTS5 and structured filters.
-    #[serde(rename = "session.find")]
-    SessionFind,
-    /// Read-only: read full session transcript, turns, and append-only context edits.
-    #[serde(rename = "session.read")]
-    SessionRead,
+    /// Read-only: search threads via FTS5 and structured filters.
+    #[serde(rename = "thread.find")]
+    ThreadFind,
+    /// Read-only: read full thread transcript, turns, and append-only context edits.
+    #[serde(rename = "thread.read")]
+    ThreadRead,
     /// Read-only: inspect discovered guidance, skill index, and `.mcp.json` fail-closed policy.
     #[serde(rename = "guidance.inspect")]
     GuidanceInspect,
@@ -102,17 +102,17 @@ pub enum RpcMethod {
     #[serde(rename = "git.restack")]
     GitRestack,
     /// Mutating: import a foreign CLI JSONL session rollout as a scrubbed thread record.
-    #[serde(rename = "session.import")]
-    SessionImport,
+    #[serde(rename = "thread.import")]
+    ThreadImport,
     /// Mutating: attach an existing external CLI session by native session ID into a thread.
-    #[serde(rename = "session.attach")]
-    SessionAttach,
+    #[serde(rename = "thread.attach")]
+    ThreadAttach,
     /// Read-only: list commits in `base_ref..HEAD` with linearity and cleanliness metadata.
     #[serde(rename = "git.list_commits")]
     GitListCommits,
     /// Read-only: build an editable, secret-scrubbed handoff synthesis draft prompt.
-    #[serde(rename = "session.handoff_draft")]
-    SessionHandoffDraft,
+    #[serde(rename = "thread.handoff_draft")]
+    ThreadHandoffDraft,
     /// Read-only: list built-in CLI and custom ACP harness descriptors with capabilities.
     #[serde(rename = "harness.list")]
     HarnessList,
@@ -151,14 +151,14 @@ impl RpcMethod {
         Self::DiffGet,
         Self::GitCommit,
         Self::GitOpenPr,
-        Self::SessionFind,
-        Self::SessionRead,
+        Self::ThreadFind,
+        Self::ThreadRead,
         Self::GuidanceInspect,
         Self::GitRestack,
-        Self::SessionImport,
-        Self::SessionAttach,
+        Self::ThreadImport,
+        Self::ThreadAttach,
         Self::GitListCommits,
-        Self::SessionHandoffDraft,
+        Self::ThreadHandoffDraft,
         Self::HarnessList,
         Self::WorkspaceTrustStatus,
         Self::WorkspaceGrantTrust,
@@ -183,8 +183,8 @@ impl RpcMethod {
         Self::GitCommit,
         Self::GitOpenPr,
         Self::GitRestack,
-        Self::SessionImport,
-        Self::SessionAttach,
+        Self::ThreadImport,
+        Self::ThreadAttach,
         Self::WorkspaceGrantTrust,
     ];
 
@@ -215,14 +215,14 @@ impl RpcMethod {
             Self::DiffGet => "diff.get",
             Self::GitCommit => "git.commit",
             Self::GitOpenPr => "git.open_pr",
-            Self::SessionFind => "session.find",
-            Self::SessionRead => "session.read",
+            Self::ThreadFind => "thread.find",
+            Self::ThreadRead => "thread.read",
             Self::GuidanceInspect => "guidance.inspect",
             Self::GitRestack => "git.restack",
-            Self::SessionImport => "session.import",
-            Self::SessionAttach => "session.attach",
+            Self::ThreadImport => "thread.import",
+            Self::ThreadAttach => "thread.attach",
             Self::GitListCommits => "git.list_commits",
-            Self::SessionHandoffDraft => "session.handoff_draft",
+            Self::ThreadHandoffDraft => "thread.handoff_draft",
             Self::HarnessList => "harness.list",
             Self::WorkspaceTrustStatus => "workspace.trust_status",
             Self::WorkspaceGrantTrust => "workspace.grant_trust",
@@ -241,11 +241,11 @@ impl RpcMethod {
                 | Self::PtyAttach
                 | Self::PtyList
                 | Self::DiffGet
-                | Self::SessionFind
-                | Self::SessionRead
+                | Self::ThreadFind
+                | Self::ThreadRead
                 | Self::GuidanceInspect
                 | Self::GitListCommits
-                | Self::SessionHandoffDraft
+                | Self::ThreadHandoffDraft
                 | Self::HarnessList
                 | Self::WorkspaceTrustStatus
         )
@@ -1159,9 +1159,9 @@ pub struct GitOpenPrResult {
     pub draft: bool,
 }
 
-/// 25. Params for `session.find` (read-only).
+/// 25. Params for `thread.find` (read-only).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct FindSessionParams {
+pub struct ThreadFindParams {
     /// Literal keywords and optional `project:`, `repo:`, `commit:`, `pr:`, `after:`, `--file` filters.
     #[serde(default)]
     pub query: String,
@@ -1195,9 +1195,9 @@ pub struct FindSessionParams {
     pub limit: Option<u32>,
 }
 
-/// Single secret-scrubbed hit returned by `session.find`.
+/// Single secret-scrubbed hit returned by `thread.find`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct SessionSearchHitItem {
+pub struct ThreadSearchHitItem {
     /// Matching thread identifier.
     pub thread_id: ThreadId,
     /// Owning project identifier.
@@ -1215,16 +1215,16 @@ pub struct SessionSearchHitItem {
     pub latest_at_ms: u64,
 }
 
-/// 25. Result for `session.find`.
+/// 25. Result for `thread.find`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct FindSessionResult {
+pub struct ThreadFindResult {
     /// Secret-scrubbed search hits ordered by BM25 rank and recency.
-    pub hits: Vec<SessionSearchHitItem>,
+    pub hits: Vec<ThreadSearchHitItem>,
 }
 
-/// 26. Params for `session.read` (read-only).
+/// 26. Params for `thread.read` (read-only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct ReadSessionParams {
+pub struct ThreadReadParams {
     /// Target thread identifier.
     pub thread_id: ThreadId,
     /// Optional branch identifier scoping append-only context edits.
@@ -1233,9 +1233,9 @@ pub struct ReadSessionParams {
     pub branch_id: Option<String>,
 }
 
-/// Wire projection of a turn returned by `session.read`.
+/// Wire projection of a turn returned by `thread.read`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct SessionTurnItem {
+pub struct ThreadTurnItem {
     /// Turn identifier.
     pub id: TurnId,
     /// Owning thread identifier.
@@ -1293,9 +1293,9 @@ pub struct SessionTurnItem {
     pub checkpoint_error: Option<String>,
 }
 
-/// Wire projection of an original transcript event returned by `session.read`.
+/// Wire projection of an original transcript event returned by `thread.read`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct SessionRecordItem {
+pub struct ThreadRecordItem {
     /// Monotonic event sequence number.
     #[ts(type = "number")]
     pub seq: u64,
@@ -1307,9 +1307,9 @@ pub struct SessionRecordItem {
     pub superseded_by_edit_id: Option<String>,
 }
 
-/// Wire projection of an append-only context edit returned by `session.read`.
+/// Wire projection of an append-only context edit returned by `thread.read`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct SessionContextEditItem {
+pub struct ThreadContextEditItem {
     /// Unique edit identifier.
     pub edit_id: String,
     /// Owning thread identifier.
@@ -1331,17 +1331,17 @@ pub struct SessionContextEditItem {
     pub created_at_ms: u64,
 }
 
-/// 26. Result for `session.read`.
+/// 26. Result for `thread.read`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct ReadSessionResult {
+pub struct ThreadReadResult {
     /// Read thread identifier.
     pub thread_id: ThreadId,
     /// Ordered secret-scrubbed turns.
-    pub turns: Vec<SessionTurnItem>,
+    pub turns: Vec<ThreadTurnItem>,
     /// Ordered secret-scrubbed transcript records.
-    pub records: Vec<SessionRecordItem>,
+    pub records: Vec<ThreadRecordItem>,
     /// Append-only secret-scrubbed context edits.
-    pub context_edits: Vec<SessionContextEditItem>,
+    pub context_edits: Vec<ThreadContextEditItem>,
 }
 
 /// 27. Params for `guidance.inspect` (read-only).
@@ -1426,7 +1426,7 @@ pub struct GitRestackResult {
     pub new_commits: Vec<String>,
 }
 
-/// Supported foreign CLI JSONL rollout formats for `session.import`.
+/// Supported foreign CLI JSONL rollout formats for `thread.import`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ForeignSessionFormatWire {
@@ -1438,9 +1438,9 @@ pub enum ForeignSessionFormatWire {
     Pi,
 }
 
-/// 29. Params for `session.import` (mutating).
+/// 29. Params for `thread.import` (mutating).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct SessionImportParams {
+pub struct ThreadImportParams {
     /// Durable client idempotency key.
     pub command_id: CommandId,
     /// Workspace that will own the imported thread record.
@@ -1457,9 +1457,9 @@ pub struct SessionImportParams {
     pub title: Option<String>,
 }
 
-/// 29. Result for `session.import`.
+/// 29. Result for `thread.import`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct SessionImportResult {
+pub struct ThreadImportResult {
     /// Persisted (or deduplicated existing) thread projection.
     pub thread: Thread,
     /// Deterministic SHA-256 content-hash deduplication identifier.
@@ -1478,9 +1478,9 @@ pub struct SessionImportResult {
     pub already_imported: bool,
 }
 
-/// 30. Params for `session.handoff_draft` (read-only).
+/// 30. Params for `thread.handoff_draft` (read-only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct SessionHandoffDraftParams {
+pub struct ThreadHandoffDraftParams {
     /// Source thread identifier to draft a handoff from.
     pub thread_id: ThreadId,
     /// Operator's new goal text (verbatim; never truncated).
@@ -1505,9 +1505,9 @@ pub struct SessionHandoffDraftParams {
     pub max_tokens: Option<u32>,
 }
 
-/// 30. Result for `session.handoff_draft`.
+/// 30. Result for `thread.handoff_draft`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct SessionHandoffDraftResult {
+pub struct ThreadHandoffDraftResult {
     /// Source thread identifier.
     pub thread_id: ThreadId,
     /// Fixed system instruction for an optional synthesizer model.
@@ -1605,9 +1605,9 @@ pub struct WorkspaceGrantTrustResult {
     pub granted_at_ms: u64,
 }
 
-/// 34. Params for `session.attach` (mutating).
+/// 34. Params for `thread.attach` (mutating).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct SessionAttachParams {
+pub struct ThreadAttachParams {
     /// Durable client idempotency key.
     pub command_id: CommandId,
     /// Target workspace that will own the attached thread record.
@@ -1630,9 +1630,9 @@ pub struct SessionAttachParams {
     pub title: Option<String>,
 }
 
-/// 34. Result for `session.attach`.
+/// 34. Result for `thread.attach`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct SessionAttachResult {
+pub struct ThreadAttachResult {
     /// Newly created thread projection bound to `native_session_id`.
     pub thread: Thread,
 }
@@ -1669,6 +1669,10 @@ pub struct GitCommitSummary {
     pub author_name: String,
     /// Author timestamp formatted as strict ISO 8601.
     pub authored_at_iso: String,
+    /// Optional thread ID parsed from an `OAP-Thread-ID` or historical `OAP-Session-ID` trailer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub trailer_thread_id: Option<ThreadId>,
 }
 
 /// 35. Result for `git.list_commits`.

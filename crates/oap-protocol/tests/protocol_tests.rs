@@ -12,27 +12,27 @@ use oap_protocol::{
     ApprovalResolveParams, ApprovalResolveResult, ApprovalStatus, ClientFrame, CommandId,
     CommandOutputFrame, CommandOutputStream, ContextEditOp, DeliveryMode, DiffFile, DiffFileStatus,
     DiffGetParams, DiffGetResult, DiffHunkSummary, DiffScope, DomainEvent, EventEnvelope,
-    EventLogId, ExportBundleError, FindSessionParams, ForeignSessionFormatWire, GitCommitParams,
-    GitCommitResult, GitCommitSummary, GitListCommitsParams, GitListCommitsResult, GitOpenPrParams,
-    GitOpenPrResult, GitRestackGroupParam, GitRestackParams, GuidanceInspectParams,
-    HarnessCapabilities, HarnessDescriptor, HarnessKind, HarnessListParams, HarnessListResult,
-    HealthResponse, HealthStatus, InteractionMode, MessageRole, PROTOCOL_TS_FILENAME, Project,
-    ProjectId, ProjectListParams, ProjectListResult, ProjectRegisterParams, ProjectRegisterResult,
+    EventLogId, ExportBundleError, ForeignSessionFormatWire, GitCommitParams, GitCommitResult,
+    GitCommitSummary, GitListCommitsParams, GitListCommitsResult, GitOpenPrParams, GitOpenPrResult,
+    GitRestackGroupParam, GitRestackParams, GuidanceInspectParams, HarnessCapabilities,
+    HarnessDescriptor, HarnessKind, HarnessListParams, HarnessListResult, HealthResponse,
+    HealthStatus, InteractionMode, MessageRole, PROTOCOL_TS_FILENAME, Project, ProjectId,
+    ProjectListParams, ProjectListResult, ProjectRegisterParams, ProjectRegisterResult,
     PtyAttachParams, PtyAttachResult, PtyCloseParams, PtyCloseResult, PtyErrorOp, PtyId,
     PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult, PtyOutputFrame, PtySummary,
-    QueueOp, QueuedTurn, QueuedTurnState, ReadSessionParams, RpcErrorCode, RpcMethod, ServerFrame,
-    SessionAttachParams, SessionAttachResult, SessionHandoffDraftParams, SessionImportParams,
-    SystemHealthParams, SystemHealthResult, Thread, ThreadCreateParams, ThreadCreateResult,
-    ThreadExportFormat, ThreadExportParams, ThreadExportResult, ThreadForkParams, ThreadForkResult,
-    ThreadGetParams, ThreadGetResult, ThreadId, ThreadInterruptParams, ThreadInterruptResult,
-    ThreadListParams, ThreadListResult, ThreadQueueParams, ThreadQueueResult,
-    ThreadRetryCheckpointParams, ThreadRetryCheckpointResult, ThreadRevertParams,
-    ThreadRevertResult, ThreadSection, ThreadSendDisposition, ThreadSendParams, ThreadSendResult,
-    ThreadSetTriageParams, ThreadSetTriageResult, ThreadStatus, ThreadSteerParams,
-    ThreadSteerResult, ToolStatus, TrustMode, TurnCompletionStatus, TurnDeltaChannel,
-    TurnDeltaFrame, TurnId, Workspace, WorkspaceCreateParams, WorkspaceCreateResult,
-    WorkspaceGrantTrustParams, WorkspaceGrantTrustResult, WorkspaceId, WorkspaceKind,
-    WorkspaceTrustStatusParams, WorkspaceTrustStatusResult, export_typescript,
+    QueueOp, QueuedTurn, QueuedTurnState, RpcErrorCode, RpcMethod, ServerFrame, SystemHealthParams,
+    SystemHealthResult, Thread, ThreadAttachParams, ThreadAttachResult, ThreadCreateParams,
+    ThreadCreateResult, ThreadExportFormat, ThreadExportParams, ThreadExportResult,
+    ThreadFindParams, ThreadForkParams, ThreadForkResult, ThreadGetParams, ThreadGetResult,
+    ThreadHandoffDraftParams, ThreadId, ThreadImportParams, ThreadInterruptParams,
+    ThreadInterruptResult, ThreadListParams, ThreadListResult, ThreadQueueParams,
+    ThreadQueueResult, ThreadReadParams, ThreadRetryCheckpointParams, ThreadRetryCheckpointResult,
+    ThreadRevertParams, ThreadRevertResult, ThreadSection, ThreadSendDisposition, ThreadSendParams,
+    ThreadSendResult, ThreadSetTriageParams, ThreadSetTriageResult, ThreadStatus,
+    ThreadSteerParams, ThreadSteerResult, ToolStatus, TrustMode, TurnCompletionStatus,
+    TurnDeltaChannel, TurnDeltaFrame, TurnId, Workspace, WorkspaceCreateParams,
+    WorkspaceCreateResult, WorkspaceGrantTrustParams, WorkspaceGrantTrustResult, WorkspaceId,
+    WorkspaceKind, WorkspaceTrustStatusParams, WorkspaceTrustStatusResult, export_typescript,
     render_typescript_bundle, validate_pty_dimensions,
 };
 use serde_json::{Value, json};
@@ -546,16 +546,29 @@ fn all_24_rpc_methods_and_payloads_round_trip_cleanly() {
     assert!(RpcMethod::ThreadFork.is_mutating());
     assert!(RpcMethod::ThreadRevert.is_mutating());
     assert!(RpcMethod::GitRestack.is_mutating());
-    assert!(RpcMethod::SessionImport.is_mutating());
-    assert!(RpcMethod::SessionAttach.is_mutating());
+    assert!(RpcMethod::ThreadImport.is_mutating());
+    assert!(RpcMethod::ThreadAttach.is_mutating());
     assert!(!RpcMethod::GitListCommits.is_mutating());
     assert!(!RpcMethod::ThreadExport.is_mutating());
     assert!(!RpcMethod::PtyAttach.is_mutating());
     assert!(!RpcMethod::PtyList.is_mutating());
-    assert!(!RpcMethod::SessionFind.is_mutating());
-    assert!(!RpcMethod::SessionRead.is_mutating());
+    assert!(!RpcMethod::ThreadFind.is_mutating());
+    assert!(!RpcMethod::ThreadRead.is_mutating());
     assert!(!RpcMethod::GuidanceInspect.is_mutating());
-    assert!(!RpcMethod::SessionHandoffDraft.is_mutating());
+    assert!(!RpcMethod::ThreadHandoffDraft.is_mutating());
+
+    for retired in [
+        "\"session.find\"",
+        "\"session.read\"",
+        "\"session.import\"",
+        "\"session.attach\"",
+        "\"session.handoff_draft\"",
+    ] {
+        assert!(
+            serde_json::from_str::<RpcMethod>(retired).is_err(),
+            "retired method {retired} must be rejected"
+        );
+    }
 
     for method in RpcMethod::ALL {
         let val = serde_json::to_value(method).unwrap();
@@ -1249,27 +1262,42 @@ fn typescript_bundle_uses_number_not_bigint_and_detects_drift() {
         "export type PtyAttachResult =",
         "export type PtyListParams =",
         "export type PtyListResult =",
-        "\"session.find\"",
-        "\"session.read\"",
+        "\"thread.find\"",
+        "\"thread.read\"",
         "\"guidance.inspect\"",
         "\"git.restack\"",
-        "\"session.import\"",
-        "\"session.handoff_draft\"",
-        "export type FindSessionParams =",
-        "export type FindSessionResult =",
-        "export type ReadSessionParams =",
-        "export type ReadSessionResult =",
+        "\"thread.import\"",
+        "\"thread.attach\"",
+        "\"thread.handoff_draft\"",
+        "export type ThreadFindParams =",
+        "export type ThreadFindResult =",
+        "export type ThreadReadParams =",
+        "export type ThreadReadResult =",
         "export type GuidanceInspectParams =",
         "export type GuidanceInspectResult =",
         "export type GitRestackParams =",
         "export type GitRestackResult =",
         "export type ForeignSessionFormatWire =",
-        "export type SessionImportParams =",
-        "export type SessionImportResult =",
-        "export type SessionHandoffDraftParams =",
-        "export type SessionHandoffDraftResult =",
+        "export type ThreadImportParams =",
+        "export type ThreadImportResult =",
+        "export type ThreadAttachParams =",
+        "export type ThreadAttachResult =",
+        "export type ThreadHandoffDraftParams =",
+        "export type ThreadHandoffDraftResult =",
     ] {
         assert!(ts.contains(symbol), "missing expected TS symbol: {symbol}");
+    }
+    for retired in [
+        "\"session.find\"",
+        "\"session.read\"",
+        "\"session.import\"",
+        "\"session.attach\"",
+        "\"session.handoff_draft\"",
+    ] {
+        assert!(
+            !ts.contains(retired),
+            "generated protocol.ts must not contain retired method {retired}"
+        );
     }
     assert!(
         ts.lines().all(|line| !line.ends_with([' ', '\t'])),
@@ -1313,14 +1341,14 @@ fn phase2_rpc_payloads_round_trip_cleanly() {
         .is_err()
     );
     assert!(
-        serde_json::from_value::<SessionImportParams>(json!({
+        serde_json::from_value::<ThreadImportParams>(json!({
             "workspace_id": "ws_1",
             "raw_jsonl": "{}"
         }))
         .is_err()
     );
 
-    let find = FindSessionParams {
+    let find = ThreadFindParams {
         query: "oauth".to_owned(),
         project: Some("proj_1".to_owned()),
         repo: None,
@@ -1331,16 +1359,16 @@ fn phase2_rpc_payloads_round_trip_cleanly() {
         limit: Some(10),
     };
     assert_eq!(
-        serde_json::from_value::<FindSessionParams>(serde_json::to_value(&find).unwrap()).unwrap(),
+        serde_json::from_value::<ThreadFindParams>(serde_json::to_value(&find).unwrap()).unwrap(),
         find
     );
 
-    let read = ReadSessionParams {
+    let read = ThreadReadParams {
         thread_id: thr_id.clone(),
         branch_id: Some("main".to_owned()),
     };
     assert_eq!(
-        serde_json::from_value::<ReadSessionParams>(serde_json::to_value(&read).unwrap()).unwrap(),
+        serde_json::from_value::<ThreadReadParams>(serde_json::to_value(&read).unwrap()).unwrap(),
         read
     );
 
@@ -1373,7 +1401,7 @@ fn phase2_rpc_payloads_round_trip_cleanly() {
         restack
     );
 
-    let import = SessionImportParams {
+    let import = ThreadImportParams {
         command_id: cmd_id,
         workspace_id: ws_id,
         format: Some(ForeignSessionFormatWire::Claude),
@@ -1381,12 +1409,12 @@ fn phase2_rpc_payloads_round_trip_cleanly() {
         title: Some("Imported".to_owned()),
     };
     assert_eq!(
-        serde_json::from_value::<SessionImportParams>(serde_json::to_value(&import).unwrap())
+        serde_json::from_value::<ThreadImportParams>(serde_json::to_value(&import).unwrap())
             .unwrap(),
         import
     );
 
-    let draft = SessionHandoffDraftParams {
+    let draft = ThreadHandoffDraftParams {
         thread_id: thr_id,
         goal: "Ship Phase 2".to_owned(),
         target_harness: HarnessKind::Codex,
@@ -1396,21 +1424,21 @@ fn phase2_rpc_payloads_round_trip_cleanly() {
         max_tokens: Some(8_000),
     };
     assert_eq!(
-        serde_json::from_value::<SessionHandoffDraftParams>(serde_json::to_value(&draft).unwrap())
+        serde_json::from_value::<ThreadHandoffDraftParams>(serde_json::to_value(&draft).unwrap())
             .unwrap(),
         draft
     );
 
-    // Wave 4 RPCs: session.attach (mutating) and git.list_commits (read-only).
+    // Wave 4 RPCs: thread.attach (mutating) and git.list_commits (read-only).
     assert!(
-        serde_json::from_value::<SessionAttachParams>(json!({
+        serde_json::from_value::<ThreadAttachParams>(json!({
             "workspace_id": "ws_1",
             "harness": "claude",
             "native_session_id": "sess_123"
         }))
         .is_err()
     );
-    let attach = SessionAttachParams {
+    let attach = ThreadAttachParams {
         command_id: CommandId::new("cmd_attach_1").unwrap(),
         workspace_id: WorkspaceId::new("ws_1").unwrap(),
         harness: HarnessKind::Claude,
@@ -1420,15 +1448,15 @@ fn phase2_rpc_payloads_round_trip_cleanly() {
         title: Some("Attached".to_owned()),
     };
     assert_eq!(
-        serde_json::from_value::<SessionAttachParams>(serde_json::to_value(&attach).unwrap())
+        serde_json::from_value::<ThreadAttachParams>(serde_json::to_value(&attach).unwrap())
             .unwrap(),
         attach
     );
-    let attach_res = SessionAttachResult {
+    let attach_res = ThreadAttachResult {
         thread: sample_thread(),
     };
     assert_eq!(
-        serde_json::from_value::<SessionAttachResult>(serde_json::to_value(&attach_res).unwrap())
+        serde_json::from_value::<ThreadAttachResult>(serde_json::to_value(&attach_res).unwrap())
             .unwrap(),
         attach_res
     );
@@ -1451,15 +1479,28 @@ fn phase2_rpc_payloads_round_trip_cleanly() {
         branch: Some("feat/wave4".to_owned()),
         linear: true,
         clean: true,
-        commits: vec![GitCommitSummary {
-            sha: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),
-            short_sha: "fedcba9".to_owned(),
-            subject: "feat: wire wave 4".to_owned(),
-            message: "feat: wire wave 4\n\nBody line.\n".to_owned(),
-            message_redacted: false,
-            author_name: "Alice".to_owned(),
-            authored_at_iso: "2026-12-29T14:00:00Z".to_owned(),
-        }],
+        commits: vec![
+            GitCommitSummary {
+                sha: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),
+                short_sha: "fedcba9".to_owned(),
+                subject: "feat: wire wave 4".to_owned(),
+                message: "feat: wire wave 4\n\nBody line.\n".to_owned(),
+                message_redacted: false,
+                author_name: "Alice".to_owned(),
+                authored_at_iso: "2026-12-29T14:00:00Z".to_owned(),
+                trailer_thread_id: None,
+            },
+            GitCommitSummary {
+                sha: "1111111111111111111111111111111111111111".to_owned(),
+                short_sha: "1111111".to_owned(),
+                subject: "feat: legacy trailer".to_owned(),
+                message: "feat: legacy trailer\n\nOAP-Session-ID: thr_1\n".to_owned(),
+                message_redacted: false,
+                author_name: "Bob".to_owned(),
+                authored_at_iso: "2026-12-29T15:00:00Z".to_owned(),
+                trailer_thread_id: Some(ThreadId::new("thr_1").unwrap()),
+            },
+        ],
     };
     assert_eq!(
         serde_json::from_value::<GitListCommitsResult>(serde_json::to_value(&list_res).unwrap())

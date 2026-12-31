@@ -1,4 +1,4 @@
-import type { GitCommitSummary, SessionRecordItem } from "../generated/protocol";
+import type { GitCommitSummary, ThreadRecordItem } from "../generated/protocol";
 
 export const MAX_SESSION_IMPORT_BYTES = 512 * 1024;
 // Leave headroom below the 1 MiB WebSocket frame limit after JSON string escaping.
@@ -181,7 +181,7 @@ export interface FormattedSessionRecordSummary {
 }
 
 export function formatSessionRecordSummary(
-  record: SessionRecordItem,
+  record: ThreadRecordItem,
 ): FormattedSessionRecordSummary {
   const ev = record.event;
   switch (ev.kind) {

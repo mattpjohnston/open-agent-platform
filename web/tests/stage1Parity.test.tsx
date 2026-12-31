@@ -14,7 +14,7 @@ import { ThreadComposer } from "../src/components/ThreadComposer";
 import { TrustConfigModal } from "../src/components/TrustConfigModal";
 import type {
   HarnessDescriptor,
-  SessionHandoffDraftResult,
+  ThreadHandoffDraftResult,
   Thread,
 } from "../src/generated/protocol";
 import { OapConnection, type WebSocketLike } from "../src/runtime/connection";
@@ -151,7 +151,7 @@ describe("Stage 1 parity components & runtime modules", () => {
 
   it("generates and edits HandoffModal draft before launching a cross-provider thread", async () => {
     const launched: unknown[] = [];
-    const draftResult: SessionHandoffDraftResult = {
+    const draftResult: ThreadHandoffDraftResult = {
       thread_id: "thr_1",
       system_instruction: "Summarize concisely",
       prompt: "Continue auth refactor with cookie exchange.",
@@ -182,7 +182,7 @@ describe("Stage 1 parity components & runtime modules", () => {
     ));
     flush();
 
-    fireEvent.input(screen.getByLabelText("Goal for the next session"), {
+    fireEvent.input(screen.getByLabelText("Goal for the next thread"), {
       target: { value: "Finish cookie auth tests" },
     });
     flush();
@@ -206,7 +206,7 @@ describe("Stage 1 parity components & runtime modules", () => {
   it("shows HandoffModal error inline on uncertain launch failure and closes cleanly on retry", async () => {
     let attempts = 0;
     let closed = 0;
-    const draftResult: SessionHandoffDraftResult = {
+    const draftResult: ThreadHandoffDraftResult = {
       thread_id: "thr_1",
       system_instruction: "Summarize concisely",
       prompt: "Continue auth refactor with cookie exchange.",
@@ -244,7 +244,7 @@ describe("Stage 1 parity components & runtime modules", () => {
     ));
     flush();
 
-    fireEvent.input(screen.getByLabelText("Goal for the next session"), {
+    fireEvent.input(screen.getByLabelText("Goal for the next thread"), {
       target: { value: "Verify retry safety" },
     });
     flush();

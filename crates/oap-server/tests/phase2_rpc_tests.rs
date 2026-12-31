@@ -19,13 +19,13 @@ use oap_domain::{
 };
 use oap_harness::{MAX_HANDOFF_DRAFT_BYTES, MockHarnessConfig};
 use oap_protocol::{
-    ClientFrame, FindSessionParams, FindSessionResult, ForeignSessionFormatWire,
-    GitListCommitsParams, GitListCommitsResult, GitRestackGroupParam, GitRestackParams,
-    GitRestackResult, GuidanceInspectParams, GuidanceInspectResult, ProjectRegisterParams,
-    ProjectRegisterResult, PtyCloseParams, PtyOpenParams, PtyOpenResult, ReadSessionParams,
-    ReadSessionResult, RpcMethod, ServerFrame, SessionAttachParams, SessionAttachResult,
-    SessionHandoffDraftParams, SessionHandoffDraftResult, SessionImportParams, SessionImportResult,
-    ThreadCreateParams, ThreadCreateResult, ThreadRevertParams, ThreadSendParams, ThreadSendResult,
+    ClientFrame, ForeignSessionFormatWire, GitListCommitsParams, GitListCommitsResult,
+    GitRestackGroupParam, GitRestackParams, GitRestackResult, GuidanceInspectParams,
+    GuidanceInspectResult, ProjectRegisterParams, ProjectRegisterResult, PtyCloseParams,
+    PtyOpenParams, PtyOpenResult, RpcMethod, ServerFrame, ThreadAttachParams, ThreadAttachResult,
+    ThreadCreateParams, ThreadCreateResult, ThreadFindParams, ThreadFindResult,
+    ThreadHandoffDraftParams, ThreadHandoffDraftResult, ThreadImportParams, ThreadImportResult,
+    ThreadReadParams, ThreadReadResult, ThreadRevertParams, ThreadSendParams, ThreadSendResult,
     WorkspaceGrantTrustParams, WorkspaceTrustStatusParams, WorkspaceTrustStatusResult,
 };
 use oap_server::state::hash_rpc_payload;
@@ -310,15 +310,15 @@ async fn session_find_and_read_scrub_secrets_and_block_canaries() {
     wait_for_checkpoint(&mut ws, thr.turn_id.as_ref().unwrap()).await;
 
     // session.find returns scrubbed snippet and title.
-    let found: FindSessionResult = serde_json::from_value(
+    let found: ThreadFindResult = serde_json::from_value(
         rpc_call(
             &mut ws,
             "sf1",
-            RpcMethod::SessionFind,
-            serde_json::to_value(FindSessionParams {
+            RpcMethod::ThreadFind,
+            serde_json::to_value(ThreadFindParams {
                 query: "quuxneedle".to_owned(),
                 project: Some(proj.project.id.as_str().to_owned()),
-                ..FindSessionParams::default()
+                ..ThreadFindParams::default()
             })
             .unwrap(),
         )
@@ -332,12 +332,12 @@ async fn session_find_and_read_scrub_secrets_and_block_canaries() {
     assert!(found.hits[0].snippet.contains("[REDACTED]"));
 
     // session.read returns scrubbed turns and records.
-    let read: ReadSessionResult = serde_json::from_value(
+    let read: ThreadReadResult = serde_json::from_value(
         rpc_call(
             &mut ws,
             "sr1",
-            RpcMethod::SessionRead,
-            serde_json::to_value(ReadSessionParams {
+            RpcMethod::ThreadRead,
+            serde_json::to_value(ThreadReadParams {
                 thread_id: thr.thread.id.clone(),
                 branch_id: None,
             })
@@ -361,7 +361,7 @@ async fn session_find_and_read_scrub_secrets_and_block_canaries() {
     let (missing_code, _) = rpc_call(
         &mut ws,
         "sr_missing",
-        RpcMethod::SessionRead,
+        RpcMethod::ThreadRead,
         serde_json::json!({ "thread_id": "thr_does_not_exist" }),
     )
     .await
@@ -384,7 +384,7 @@ async fn session_find_and_read_scrub_secrets_and_block_canaries() {
     let (find_block, _) = rpc_call(
         &mut ws,
         "sf_canary",
-        RpcMethod::SessionFind,
+        RpcMethod::ThreadFind,
         serde_json::json!({ "query": "canaryneedle" }),
     )
     .await
@@ -394,7 +394,7 @@ async fn session_find_and_read_scrub_secrets_and_block_canaries() {
     let (read_block, _) = rpc_call(
         &mut ws,
         "sr_canary",
-        RpcMethod::SessionRead,
+        RpcMethod::ThreadRead,
         serde_json::json!({ "thread_id": thr.thread.id }),
     )
     .await
@@ -730,7 +730,7 @@ async fn session_import_and_handoff_draft_over_ws() {
     let rollout = claude_rollout_with_secret();
 
     // Auto-detect Claude rollout, scrub secrets, and index touched files.
-    let imp_params = serde_json::to_value(SessionImportParams {
+    let imp_params = serde_json::to_value(ThreadImportParams {
         command_id: CommandId::new("cmd_p2_si_1").unwrap(),
         workspace_id: proj.default_workspace.id.clone(),
         format: None,
@@ -738,8 +738,8 @@ async fn session_import_and_handoff_draft_over_ws() {
         title: None,
     })
     .unwrap();
-    let imported: SessionImportResult = serde_json::from_value(
-        rpc_call(&mut ws, "si1", RpcMethod::SessionImport, imp_params.clone())
+    let imported: ThreadImportResult = serde_json::from_value(
+        rpc_call(&mut ws, "si1", RpcMethod::ThreadImport, imp_params.clone())
             .await
             .unwrap(),
     )
@@ -751,8 +751,8 @@ async fn session_import_and_handoff_draft_over_ws() {
     assert!(!imported.thread.title.contains(FAKE_GH_SECRET));
 
     // Exact CommandId replay returns stored result.
-    let replay: SessionImportResult = serde_json::from_value(
-        rpc_call(&mut ws, "si1_re", RpcMethod::SessionImport, imp_params)
+    let replay: ThreadImportResult = serde_json::from_value(
+        rpc_call(&mut ws, "si1_re", RpcMethod::ThreadImport, imp_params)
             .await
             .unwrap(),
     )
@@ -763,8 +763,8 @@ async fn session_import_and_handoff_draft_over_ws() {
     let (conflict_code, _) = rpc_call(
         &mut ws,
         "si1_bad",
-        RpcMethod::SessionImport,
-        serde_json::to_value(SessionImportParams {
+        RpcMethod::ThreadImport,
+        serde_json::to_value(ThreadImportParams {
             command_id: CommandId::new("cmd_p2_si_1").unwrap(),
             workspace_id: proj.default_workspace.id.clone(),
             format: Some(ForeignSessionFormatWire::Claude),
@@ -778,12 +778,12 @@ async fn session_import_and_handoff_draft_over_ws() {
     assert_eq!(conflict_code, RpcErrorCode::Conflict);
 
     // New CommandId with identical rollout deduplicates onto the existing thread.
-    let dedup: SessionImportResult = serde_json::from_value(
+    let dedup: ThreadImportResult = serde_json::from_value(
         rpc_call(
             &mut ws,
             "si_dedup",
-            RpcMethod::SessionImport,
-            serde_json::to_value(SessionImportParams {
+            RpcMethod::ThreadImport,
+            serde_json::to_value(ThreadImportParams {
                 command_id: CommandId::new("cmd_p2_si_2").unwrap(),
                 workspace_id: proj.default_workspace.id.clone(),
                 format: None,
@@ -804,8 +804,8 @@ async fn session_import_and_handoff_draft_over_ws() {
     let (size_code, _) = rpc_call(
         &mut ws,
         "si_big",
-        RpcMethod::SessionImport,
-        serde_json::to_value(SessionImportParams {
+        RpcMethod::ThreadImport,
+        serde_json::to_value(ThreadImportParams {
             command_id: CommandId::new("cmd_p2_si_big").unwrap(),
             workspace_id: proj.default_workspace.id.clone(),
             format: Some(ForeignSessionFormatWire::Claude),
@@ -822,8 +822,8 @@ async fn session_import_and_handoff_draft_over_ws() {
     let (can_code, _) = rpc_call(
         &mut ws,
         "si_can",
-        RpcMethod::SessionImport,
-        serde_json::to_value(SessionImportParams {
+        RpcMethod::ThreadImport,
+        serde_json::to_value(ThreadImportParams {
             command_id: CommandId::new("cmd_p2_si_can").unwrap(),
             workspace_id: proj.default_workspace.id,
             format: Some(ForeignSessionFormatWire::Claude),
@@ -840,15 +840,15 @@ async fn session_import_and_handoff_draft_over_ws() {
     assert_eq!(can_code, RpcErrorCode::Forbidden);
 
     // Imported thread is searchable via both keyword and touched file filter.
-    let found: FindSessionResult = serde_json::from_value(
+    let found: ThreadFindResult = serde_json::from_value(
         rpc_call(
             &mut ws,
             "si_find",
-            RpcMethod::SessionFind,
-            serde_json::to_value(FindSessionParams {
+            RpcMethod::ThreadFind,
+            serde_json::to_value(ThreadFindParams {
                 query: "quuximport".to_owned(),
                 file: Some("src/auth.rs".to_owned()),
-                ..FindSessionParams::default()
+                ..ThreadFindParams::default()
             })
             .unwrap(),
         )
@@ -873,12 +873,12 @@ async fn session_import_and_handoff_draft_over_ws() {
         .unwrap();
 
     // session.handoff_draft preserves goal verbatim, applies context edit, and scrubs secrets.
-    let draft: SessionHandoffDraftResult = serde_json::from_value(
+    let draft: ThreadHandoffDraftResult = serde_json::from_value(
         rpc_call(
             &mut ws,
             "hd1",
-            RpcMethod::SessionHandoffDraft,
-            serde_json::to_value(SessionHandoffDraftParams {
+            RpcMethod::ThreadHandoffDraft,
+            serde_json::to_value(ThreadHandoffDraftParams {
                 thread_id: imported.thread.id.clone(),
                 goal: "Finish OAuth verification tests".to_owned(),
                 target_harness: HarnessKind::Codex,
@@ -905,8 +905,8 @@ async fn session_import_and_handoff_draft_over_ws() {
     let (bad_path_code, _) = rpc_call(
         &mut ws,
         "hd_badpath",
-        RpcMethod::SessionHandoffDraft,
-        serde_json::to_value(SessionHandoffDraftParams {
+        RpcMethod::ThreadHandoffDraft,
+        serde_json::to_value(ThreadHandoffDraftParams {
             thread_id: imported.thread.id.clone(),
             goal: "Test".to_owned(),
             target_harness: HarnessKind::Codex,
@@ -925,8 +925,8 @@ async fn session_import_and_handoff_draft_over_ws() {
     let (hd_can_code, _) = rpc_call(
         &mut ws,
         "hd_can",
-        RpcMethod::SessionHandoffDraft,
-        serde_json::to_value(SessionHandoffDraftParams {
+        RpcMethod::ThreadHandoffDraft,
+        serde_json::to_value(ThreadHandoffDraftParams {
             thread_id: imported.thread.id,
             goal: format!("Leak {FAKE_CANARY}"),
             target_harness: HarnessKind::Codex,
@@ -965,11 +965,11 @@ async fn opus_b1_session_find_and_import_title_redact_full_text_before_windowing
     .await;
     wait_for_checkpoint(&mut ws, t_rsa.turn_id.as_ref().unwrap()).await;
 
-    let rsa_hits: FindSessionResult = serde_json::from_value(
+    let rsa_hits: ThreadFindResult = serde_json::from_value(
         rpc_call(
             &mut ws,
             "b1_rsa",
-            RpcMethod::SessionFind,
+            RpcMethod::ThreadFind,
             serde_json::json!({ "query": "staging" }),
         )
         .await
@@ -990,11 +990,11 @@ async fn opus_b1_session_find_and_import_title_redact_full_text_before_windowing
     .await;
     wait_for_checkpoint(&mut ws, t_bearer.turn_id.as_ref().unwrap()).await;
 
-    let bearer_hits: FindSessionResult = serde_json::from_value(
+    let bearer_hits: ThreadFindResult = serde_json::from_value(
         rpc_call(
             &mut ws,
             "b1_bearer",
-            RpcMethod::SessionFind,
+            RpcMethod::ThreadFind,
             serde_json::json!({ "query": "bearer" }),
         )
         .await
@@ -1013,11 +1013,11 @@ async fn opus_b1_session_find_and_import_title_redact_full_text_before_windowing
     .await;
     wait_for_checkpoint(&mut ws, t_ghp.turn_id.as_ref().unwrap()).await;
 
-    let ghp_hits: FindSessionResult = serde_json::from_value(
+    let ghp_hits: ThreadFindResult = serde_json::from_value(
         rpc_call(
             &mut ws,
             "b1_ghp",
-            RpcMethod::SessionFind,
+            RpcMethod::ThreadFind,
             serde_json::json!({ "query": "ghp" }),
         )
         .await
@@ -1052,7 +1052,7 @@ async fn opus_b1_session_find_and_import_title_redact_full_text_before_windowing
     let (can_code, _) = rpc_call(
         &mut ws,
         "b1_can",
-        RpcMethod::SessionFind,
+        RpcMethod::ThreadFind,
         serde_json::json!({ "query": "oap" }),
     )
     .await
@@ -1068,12 +1068,12 @@ async fn opus_b1_session_find_and_import_title_redact_full_text_before_windowing
             "message": { "role": "user", "content": format!("{prefix} {fake_ghp}") }
         })
     );
-    let imported: SessionImportResult = serde_json::from_value(
+    let imported: ThreadImportResult = serde_json::from_value(
         rpc_call(
             &mut ws,
             "b1_imp",
-            RpcMethod::SessionImport,
-            serde_json::to_value(SessionImportParams {
+            RpcMethod::ThreadImport,
+            serde_json::to_value(ThreadImportParams {
                 command_id: CommandId::new("cmd_b1_imp").unwrap(),
                 workspace_id: proj.default_workspace.id,
                 format: Some(ForeignSessionFormatWire::Claude),
@@ -1280,8 +1280,8 @@ async fn c2_atomic_touched_files_and_c3_import_emits_thread_updated() {
         &mut ws,
         &ClientFrame::Rpc {
             id: "c3_imp".to_owned(),
-            method: RpcMethod::SessionImport,
-            params: serde_json::to_value(SessionImportParams {
+            method: RpcMethod::ThreadImport,
+            params: serde_json::to_value(ThreadImportParams {
                 command_id: CommandId::new("cmd_c3_imp").unwrap(),
                 workspace_id: proj.default_workspace.id.clone(),
                 format: Some(ForeignSessionFormatWire::Claude),
@@ -1293,7 +1293,7 @@ async fn c2_atomic_touched_files_and_c3_import_emits_thread_updated() {
     )
     .await;
     let mut seen_events = Vec::new();
-    let import_res: SessionImportResult = loop {
+    let import_res: ThreadImportResult = loop {
         match recv_frame(&mut ws).await {
             ServerFrame::Event(env) => seen_events.push(env.event),
             ServerFrame::RpcResult { id, result } if id == "c3_imp" => {
@@ -1412,7 +1412,7 @@ async fn c2_atomic_touched_files_and_c3_import_emits_thread_updated() {
     thread.recompute_section(false);
     let decision = Decision {
         command_id: CommandId::new("cmd_c2_fail").unwrap(),
-        method: RpcMethod::SessionImport.as_str(),
+        method: RpcMethod::ThreadImport.as_str(),
         events: vec![
             DomainEvent::ThreadCreated {
                 thread: thread.clone(),
@@ -1486,12 +1486,12 @@ async fn c4_and_c7_handoff_preserves_opening_prompt_and_enforces_goal_limit() {
         })
         .unwrap();
 
-    let draft: SessionHandoffDraftResult = serde_json::from_value(
+    let draft: ThreadHandoffDraftResult = serde_json::from_value(
         rpc_call(
             &mut ws,
             "c4_hd",
-            RpcMethod::SessionHandoffDraft,
-            serde_json::to_value(SessionHandoffDraftParams {
+            RpcMethod::ThreadHandoffDraft,
+            serde_json::to_value(ThreadHandoffDraftParams {
                 thread_id: thr.thread.id.clone(),
                 goal: "Wrap up PR".to_owned(),
                 target_harness: HarnessKind::Codex,
@@ -1520,8 +1520,8 @@ async fn c4_and_c7_handoff_preserves_opening_prompt_and_enforces_goal_limit() {
     let (oversized_code, _) = rpc_call(
         &mut ws,
         "c7_hd",
-        RpcMethod::SessionHandoffDraft,
-        serde_json::to_value(SessionHandoffDraftParams {
+        RpcMethod::ThreadHandoffDraft,
+        serde_json::to_value(ThreadHandoffDraftParams {
             thread_id: thr.thread.id,
             goal: "g".repeat(MAX_HANDOFF_DRAFT_BYTES + 1),
             target_harness: HarnessKind::Codex,
@@ -1657,11 +1657,11 @@ async fn astra_r2_fts5_snippet_matches_whole_tokens_and_unicode_folding() {
     .await;
     wait_for_checkpoint(&mut ws, t_cat.turn_id.as_ref().unwrap()).await;
 
-    let cat_hits: FindSessionResult = serde_json::from_value(
+    let cat_hits: ThreadFindResult = serde_json::from_value(
         rpc_call(
             &mut ws,
             "r2_cat",
-            RpcMethod::SessionFind,
+            RpcMethod::ThreadFind,
             serde_json::json!({ "query": "cat" }),
         )
         .await
@@ -1689,11 +1689,11 @@ async fn astra_r2_fts5_snippet_matches_whole_tokens_and_unicode_folding() {
     .await;
     wait_for_checkpoint(&mut ws, t_cafe.turn_id.as_ref().unwrap()).await;
 
-    let cafe_hits: FindSessionResult = serde_json::from_value(
+    let cafe_hits: ThreadFindResult = serde_json::from_value(
         rpc_call(
             &mut ws,
             "r2_cafe",
-            RpcMethod::SessionFind,
+            RpcMethod::ThreadFind,
             serde_json::json!({ "query": "cafe" }),
         )
         .await
@@ -1720,7 +1720,7 @@ async fn session_attach_validates_idempotency_persistence_and_canaries() {
     let proj = register_project(&mut ws, "cmd_att_proj", repo.path()).await;
 
     // Happy path: attach external Claude CLI session ID.
-    let attach_params = serde_json::to_value(SessionAttachParams {
+    let attach_params = serde_json::to_value(ThreadAttachParams {
         command_id: CommandId::new("cmd_att_1").unwrap(),
         workspace_id: proj.default_workspace.id.clone(),
         harness: HarnessKind::Claude,
@@ -1730,11 +1730,11 @@ async fn session_attach_validates_idempotency_persistence_and_canaries() {
         title: Some(format!("Resume me {FAKE_GH_SECRET}")),
     })
     .unwrap();
-    let attached: SessionAttachResult = serde_json::from_value(
+    let attached: ThreadAttachResult = serde_json::from_value(
         rpc_call(
             &mut ws,
             "att1",
-            RpcMethod::SessionAttach,
+            RpcMethod::ThreadAttach,
             attach_params.clone(),
         )
         .await
@@ -1751,8 +1751,8 @@ async fn session_attach_validates_idempotency_persistence_and_canaries() {
     assert!(attached.thread.title.contains("[REDACTED]"));
 
     // Idempotent replay returns identical result.
-    let replay: SessionAttachResult = serde_json::from_value(
-        rpc_call(&mut ws, "att1_re", RpcMethod::SessionAttach, attach_params)
+    let replay: ThreadAttachResult = serde_json::from_value(
+        rpc_call(&mut ws, "att1_re", RpcMethod::ThreadAttach, attach_params)
             .await
             .unwrap(),
     )
@@ -1763,8 +1763,8 @@ async fn session_attach_validates_idempotency_persistence_and_canaries() {
     let (conflict_code, _) = rpc_call(
         &mut ws,
         "att1_bad",
-        RpcMethod::SessionAttach,
-        serde_json::to_value(SessionAttachParams {
+        RpcMethod::ThreadAttach,
+        serde_json::to_value(ThreadAttachParams {
             command_id: CommandId::new("cmd_att_1").unwrap(),
             workspace_id: proj.default_workspace.id.clone(),
             harness: HarnessKind::Codex,
@@ -1789,8 +1789,8 @@ async fn session_attach_validates_idempotency_persistence_and_canaries() {
         let (code, _) = rpc_call(
             &mut ws,
             req_id,
-            RpcMethod::SessionAttach,
-            serde_json::to_value(SessionAttachParams {
+            RpcMethod::ThreadAttach,
+            serde_json::to_value(ThreadAttachParams {
                 command_id: CommandId::new(format!("cmd_{req_id}")).unwrap(),
                 workspace_id: proj.default_workspace.id.clone(),
                 harness,
@@ -1811,8 +1811,8 @@ async fn session_attach_validates_idempotency_persistence_and_canaries() {
     let (canary_code, _) = rpc_call(
         &mut ws,
         "att_canary",
-        RpcMethod::SessionAttach,
-        serde_json::to_value(SessionAttachParams {
+        RpcMethod::ThreadAttach,
+        serde_json::to_value(ThreadAttachParams {
             command_id: CommandId::new("cmd_att_can").unwrap(),
             workspace_id: proj.default_workspace.id.clone(),
             harness: HarnessKind::Claude,
@@ -1977,8 +1977,8 @@ async fn session_attach_blocks_secrets_and_requires_acp_harness_id() {
     let (sec_code, _) = rpc_call(
         &mut ws,
         "sa_sec",
-        RpcMethod::SessionAttach,
-        serde_json::to_value(SessionAttachParams {
+        RpcMethod::ThreadAttach,
+        serde_json::to_value(ThreadAttachParams {
             command_id: CommandId::new("cmd_sa_sec").unwrap(),
             workspace_id: proj.default_workspace.id.clone(),
             harness: HarnessKind::Claude,
@@ -1997,8 +1997,8 @@ async fn session_attach_blocks_secrets_and_requires_acp_harness_id() {
     let (acp_code, _) = rpc_call(
         &mut ws,
         "sa_acp",
-        RpcMethod::SessionAttach,
-        serde_json::to_value(SessionAttachParams {
+        RpcMethod::ThreadAttach,
+        serde_json::to_value(ThreadAttachParams {
             command_id: CommandId::new("cmd_sa_acp").unwrap(),
             workspace_id: proj.default_workspace.id,
             harness: HarnessKind::Acp,
@@ -2281,12 +2281,12 @@ done
     .expect("legacy ordinary ACP thread should recover via session/new");
 
     // 2. Explicitly attached ACP thread MUST fail closed and retain its attached native_session_id.
-    let attached: SessionAttachResult = serde_json::from_value(
+    let attached: ThreadAttachResult = serde_json::from_value(
         rpc_call(
             &mut ws,
             "acp_att_create",
-            RpcMethod::SessionAttach,
-            serde_json::to_value(SessionAttachParams {
+            RpcMethod::ThreadAttach,
+            serde_json::to_value(ThreadAttachParams {
                 command_id: CommandId::new("cmd_acp_att_create").unwrap(),
                 workspace_id: proj.default_workspace.id,
                 harness: HarnessKind::Acp,
@@ -2507,12 +2507,12 @@ done
     .expect("ordinary ACP thread should recover via session/new on SessionNotFound");
 
     // 2. Explicitly attached thread MUST fail closed and keep its native_session_id.
-    let attached: SessionAttachResult = serde_json::from_value(
+    let attached: ThreadAttachResult = serde_json::from_value(
         rpc_call(
             &mut ws,
             "acp_r5_att_create",
-            RpcMethod::SessionAttach,
-            serde_json::to_value(SessionAttachParams {
+            RpcMethod::ThreadAttach,
+            serde_json::to_value(ThreadAttachParams {
                 command_id: CommandId::new("cmd_acp_r5_att_create").unwrap(),
                 workspace_id: proj.default_workspace.id,
                 harness: HarnessKind::Acp,
@@ -2675,8 +2675,8 @@ esac
         let (code, _) = rpc_call(
             &mut ws,
             &format!("pi_bad_{idx}"),
-            RpcMethod::SessionAttach,
-            serde_json::to_value(SessionAttachParams {
+            RpcMethod::ThreadAttach,
+            serde_json::to_value(ThreadAttachParams {
                 command_id: CommandId::new(format!("cmd_pi_bad_{idx}")).unwrap(),
                 workspace_id: proj.default_workspace.id.clone(),
                 harness: HarnessKind::Pi,
@@ -2693,12 +2693,12 @@ esac
     }
 
     // Explicitly attached Pi thread fails closed with clear message and zero fresh spawns.
-    let attached: SessionAttachResult = serde_json::from_value(
+    let attached: ThreadAttachResult = serde_json::from_value(
         rpc_call(
             &mut ws,
             "pi_att_r6",
-            RpcMethod::SessionAttach,
-            serde_json::to_value(SessionAttachParams {
+            RpcMethod::ThreadAttach,
+            serde_json::to_value(ThreadAttachParams {
                 command_id: CommandId::new("cmd_pi_att_r6").unwrap(),
                 workspace_id: proj.default_workspace.id.clone(),
                 harness: HarnessKind::Pi,
@@ -3123,12 +3123,12 @@ done
     assert!(lines[5].contains("--session pi_r7_saved"), "got {log}");
 
     // Attached thread unrelated startup failure reports startup reason, not "not found".
-    let attached: SessionAttachResult = serde_json::from_value(
+    let attached: ThreadAttachResult = serde_json::from_value(
         rpc_call(
             &mut ws,
             "pi_r7_att",
-            RpcMethod::SessionAttach,
-            serde_json::to_value(SessionAttachParams {
+            RpcMethod::ThreadAttach,
+            serde_json::to_value(ThreadAttachParams {
                 command_id: CommandId::new("cmd_pi_r7_att").unwrap(),
                 workspace_id: proj.default_workspace.id,
                 harness: HarnessKind::Pi,
@@ -3260,12 +3260,12 @@ async fn pi_terminal_attach_rejects_prefix_and_cross_workspace_sessions() {
     .unwrap();
 
     for (idx, sid) in ["sess_abc", "sess_other_ws"].iter().enumerate() {
-        let attached: SessionAttachResult = serde_json::from_value(
+        let attached: ThreadAttachResult = serde_json::from_value(
             rpc_call(
                 &mut ws,
                 &format!("pi_term_att_{idx}"),
-                RpcMethod::SessionAttach,
-                serde_json::to_value(SessionAttachParams {
+                RpcMethod::ThreadAttach,
+                serde_json::to_value(ThreadAttachParams {
                     command_id: CommandId::new(format!("cmd_pi_term_att_{idx}")).unwrap(),
                     workspace_id: proj_a.default_workspace.id.clone(),
                     harness: HarnessKind::Pi,
@@ -3302,12 +3302,12 @@ async fn pi_terminal_attach_rejects_prefix_and_cross_workspace_sessions() {
     }
 
     // Exact workspace-local Pi session passes exact lookup (does not return NotFound).
-    let exact: SessionAttachResult = serde_json::from_value(
+    let exact: ThreadAttachResult = serde_json::from_value(
         rpc_call(
             &mut ws,
             "pi_term_att_exact",
-            RpcMethod::SessionAttach,
-            serde_json::to_value(SessionAttachParams {
+            RpcMethod::ThreadAttach,
+            serde_json::to_value(ThreadAttachParams {
                 command_id: CommandId::new("cmd_pi_term_att_exact").unwrap(),
                 workspace_id: proj_a.default_workspace.id.clone(),
                 harness: HarnessKind::Pi,

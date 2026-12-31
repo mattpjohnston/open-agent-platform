@@ -1,4 +1,4 @@
-//! Session search, original transcripts, and opt-out Git trailers.
+//! Thread search, original transcripts, and opt-in Git trailers.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
@@ -11,22 +11,85 @@ use crate::store::{
     sanitize_fts5_query, to_i64,
 };
 
-const TRAILER: &str = "OAP-Session-ID";
+/// Canonical Git commit trailer key emitted when `--thread-trailer` is enabled.
+pub const THREAD_TRAILER_KEY: &str = "OAP-Thread-ID";
 
-pub fn format_session_trailer(thread_id: &ThreadId, enabled: bool) -> Option<String> {
-    enabled.then(|| format!("{TRAILER}: {thread_id}"))
+/// Historical Git commit trailer key kept readable on existing commits.
+pub const LEGACY_SESSION_TRAILER_KEY: &str = "OAP-Session-ID";
+
+pub fn format_thread_trailer(thread_id: &ThreadId, enabled: bool) -> Option<String> {
+    enabled.then(|| format!("{THREAD_TRAILER_KEY}: {thread_id}"))
+}
+
+fn parse_oap_trailer_line(line: &str) -> Option<(&'static str, &str)> {
+    let (key, value) = line.split_once(':')?;
+    let key = key.trim();
+    if key.eq_ignore_ascii_case(THREAD_TRAILER_KEY) {
+        Some((THREAD_TRAILER_KEY, value.trim()))
+    } else if key.eq_ignore_ascii_case(LEGACY_SESSION_TRAILER_KEY) {
+        Some((LEGACY_SESSION_TRAILER_KEY, value.trim()))
+    } else {
+        None
+    }
+}
+
+pub fn validate_commit_message_trailer_with_existing(
+    message: &str,
+    enabled: bool,
+    source_messages: &[String],
+) -> Result<(), StoreError> {
+    if enabled {
+        return Ok(());
+    }
+    let existing: BTreeSet<(&'static str, &str)> = source_messages
+        .iter()
+        .flat_map(|src| src.split(['\r', '\n']).filter_map(parse_oap_trailer_line))
+        .collect();
+    for line in message.split(['\r', '\n']) {
+        if let Some((key, value)) = parse_oap_trailer_line(line)
+            && !existing.contains(&(key, value))
+        {
+            return Err(StoreError::ThreadTrailerDisabled { key });
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_commit_message_trailer(message: &str, enabled: bool) -> Result<(), StoreError> {
-    if !enabled
-        && message.split(['\r', '\n']).any(|line| {
-            line.split_once(':')
-                .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(TRAILER))
-        })
-    {
-        return Err(StoreError::SessionTrailerDisabled);
+    validate_commit_message_trailer_with_existing(message, enabled, &[])
+}
+
+/// Extracts a validated [`ThreadId`] from the final trailer paragraph of `message`, checking
+/// `OAP-Thread-ID` first and falling back to historical `OAP-Session-ID` trailers.
+pub fn extract_thread_id_from_commit_message(message: &str) -> Option<ThreadId> {
+    let lines: Vec<&str> = message
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let end = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    let start = lines[..=end]
+        .iter()
+        .rposition(|l| l.trim().is_empty())
+        .map_or(0, |idx| idx + 1);
+    let mut canonical_hit = None;
+    let mut legacy_hit = None;
+    for line in &lines[start..=end] {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if key.eq_ignore_ascii_case(THREAD_TRAILER_KEY) {
+            if let Ok(tid) = ThreadId::new(val.to_owned()) {
+                canonical_hit = Some(tid);
+            }
+        } else if key.eq_ignore_ascii_case(LEGACY_SESSION_TRAILER_KEY)
+            && let Ok(tid) = ThreadId::new(val.to_owned())
+        {
+            legacy_hit = Some(tid);
+        }
     }
-    Ok(())
+    canonical_hit.or(legacy_hit)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

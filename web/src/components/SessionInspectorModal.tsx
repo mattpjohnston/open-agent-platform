@@ -1,8 +1,8 @@
 import { For, Show, createEffect, createMemo, createSignal, untrack } from "solid-js";
 import type {
-  ReadSessionResult,
-  SessionContextEditItem,
-  SessionRecordItem,
+  ThreadReadResult,
+  ThreadContextEditItem,
+  ThreadRecordItem,
   ThreadId,
 } from "../generated/protocol";
 import { formatSessionRecordSummary } from "../runtime/phase2";
@@ -15,7 +15,7 @@ export interface SessionInspectorModalProps {
   readonly threadId: ThreadId | null;
   readonly threadTitle: string;
   readonly onClose: () => void;
-  readonly onLoad: (threadId: ThreadId, branchId?: string) => Promise<ReadSessionResult>;
+  readonly onLoad: (threadId: ThreadId, branchId?: string) => Promise<ThreadReadResult>;
 }
 
 type InspectorTab = "turns" | "records" | "edits";
@@ -25,7 +25,7 @@ export function SessionInspectorModal(props: SessionInspectorModalProps) {
   const [branchFilter, setBranchFilter] = createSignal("");
   const [activeTab, setActiveTab] = createSignal<InspectorTab>("records");
   const [viewMode, setViewMode] = createSignal<TranscriptViewMode>("audit");
-  const [data, setData] = createSignal<ReadSessionResult | null>(null);
+  const [data, setData] = createSignal<ThreadReadResult | null>(null);
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
 
@@ -54,7 +54,7 @@ export function SessionInspectorModal(props: SessionInspectorModalProps) {
           return;
         }
         setData(null);
-        setError(err instanceof Error && err.message ? err.message : "Could not read session.");
+        setError(err instanceof Error && err.message ? err.message : "Could not read thread.");
       })
       .finally(() => {
         if (gen === loadGen) {
@@ -138,7 +138,7 @@ export function SessionInspectorModal(props: SessionInspectorModalProps) {
   );
 
   const editsById = createMemo(() => {
-    const map = new Map<string, SessionContextEditItem>();
+    const map = new Map<string, ThreadContextEditItem>();
     for (const edit of data()?.context_edits ?? []) {
       map.set(edit.edit_id, edit);
     }
@@ -149,7 +149,7 @@ export function SessionInspectorModal(props: SessionInspectorModalProps) {
     () => (data()?.records ?? []).filter((r) => Boolean(r.superseded_by_edit_id)).length,
   );
 
-  const visibleRecords = createMemo<readonly SessionRecordItem[]>(() => {
+  const visibleRecords = createMemo<readonly ThreadRecordItem[]>(() => {
     const records = data()?.records ?? [];
     if (viewMode() === "audit") {
       return records;
@@ -209,12 +209,12 @@ export function SessionInspectorModal(props: SessionInspectorModalProps) {
           class="palette-dialog modal-card modal-card-wide"
           role="dialog"
           aria-modal="true"
-          aria-label="Session history and context edits"
+          aria-label="Thread history and context edits"
           onKeyDown={handleKeyDown}
         >
           <header class="pane-header">
             <div class="row-inline">
-              <h2 class="pane-title">Session history &amp; edits</h2>
+              <h2 class="pane-title">Thread history &amp; edits</h2>
               <Show when={props.threadTitle}>
                 <span class="text-xs text-muted">{props.threadTitle}</span>
               </Show>
@@ -225,7 +225,7 @@ export function SessionInspectorModal(props: SessionInspectorModalProps) {
               }}
               type="button"
               class="btn btn-ghost btn-sm"
-              aria-label="Close session inspector"
+              aria-label="Close thread inspector"
               onClick={() => props.onClose()}
             >
               Esc
@@ -288,7 +288,7 @@ export function SessionInspectorModal(props: SessionInspectorModalProps) {
                     <span class="badge mono">{supersededCount()} superseded</span>
                   </div>
 
-                  <div class="phase2-tabs" role="tablist" aria-label="Session inspector views">
+                  <div class="phase2-tabs" role="tablist" aria-label="Thread inspector views">
                     <button
                       type="button"
                       role="tab"
@@ -322,9 +322,7 @@ export function SessionInspectorModal(props: SessionInspectorModalProps) {
                     <div class="phase2-card-list" data-testid="session-inspector-turns">
                       <For
                         each={res().turns}
-                        fallback={
-                          <div class="empty-state">No turns recorded for this session.</div>
-                        }
+                        fallback={<div class="empty-state">No turns recorded for this thread.</div>}
                       >
                         {(turn) => (
                           <article class="phase2-card">
@@ -478,7 +476,7 @@ export function SessionInspectorModal(props: SessionInspectorModalProps) {
 
             <Show when={loading() && !data()}>
               <div class="text-xs text-muted" role="status">
-                Loading session history…
+                Loading thread history…
               </div>
             </Show>
           </div>

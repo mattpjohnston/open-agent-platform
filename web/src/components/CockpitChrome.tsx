@@ -229,7 +229,7 @@ export function OnboardingEmptyState(props: OnboardingEmptyStateProps) {
       <div class="onboarding-card">
         <h1 class="onboarding-title">Open Agent Platform</h1>
         <p class="onboarding-lead">
-          Add a local repository or folder to start coding sessions, review their changes, approve
+          Add a local repository or folder to start coding threads, review their changes, approve
           actions and use the terminal.
         </p>
 

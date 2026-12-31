@@ -1,5 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, onSettled } from "solid-js";
-import type { SessionSearchHitItem } from "../generated/protocol";
+import type { ThreadSearchHitItem } from "../generated/protocol";
 import { parseSearchSnippetSegments } from "../runtime/phase2";
 
 const LISTBOX_ID = "oap-command-palette-listbox";
@@ -19,8 +19,8 @@ export interface CommandPaletteProps {
   readonly open: boolean;
   readonly items: readonly PaletteItem[];
   readonly onClose: () => void;
-  readonly onSearchSessions?: (query: string) => Promise<readonly SessionSearchHitItem[]>;
-  readonly onSelectSearchHit?: (hit: SessionSearchHitItem) => void;
+  readonly onSearchSessions?: (query: string) => Promise<readonly ThreadSearchHitItem[]>;
+  readonly onSelectSearchHit?: (hit: ThreadSearchHitItem) => void;
 }
 
 const HISTORY_FILTER_RE = /(?:^|\s)(?:project|repo|commit|pr|after|file):|(?:^|\s)--file(?:\s|$)/;
@@ -35,7 +35,7 @@ interface UnifiedPaletteEntry {
   readonly key: string;
   readonly kind: "local" | "history";
   readonly local?: PaletteItem;
-  readonly hit?: SessionSearchHitItem;
+  readonly hit?: ThreadSearchHitItem;
 }
 
 function optionId(index: number): string {
@@ -45,7 +45,7 @@ function optionId(index: number): string {
 export function CommandPalette(props: CommandPaletteProps) {
   const [query, setQuery] = createSignal("");
   const [activeIndex, setActiveIndex] = createSignal(0);
-  const [historyHits, setHistoryHits] = createSignal<readonly SessionSearchHitItem[]>([]);
+  const [historyHits, setHistoryHits] = createSignal<readonly ThreadSearchHitItem[]>([]);
   const [historyQuery, setHistoryQuery] = createSignal("");
   const [historyLoading, setHistoryLoading] = createSignal(false);
   const [historyError, setHistoryError] = createSignal<string | null>(null);

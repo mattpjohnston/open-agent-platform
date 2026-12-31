@@ -1123,17 +1123,20 @@ async fn thread_revert_releases_store_lock_during_restore_and_blocks_same_worksp
 }
 
 #[tokio::test]
-async fn git_commit_appends_session_trailer_and_rejects_manual_insertion_when_disabled()
+async fn git_commit_appends_thread_trailer_when_enabled_defaults_off_and_reads_historical_session_trailer()
 -> Result<(), Box<dyn std::error::Error>> {
-    use oap_protocol::GitCommitParams;
+    use oap_domain::ThreadId;
+    use oap_protocol::{GitCommitParams, GitListCommitsParams, GitListCommitsResult};
     use oap_server::rpc::dispatch_rpc;
+
+    assert!(!ServerConfig::default().thread_trailer_enabled);
 
     let repo_on = init_temp_repo();
     std::fs::write(repo_on.path().join("a.txt"), "alpha\n")?;
     let srv_on = OapServer::start(ServerConfig {
         listen_addr: loopback_ephemeral(),
         default_harness: HarnessKind::Mock,
-        session_trailer_enabled: true,
+        thread_trailer_enabled: true,
         ..ServerConfig::default()
     })
     .await?;
@@ -1207,7 +1210,7 @@ async fn git_commit_appends_session_trailer_and_rejects_manual_insertion_when_di
         .args(["log", "-1", "--format=%(trailers)"])
         .output()?;
     let trailers_text = String::from_utf8_lossy(&trailers.stdout);
-    let expected_trailer = format!("OAP-Session-ID: {}", thr_on.thread.id);
+    let expected_trailer = format!("OAP-Thread-ID: {}", thr_on.thread.id);
     assert!(
         trailers_text.contains(&expected_trailer),
         "trailers={trailers_text:?}"
@@ -1219,7 +1222,7 @@ async fn git_commit_appends_session_trailer_and_rejects_manual_insertion_when_di
         RpcMethod::GitCommit,
         serde_json::to_value(GitCommitParams {
             command_id: CommandId::new("cmd_tr_on_mixed")?,
-            workspace_id: proj_on.default_workspace.id,
+            workspace_id: proj_on.default_workspace.id.clone(),
             thread_id: Some(thr_on.thread.id.clone()),
             message: "feat: mixed\n\nSigned-off-by: Alice <alice@example.com>\nFixes:#123"
                 .to_owned(),
@@ -1246,6 +1249,34 @@ async fn git_commit_appends_session_trailer_and_rejects_manual_insertion_when_di
             "missing {expected:?} in trailers={mixed_trailers_text:?}"
         );
     }
+    let parent_on = String::from_utf8(
+        std::process::Command::new("git")
+            .current_dir(repo_on.path())
+            .args(["rev-parse", "HEAD~1"])
+            .output()?
+            .stdout,
+    )?
+    .trim()
+    .to_owned();
+    let listed_on: GitListCommitsResult = serde_json::from_value(
+        dispatch_rpc(
+            &st_on,
+            5,
+            RpcMethod::GitListCommits,
+            serde_json::to_value(GitListCommitsParams {
+                workspace_id: proj_on.default_workspace.id,
+                base_ref: Some(parent_on),
+                limit: Some(10),
+            })?,
+        )
+        .await
+        .map_err(|e| e.message)?,
+    )?;
+    assert_eq!(listed_on.commits.len(), 1);
+    assert_eq!(
+        listed_on.commits[0].trailer_thread_id.as_ref(),
+        Some(&thr_on.thread.id)
+    );
     srv_on.shutdown().await;
 
     let repo_off = init_temp_repo();
@@ -1253,7 +1284,6 @@ async fn git_commit_appends_session_trailer_and_rejects_manual_insertion_when_di
     let srv_off = OapServer::start(ServerConfig {
         listen_addr: loopback_ephemeral(),
         default_harness: HarnessKind::Mock,
-        session_trailer_enabled: false,
         ..ServerConfig::default()
     })
     .await?;
@@ -1297,31 +1327,56 @@ async fn git_commit_appends_session_trailer_and_rejects_manual_insertion_when_di
         .await
         .map_err(|e| e.message)?,
     )?;
-    let rejected = dispatch_rpc(
-        &st_off,
-        3,
-        RpcMethod::GitCommit,
-        serde_json::to_value(GitCommitParams {
-            command_id: CommandId::new("cmd_tr_off_manual")?,
-            workspace_id: proj_off.default_workspace.id.clone(),
-            thread_id: None,
-            message: "feat: spoof\n\nOAP-Session-ID: thr_spoof".to_owned(),
-            stage_all: Some(true),
-            paths: None,
-            expected_diff_sha256: None,
-            push: Some(false),
-        })?,
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(rejected.code, RpcErrorCode::InvalidParams);
+    for (idx, (expected_key, spoof_msg)) in [
+        ("OAP-Thread-ID", "feat: spoof\n\nOAP-Thread-ID: thr_spoof"),
+        ("OAP-Session-ID", "feat: spoof\n\nOAP-Session-ID: thr_spoof"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rejected = dispatch_rpc(
+            &st_off,
+            3 + idx as u64,
+            RpcMethod::GitCommit,
+            serde_json::to_value(GitCommitParams {
+                command_id: CommandId::new(format!("cmd_tr_off_manual_{idx}"))?,
+                workspace_id: proj_off.default_workspace.id.clone(),
+                thread_id: None,
+                message: spoof_msg.to_owned(),
+                stage_all: Some(true),
+                paths: None,
+                expected_diff_sha256: None,
+                push: Some(false),
+            })?,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rejected.code, RpcErrorCode::InvalidParams);
+        assert!(
+            rejected.message.contains(expected_key),
+            "{}",
+            rejected.message
+        );
+        assert!(
+            rejected
+                .message
+                .contains(&format!("remove the {expected_key} line")),
+            "{}",
+            rejected.message
+        );
+        assert!(
+            rejected.message.contains("--thread-trailer"),
+            "{}",
+            rejected.message
+        );
+    }
     dispatch_rpc(
         &st_off,
-        4,
+        5,
         RpcMethod::GitCommit,
         serde_json::to_value(GitCommitParams {
             command_id: CommandId::new("cmd_tr_off_ok")?,
-            workspace_id: proj_off.default_workspace.id,
+            workspace_id: proj_off.default_workspace.id.clone(),
             thread_id: Some(thr_off.thread.id),
             message: "feat: add beta".to_owned(),
             stage_all: Some(true),
@@ -1338,9 +1393,281 @@ async fn git_commit_appends_session_trailer_and_rejects_manual_insertion_when_di
         .output()?;
     let body_off_text = String::from_utf8_lossy(&body_off.stdout);
     assert!(
-        !body_off_text.contains("OAP-Session-ID:"),
+        !body_off_text.contains("OAP-Thread-ID:") && !body_off_text.contains("OAP-Session-ID:"),
         "{body_off_text}"
     );
+
+    // Historical commit with OAP-Session-ID remains readable via git.list_commits.
+    std::fs::write(repo_off.path().join("legacy.txt"), "legacy\n")?;
+    let add_ok = std::process::Command::new("git")
+        .current_dir(repo_off.path())
+        .args(["add", "-A"])
+        .status()?;
+    assert!(add_ok.success());
+    let commit_ok = std::process::Command::new("git")
+        .current_dir(repo_off.path())
+        .args([
+            "commit",
+            "-m",
+            "feat: legacy\n\nOAP-Session-ID: thr_hist_legacy",
+        ])
+        .status()?;
+    assert!(commit_ok.success());
+    let parent_off = String::from_utf8(
+        std::process::Command::new("git")
+            .current_dir(repo_off.path())
+            .args(["rev-parse", "HEAD~1"])
+            .output()?
+            .stdout,
+    )?
+    .trim()
+    .to_owned();
+    let listed_off: GitListCommitsResult = serde_json::from_value(
+        dispatch_rpc(
+            &st_off,
+            6,
+            RpcMethod::GitListCommits,
+            serde_json::to_value(GitListCommitsParams {
+                workspace_id: proj_off.default_workspace.id,
+                base_ref: Some(parent_off),
+                limit: Some(10),
+            })?,
+        )
+        .await
+        .map_err(|e| e.message)?,
+    )?;
+    assert_eq!(listed_off.commits.len(), 1);
+    assert_eq!(
+        listed_off.commits[0].trailer_thread_id,
+        Some(ThreadId::new("thr_hist_legacy")?)
+    );
     srv_off.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn git_restack_allows_existing_trailers_and_rejects_new_ones_when_disabled()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oap_protocol::{GitRestackGroupParam, GitRestackParams, GitRestackResult};
+    use oap_server::rpc::dispatch_rpc;
+
+    assert!(!ServerConfig::default().thread_trailer_enabled);
+    let repo = init_temp_repo();
+    let base_sha = git(repo.path(), &["rev-parse", "HEAD"]);
+    let write_commit = |file: &str, content: &str, msg: &str| {
+        fs::write(repo.path().join(file), content).unwrap();
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-m", msg]);
+        git(repo.path(), &["rev-parse", "HEAD"])
+    };
+    let c1 = write_commit(
+        "a.txt",
+        "alpha\n",
+        "feat: historical one\n\nOAP-Session-ID: thr_hist_1",
+    );
+    let c2 = write_commit(
+        "b.txt",
+        "beta\n",
+        "feat: historical two\n\nOAP-Session-ID: thr_hist_2",
+    );
+    let c3 = write_commit(
+        "c.txt",
+        "gamma\n",
+        "feat: modern trailer\n\nOAP-Thread-ID: thr_mod_3",
+    );
+
+    let srv = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        default_harness: HarnessKind::Mock,
+        ..ServerConfig::default()
+    })
+    .await?;
+    let st = srv.state();
+    let proj: ProjectRegisterResult = serde_json::from_value(
+        dispatch_rpc(
+            &st,
+            1,
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_rst_proj")?,
+                root_path: repo.path().to_string_lossy().into_owned(),
+                name: Some("restack-trailer".to_owned()),
+                default_trust_mode: Some(TrustMode::NativeLocal),
+                default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
+            })?,
+        )
+        .await
+        .map_err(|e| e.message)?,
+    )?;
+    let ws_id = proj.default_workspace.id;
+
+    // A: Rewording a historical OAP-Session-ID commit while keeping its trailer succeeds.
+    let reworded: GitRestackResult = serde_json::from_value(
+        dispatch_rpc(
+            &st,
+            2,
+            RpcMethod::GitRestack,
+            serde_json::to_value(GitRestackParams {
+                command_id: CommandId::new("cmd_rst_reword")?,
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                base_ref: base_sha.clone(),
+                expected_head: Some(c3.clone()),
+                expected_branch: Some("main".to_owned()),
+                groups: vec![
+                    GitRestackGroupParam {
+                        message: "feat: reworded one\n\nOAP-Session-ID: thr_hist_1".to_owned(),
+                        commits: vec![c1],
+                        preserve_original_message: None,
+                    },
+                    GitRestackGroupParam {
+                        message: String::new(),
+                        commits: vec![c2],
+                        preserve_original_message: Some(true),
+                    },
+                    GitRestackGroupParam {
+                        message: String::new(),
+                        commits: vec![c3],
+                        preserve_original_message: Some(true),
+                    },
+                ],
+            })?,
+        )
+        .await
+        .map_err(|e| e.message)?,
+    )?;
+    assert_eq!(reworded.new_commits.len(), 3);
+    let r0_body = git(
+        repo.path(),
+        &["show", "-s", "--format=%B", &reworded.new_commits[0]],
+    );
+    assert!(r0_body.contains("feat: reworded one"), "{r0_body:?}");
+    assert!(
+        r0_body.contains("OAP-Session-ID: thr_hist_1"),
+        "{r0_body:?}"
+    );
+
+    // B: Squashing two historical commits preserves both OAP-Session-ID lines, and rewording c3
+    // preserves its OAP-Thread-ID line.
+    let squashed: GitRestackResult = serde_json::from_value(
+        dispatch_rpc(
+            &st,
+            3,
+            RpcMethod::GitRestack,
+            serde_json::to_value(GitRestackParams {
+                command_id: CommandId::new("cmd_rst_squash")?,
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                base_ref: base_sha.clone(),
+                expected_head: Some(reworded.new_head.clone()),
+                expected_branch: Some("main".to_owned()),
+                groups: vec![
+                    GitRestackGroupParam {
+                        message: "feat: squashed historical\n\nOAP-Session-ID: thr_hist_1\nOAP-Session-ID: thr_hist_2".to_owned(),
+                        commits: vec![
+                            reworded.new_commits[0].clone(),
+                            reworded.new_commits[1].clone(),
+                        ],
+                        preserve_original_message: None,
+                    },
+                    GitRestackGroupParam {
+                        message: "feat: reworded modern\n\nOAP-Thread-ID: thr_mod_3".to_owned(),
+                        commits: vec![reworded.new_commits[2].clone()],
+                        preserve_original_message: None,
+                    },
+                ],
+            })?,
+        )
+        .await
+        .map_err(|e| e.message)?,
+    )?;
+    assert_eq!(squashed.new_commits.len(), 2);
+    let sq0_body = git(
+        repo.path(),
+        &["show", "-s", "--format=%B", &squashed.new_commits[0]],
+    );
+    assert!(
+        sq0_body.contains("OAP-Session-ID: thr_hist_1")
+            && sq0_body.contains("OAP-Session-ID: thr_hist_2"),
+        "{sq0_body:?}"
+    );
+    let sq1_body = git(
+        repo.path(),
+        &["show", "-s", "--format=%B", &squashed.new_commits[1]],
+    );
+    assert!(sq1_body.contains("feat: reworded modern"), "{sq1_body:?}");
+    assert!(
+        sq1_body.contains("OAP-Thread-ID: thr_mod_3"),
+        "{sq1_body:?}"
+    );
+
+    // C: Newly added, altered, or cross-group copied trailers fail closed and leave HEAD intact.
+    for (idx, expected_key, bad_group0_msg) in [
+        (
+            0u64,
+            "OAP-Thread-ID",
+            "feat: invent\n\nOAP-Session-ID: thr_hist_1\nOAP-Thread-ID: thr_new",
+        ),
+        (
+            1u64,
+            "OAP-Session-ID",
+            "feat: alter\n\nOAP-Session-ID: thr_spoof",
+        ),
+        (
+            2u64,
+            "OAP-Thread-ID",
+            "feat: cross-group\n\nOAP-Thread-ID: thr_mod_3",
+        ),
+    ] {
+        let rejected = dispatch_rpc(
+            &st,
+            10 + idx,
+            RpcMethod::GitRestack,
+            serde_json::to_value(GitRestackParams {
+                command_id: CommandId::new(format!("cmd_rst_bad_{idx}"))?,
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                base_ref: base_sha.clone(),
+                expected_head: Some(squashed.new_head.clone()),
+                expected_branch: Some("main".to_owned()),
+                groups: vec![
+                    GitRestackGroupParam {
+                        message: bad_group0_msg.to_owned(),
+                        commits: vec![squashed.new_commits[0].clone()],
+                        preserve_original_message: None,
+                    },
+                    GitRestackGroupParam {
+                        message: String::new(),
+                        commits: vec![squashed.new_commits[1].clone()],
+                        preserve_original_message: Some(true),
+                    },
+                ],
+            })?,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rejected.code, RpcErrorCode::InvalidParams);
+        assert!(
+            rejected.message.contains(expected_key),
+            "{}",
+            rejected.message
+        );
+        assert!(
+            rejected
+                .message
+                .contains(&format!("remove the {expected_key} line")),
+            "{}",
+            rejected.message
+        );
+        assert!(
+            rejected.message.contains("--thread-trailer"),
+            "{}",
+            rejected.message
+        );
+        assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]), squashed.new_head);
+    }
+
+    srv.shutdown().await;
     Ok(())
 }

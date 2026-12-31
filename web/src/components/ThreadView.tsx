@@ -970,7 +970,7 @@ export function ThreadView(props: ThreadViewProps) {
                             props.onOpenSessionInspector?.();
                           }}
                         >
-                          Session history &amp; edits
+                          Thread history &amp; edits
                         </button>
                       </Show>
                       <Show when={props.onOpenGuidanceInspector}>
@@ -1002,7 +1002,7 @@ export function ThreadView(props: ThreadViewProps) {
                             props.onOpenSessionImport?.();
                           }}
                         >
-                          Import / attach session
+                          Import / attach CLI session
                         </button>
                       </Show>
                       <Show when={props.onOpenRestack}>

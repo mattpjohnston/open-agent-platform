@@ -39,9 +39,10 @@ pub struct ServerConfig {
     pub harness_registry: Option<HarnessRegistry>,
     /// Optional explicit OS/XDG path overrides for custom harnesses and `guidance.inspect`.
     pub paths: Option<OapPaths>,
-    /// Whether host-owned `git.commit` appends `OAP-Session-ID: <thread_id>` trailers.
-    /// When `false`, manual `OAP-Session-ID:` trailers are actively rejected.
-    pub session_trailer_enabled: bool,
+    /// Whether host-owned `git.commit` appends `OAP-Thread-ID: <thread_id>` trailers.
+    /// Defaults to `false`; when `false`, manual `OAP-Thread-ID:` and `OAP-Session-ID:` trailers
+    /// are actively rejected.
+    pub thread_trailer_enabled: bool,
 }
 
 impl Default for ServerConfig {
@@ -58,7 +59,7 @@ impl Default for ServerConfig {
             mock_harness_config: MockHarnessConfig::default(),
             harness_registry: None,
             paths: None,
-            session_trailer_enabled: true,
+            thread_trailer_enabled: false,
         }
     }
 }

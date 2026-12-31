@@ -74,13 +74,13 @@ pub enum StoreError {
     /// Referenced outbox effect row did not exist or was not claimed.
     #[error("outbox record not found or in unexpected state")]
     OutboxNotFound,
-    #[error("invalid session query: {0}")]
+    #[error("invalid thread query: {0}")]
     InvalidSessionQuery(&'static str),
-    #[error("OAP-Session-ID trailers are disabled")]
-    SessionTrailerDisabled,
-    #[error("session not found")]
+    #[error("{key} trailers are disabled; remove the {key} line or restart with --thread-trailer")]
+    ThreadTrailerDisabled { key: &'static str },
+    #[error("thread not found")]
     SessionNotFound,
-    #[error("database schema migration required for session memory query")]
+    #[error("database schema migration required for thread memory query")]
     MigrationRequired,
     /// Integer conversion overflowed database bounds.
     #[error("integer timestamp or sequence out of SQLite i64 bounds")]
@@ -597,7 +597,7 @@ impl std::fmt::Debug for SqliteEventStore {
 
 impl SqliteEventStore {
     /// Returns `true` when the thread was created with the exact `native_session_id`
-    /// (for example via `session.attach`), distinguishing explicitly attached threads from
+    /// (for example via `thread.attach`), distinguishing explicitly attached threads from
     /// ordinary threads that learned a session ID on an earlier run.
     pub fn is_thread_explicitly_attached(
         &self,

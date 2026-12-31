@@ -14,9 +14,9 @@ import type {
   GitRestackResult,
   GuidanceInspectResult,
   HarnessDescriptor,
-  ReadSessionResult,
-  SessionImportResult,
-  SessionSearchHitItem,
+  ThreadReadResult,
+  ThreadImportResult,
+  ThreadSearchHitItem,
   Thread,
   Workspace,
 } from "../src/generated/protocol";
@@ -210,13 +210,13 @@ describe("Wave 4 Phase 2 helpers", () => {
 });
 
 describe("Wave 4 Phase 2 UI components", () => {
-  it("debounces FTS5 session.find, drops stale responses, renders <mark> safely, and selects hit", async () => {
+  it("debounces FTS5 thread.find, drops stale responses, renders <mark> safely, and selects hit", async () => {
     vi.useFakeTimers();
-    const pendingResolvers: Array<(hits: readonly SessionSearchHitItem[]) => void> = [];
-    const selectedHits: SessionSearchHitItem[] = [];
+    const pendingResolvers: Array<(hits: readonly ThreadSearchHitItem[]) => void> = [];
+    const selectedHits: ThreadSearchHitItem[] = [];
     const searchFn = vi.fn(
       () =>
-        new Promise<readonly SessionSearchHitItem[]>((resolve) => {
+        new Promise<readonly ThreadSearchHitItem[]>((resolve) => {
           pendingResolvers.push(resolve);
         }),
     );
@@ -288,7 +288,7 @@ describe("Wave 4 Phase 2 UI components", () => {
 
   it("renders SessionInspectorModal original audit vs effective context-edit views and branch filter", async () => {
     const loads: Array<{ tid: string; branch?: string }> = [];
-    const sessionData: ReadSessionResult = {
+    const sessionData: ThreadReadResult = {
       thread_id: "thr_1",
       turns: [
         {
@@ -387,7 +387,7 @@ describe("Wave 4 Phase 2 UI components", () => {
     const attachedCalls: unknown[] = [];
     const opened: string[] = [];
 
-    const mockResult: SessionImportResult = {
+    const mockResult: ThreadImportResult = {
       thread: { ...SAMPLE_THREAD, id: "thr_imp_1", title: "Imported chat" },
       dedup_id: "dedup_abc",
       source_format: "claude",
@@ -1053,8 +1053,8 @@ describe("Wave 4 Round-2 regressions", () => {
 
   it("clears previous CommandPalette history hits immediately on query change", async () => {
     vi.useFakeTimers();
-    const selected: SessionSearchHitItem[] = [];
-    const searchFn = vi.fn(async (q: string): Promise<readonly SessionSearchHitItem[]> =>
+    const selected: ThreadSearchHitItem[] = [];
+    const searchFn = vi.fn(async (q: string): Promise<readonly ThreadSearchHitItem[]> =>
       q === "old"
         ? [
             {
@@ -1107,15 +1107,15 @@ describe("Wave 4 Round-2 regressions", () => {
       unsubscribe: () => undefined,
       rpc: vi.fn(
         async (method: string, params: { command_id?: string; native_session_id?: string }) => {
-          if (method === "session.attach") {
+          if (method === "thread.attach") {
             commandIds.push(params.command_id ?? "");
             if (params.native_session_id === "claude-retry-1") {
               attempt += 1;
               if (attempt === 1) {
-                throw new RpcTransportError("session.attach", "connection dropped", "uncertain");
+                throw new RpcTransportError("thread.attach", "connection dropped", "uncertain");
               }
               if (attempt === 2) {
-                throw new RpcTransportError("session.attach", "still offline", "not_sent");
+                throw new RpcTransportError("thread.attach", "still offline", "not_sent");
               }
             }
             return { thread: SAMPLE_THREAD };
@@ -1467,19 +1467,19 @@ describe("Wave 4 Round-4 regressions", () => {
       unsubscribe: () => undefined,
       rpc: vi.fn(
         async (method: string, params: { command_id?: string; native_session_id?: string }) => {
-          if (method === "session.attach") {
+          if (method === "thread.attach") {
             commandIds.push(params.command_id ?? "");
             if (params.native_session_id === "sid-0") {
               firstAttempts += 1;
               if (firstAttempts === 1) {
-                throw new RpcTransportError("session.attach", "dropped", "uncertain");
+                throw new RpcTransportError("thread.attach", "dropped", "uncertain");
               }
               if (firstAttempts === 2) {
-                throw new RpcError("conflict", "session.attach command_id is already in flight");
+                throw new RpcError("conflict", "thread.attach command_id is already in flight");
               }
               return { thread: { ...newerThread, status: "ready", updated_at_ms: 100 } };
             }
-            throw new RpcTransportError("session.attach", "dropped", "uncertain");
+            throw new RpcTransportError("thread.attach", "dropped", "uncertain");
           }
           return {};
         },
@@ -1641,7 +1641,7 @@ describe("Wave 4 Round-4 regressions", () => {
 
   it("clears stale SessionInspectorModal and GuidanceInspectorModal content while switching targets", async () => {
     const [tid, setTid] = createSignal("thr_1");
-    let resolveSecond!: (v: ReadSessionResult) => void;
+    let resolveSecond!: (v: ThreadReadResult) => void;
     render(() => (
       <SessionInspectorModal
         open={true}
@@ -1849,11 +1849,11 @@ describe("Wave 4 Round-5 regressions", () => {
       subscribe: () => undefined,
       unsubscribe: () => undefined,
       rpc: vi.fn(async (method: string, params: { command_id?: string }) => {
-        if (method === "session.attach") {
+        if (method === "thread.attach") {
           commandIds.push(params.command_id ?? "");
           attempt += 1;
           if (attempt === 1) {
-            throw new RpcTransportError("session.attach", "lost reply", "uncertain");
+            throw new RpcTransportError("thread.attach", "lost reply", "uncertain");
           }
           return { thread: SAMPLE_THREAD };
         }
@@ -1987,7 +1987,7 @@ describe("Wave 4 Round-5 regressions", () => {
       subscribe: () => undefined,
       unsubscribe: () => undefined,
       rpc: vi.fn((method: string, params: { command_id?: string; native_session_id?: string }) => {
-        if (method === "session.attach") {
+        if (method === "thread.attach") {
           const sid = params.native_session_id ?? "";
           commandIds.push(`${sid}:${params.command_id ?? ""}`);
           return new Promise((resolve, reject) => {
@@ -2034,7 +2034,7 @@ describe("Wave 4 Round-5 regressions", () => {
       });
       resolvers
         .get(`u-${i}#${i + 1}`)!
-        .reject(new RpcTransportError("session.attach", "dropped", "uncertain"));
+        .reject(new RpcTransportError("thread.attach", "dropped", "uncertain"));
       await expect(p).rejects.toThrow("dropped");
     }
     const pA = actions.attachCliSession({
@@ -2051,10 +2051,10 @@ describe("Wave 4 Round-5 regressions", () => {
     });
     resolvers
       .get("inflight-A#32")!
-      .reject(new RpcTransportError("session.attach", "dropped A", "uncertain"));
+      .reject(new RpcTransportError("thread.attach", "dropped A", "uncertain"));
     resolvers
       .get("inflight-B#33")!
-      .reject(new RpcTransportError("session.attach", "dropped B", "uncertain"));
+      .reject(new RpcTransportError("thread.attach", "dropped B", "uncertain"));
     await expect(pA).rejects.toThrow("dropped A");
     await expect(pB).rejects.toThrow("dropped B");
 
@@ -2285,7 +2285,7 @@ describe("Wave 4 Round-6 regressions", () => {
       subscribe: () => undefined,
       unsubscribe: () => undefined,
       rpc: vi.fn((method: string, params: { command_id: string }) => {
-        if (method === "session.attach") {
+        if (method === "thread.attach") {
           sent.push({ command_id: params.command_id });
           return new Promise((resolve, reject) => {
             resolvers.push({ resolve, reject });
@@ -2362,7 +2362,7 @@ describe("Wave 4 Round-6 regressions", () => {
     expect(sent).toHaveLength(1);
 
     // Uncertain failure clears in-flight promise but keeps command_id for retry.
-    resolvers[0]!.reject(new RpcTransportError("session.attach", "dropped", "uncertain"));
+    resolvers[0]!.reject(new RpcTransportError("thread.attach", "dropped", "uncertain"));
     await vi.waitFor(() => {
       flush();
       expect(screen.getByRole("button", { name: "Attach session" })).toBeTruthy();
@@ -2386,7 +2386,7 @@ describe("Wave 4 Round-6 regressions", () => {
       subscribe: () => undefined,
       unsubscribe: () => undefined,
       rpc: vi.fn((method: string, params: { command_id?: string; native_session_id?: string }) => {
-        if (method === "session.attach") {
+        if (method === "thread.attach") {
           const sid = params.native_session_id ?? "";
           commandIds.push(`${sid}:${params.command_id ?? ""}`);
           return new Promise((_resolve, reject) => {
@@ -2437,7 +2437,7 @@ describe("Wave 4 Round-6 regressions", () => {
           .catch((e: unknown) => e),
       );
     }
-    rejectors.get("active-0#1")!(new RpcTransportError("session.attach", "dropped 0", "uncertain"));
+    rejectors.get("active-0#1")!(new RpcTransportError("thread.attach", "dropped 0", "uncertain"));
     await pending[0];
     const retry0 = actions
       .attachCliSession({
@@ -2448,7 +2448,7 @@ describe("Wave 4 Round-6 regressions", () => {
       })
       .catch((e: unknown) => e);
     rejectors.get("active-0#258")!(
-      new RpcTransportError("session.attach", "dropped again", "uncertain"),
+      new RpcTransportError("thread.attach", "dropped again", "uncertain"),
     );
     await retry0;
     const firstCmd = commandIds[0]!.split(":")[1];
@@ -2458,7 +2458,7 @@ describe("Wave 4 Round-6 regressions", () => {
     // Once all 257 settle as uncertain, the cache trims oldest settled entries down to <=256.
     for (let i = 1; i < 257; i += 1) {
       rejectors.get(`active-${i}#${i + 1}`)!(
-        new RpcTransportError("session.attach", `dropped ${i}`, "uncertain"),
+        new RpcTransportError("thread.attach", `dropped ${i}`, "uncertain"),
       );
     }
     await Promise.all(pending);
@@ -2475,7 +2475,7 @@ describe("Wave 4 Round-6 regressions", () => {
     const active1Orig = commandIds[1]!.split(":")[1];
     const active1Retry = commandIds[258]!.split(":")[1];
     expect(active1Retry).toBe(active1Orig);
-    rejectors.get("active-1#259")!(new RpcTransportError("session.attach", "done", "uncertain"));
+    rejectors.get("active-1#259")!(new RpcTransportError("thread.attach", "done", "uncertain"));
     await check1;
 
     const check0 = actions
@@ -2488,7 +2488,7 @@ describe("Wave 4 Round-6 regressions", () => {
       .catch((e: unknown) => e);
     const active0AfterTrim = commandIds[259]!.split(":")[1];
     expect(active0AfterTrim).not.toBe(firstCmd);
-    rejectors.get("active-0#260")!(new RpcTransportError("session.attach", "done", "uncertain"));
+    rejectors.get("active-0#260")!(new RpcTransportError("thread.attach", "done", "uncertain"));
     await check0;
   });
 

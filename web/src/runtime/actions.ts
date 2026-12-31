@@ -8,8 +8,8 @@ import type {
   CommandId,
   DiffGetResult,
   DiffScope,
-  FindSessionParams,
-  FindSessionResult,
+  ThreadFindParams,
+  ThreadFindResult,
   GitListCommitsResult,
   GitRestackParams,
   GitRestackResult,
@@ -21,13 +21,13 @@ import type {
   ProjectId,
   ProjectRegisterResult,
   PtyId,
-  ReadSessionResult,
-  SessionAttachParams,
-  SessionAttachResult,
-  SessionHandoffDraftParams,
-  SessionHandoffDraftResult,
-  SessionImportParams,
-  SessionImportResult,
+  ThreadReadResult,
+  ThreadAttachParams,
+  ThreadAttachResult,
+  ThreadHandoffDraftParams,
+  ThreadHandoffDraftResult,
+  ThreadImportParams,
+  ThreadImportResult,
   Thread,
   ThreadCreateResult,
   ThreadId,
@@ -1715,14 +1715,14 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       });
   };
 
-  const draftHandoff = (params: SessionHandoffDraftParams): Promise<SessionHandoffDraftResult> =>
-    deps.connection.rpc("session.handoff_draft", params);
+  const draftHandoff = (params: ThreadHandoffDraftParams): Promise<ThreadHandoffDraftResult> =>
+    deps.connection.rpc("thread.handoff_draft", params);
 
-  const findSessions = (params: FindSessionParams): Promise<FindSessionResult> =>
-    deps.connection.rpc("session.find", params);
+  const findSessions = (params: ThreadFindParams): Promise<ThreadFindResult> =>
+    deps.connection.rpc("thread.find", params);
 
-  const readSession = (threadId: ThreadId, branchId?: string): Promise<ReadSessionResult> =>
-    deps.connection.rpc("session.read", {
+  const readSession = (threadId: ThreadId, branchId?: string): Promise<ThreadReadResult> =>
+    deps.connection.rpc("thread.read", {
       thread_id: threadId,
       ...(branchId?.trim() ? { branch_id: branchId.trim() } : {}),
     });
@@ -1855,17 +1855,17 @@ export function createCockpitActions(deps: CockpitActionDeps) {
 
   const pendingApprovalCommand = createPendingCommandTracker<ApprovalResolveResult>();
   const pendingHandoffCommand = createPendingCommandTracker<ThreadCreateResult>();
-  const pendingImportCommand = createPendingCommandTracker<SessionImportResult>();
-  const pendingAttachCommand = createPendingCommandTracker<SessionAttachResult>();
+  const pendingImportCommand = createPendingCommandTracker<ThreadImportResult>();
+  const pendingAttachCommand = createPendingCommandTracker<ThreadAttachResult>();
   const pendingRestackCommand = createPendingCommandTracker<GitRestackResult>();
 
   const importSession = (
-    params: Omit<SessionImportParams, "command_id">,
-  ): Promise<SessionImportResult> => {
+    params: Omit<ThreadImportParams, "command_id">,
+  ): Promise<ThreadImportResult> => {
     const fp = canonicalJson(params);
     return pendingImportCommand.run(fp, (commandId) =>
       deps.connection
-        .rpc("session.import", {
+        .rpc("thread.import", {
           command_id: commandId,
           ...params,
         })
@@ -1877,12 +1877,12 @@ export function createCockpitActions(deps: CockpitActionDeps) {
   };
 
   const attachCliSession = (
-    params: Omit<SessionAttachParams, "command_id">,
-  ): Promise<SessionAttachResult> => {
+    params: Omit<ThreadAttachParams, "command_id">,
+  ): Promise<ThreadAttachResult> => {
     const fp = canonicalJson(params);
     return pendingAttachCommand.run(fp, (commandId) =>
       deps.connection
-        .rpc("session.attach", {
+        .rpc("thread.attach", {
           command_id: commandId,
           ...params,
         })

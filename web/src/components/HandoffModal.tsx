@@ -2,8 +2,8 @@ import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import type {
   HarnessDescriptor,
   HarnessKind,
-  SessionHandoffDraftParams,
-  SessionHandoffDraftResult,
+  ThreadHandoffDraftParams,
+  ThreadHandoffDraftResult,
   Thread,
 } from "../generated/protocol";
 
@@ -31,9 +31,7 @@ export interface HandoffModalProps {
   readonly harnesses: readonly HarnessDescriptor[];
   readonly relevantFiles: readonly string[];
   readonly onClose: () => void;
-  readonly onGenerateDraft: (
-    params: SessionHandoffDraftParams,
-  ) => Promise<SessionHandoffDraftResult>;
+  readonly onGenerateDraft: (params: ThreadHandoffDraftParams) => Promise<ThreadHandoffDraftResult>;
   readonly onLaunch: (opts: HandoffLaunchOptions) => Promise<boolean> | void;
 }
 
@@ -41,7 +39,7 @@ export function HandoffModal(props: HandoffModalProps) {
   const [goal, setGoal] = createSignal("");
   const [targetHarnessId, setTargetHarnessId] = createSignal("");
   const [targetModel, setTargetModel] = createSignal("");
-  const [draft, setDraft] = createSignal<SessionHandoffDraftResult | null>(null);
+  const [draft, setDraft] = createSignal<ThreadHandoffDraftResult | null>(null);
   const [editedPrompt, setEditedPrompt] = createSignal("");
   const [generating, setGenerating] = createSignal(false);
   const [launching, setLaunching] = createSignal(false);
@@ -172,7 +170,7 @@ export function HandoffModal(props: HandoffModalProps) {
     setLaunching(true);
     setError(null);
     try {
-      const baseTitle = props.thread?.title ?? "Session";
+      const baseTitle = props.thread?.title ?? "Thread";
       const ok = await Promise.resolve(
         props.onLaunch({
           targetHarness: opt.kind,
@@ -294,7 +292,7 @@ export function HandoffModal(props: HandoffModalProps) {
 
             <div class="form-field">
               <label class="form-label" for="oap-handoff-goal">
-                Goal for the next session
+                Goal for the next thread
               </label>
               <textarea
                 ref={(el) => {

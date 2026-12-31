@@ -460,13 +460,51 @@ pub fn validate_restack_plan(
     })
 }
 
-/// Validates `opts`, constructs candidate commits purely inside the Git object database, and
-/// verifies byte-for-byte tree equality without modifying the working tree, index, or `HEAD`.
-pub fn prepare_restack_plan(
-    workspace_dir: &Path,
-    opts: &RestackOptions,
+impl ValidatedRestackPlan {
+    /// Reads the UTF-8 commit message (`%B`) for each resolved source commit in group `group_idx`.
+    pub fn read_group_source_messages(
+        &self,
+        group_idx: usize,
+    ) -> Result<Vec<String>, WorktreeError> {
+        let group = self
+            .resolved_groups
+            .get(group_idx)
+            .ok_or(WorktreeError::InvalidRef(
+                "restack group index out of range",
+            ))?;
+        let mut messages = Vec::with_capacity(group.commits.len());
+        for sha in &group.commits {
+            let out = git_cmd(&self.repo_root)?
+                .args([
+                    "-c",
+                    "i18n.logOutputEncoding=UTF-8",
+                    "show",
+                    "-s",
+                    "--no-show-signature",
+                    "--encoding=UTF-8",
+                    "--format=%B",
+                    sha,
+                ])
+                .output()?;
+            if !out.status.success() {
+                return Err(git_failed("show", &out.stderr));
+            }
+            let msg_bytes = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+            let message = String::from_utf8_lossy(msg_bytes)
+                .trim_end_matches('\n')
+                .to_owned();
+            messages.push(message);
+        }
+        Ok(messages)
+    }
+}
+
+/// Constructs candidate commits purely inside the Git object database from an already-validated
+/// [`ValidatedRestackPlan`] and verifies byte-for-byte tree equality without modifying the working
+/// tree, index, or `HEAD`.
+pub fn prepare_validated_restack_plan(
+    plan: ValidatedRestackPlan,
 ) -> Result<PreparedRestack, WorktreeError> {
-    let plan = validate_restack_plan(workspace_dir, opts)?;
     let raw_git_dir = git_output_bytes(&plan.repo_root, "rev-parse", &["--absolute-git-dir"])?;
     let git_dir = bytes_to_path_buf(raw_git_dir.strip_suffix(b"\n").unwrap_or(&raw_git_dir));
     let before_tree = resolve_rev(&plan.repo_root, &format!("{}^{{tree}}", plan.head_sha))?;
@@ -490,6 +528,16 @@ pub fn prepare_restack_plan(
         tree_sha: before_tree,
         new_commits,
     })
+}
+
+/// Validates `opts`, constructs candidate commits purely inside the Git object database, and
+/// verifies byte-for-byte tree equality without modifying the working tree, index, or `HEAD`.
+pub fn prepare_restack_plan(
+    workspace_dir: &Path,
+    opts: &RestackOptions,
+) -> Result<PreparedRestack, WorktreeError> {
+    let plan = validate_restack_plan(workspace_dir, opts)?;
+    prepare_validated_restack_plan(plan)
 }
 
 struct IndexLockGuard {

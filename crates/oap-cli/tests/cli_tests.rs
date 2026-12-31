@@ -1040,3 +1040,34 @@ fn inspect_json_includes_readonly_user_and_system_dirs_and_rejects_insecure_conf
             .is_some_and(|s| s.contains("bad-cfg/oap/AGENTS.md"))
     }));
 }
+
+#[test]
+fn cli_help_documents_thread_trailer_and_thread_memory_terminology() {
+    for sub in ["up", "server"] {
+        let out = Command::new(oap_bin())
+            .args([sub, "--help"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("--thread-trailer"),
+            "oap {sub} --help missing --thread-trailer: {stdout}"
+        );
+    }
+
+    let find_help = Command::new(oap_bin())
+        .args(["find", "--help"])
+        .output()
+        .unwrap();
+    assert!(find_help.status.success());
+    let find_stdout = String::from_utf8_lossy(&find_help.stdout);
+    assert!(
+        find_stdout.contains("thread memory"),
+        "oap find --help should say thread memory: {find_stdout}"
+    );
+    assert!(
+        !find_stdout.contains("session memory"),
+        "oap find --help should not say session memory: {find_stdout}"
+    );
+}
