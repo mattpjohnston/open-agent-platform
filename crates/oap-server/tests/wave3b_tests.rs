@@ -449,6 +449,7 @@ async fn harness_list_custom_acp_and_trust_grant_toctou_and_continuity() {
             harness_id: Some("claude".to_owned()),
             model: Some("model-b".to_owned()),
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -497,6 +498,7 @@ async fn harness_list_custom_acp_and_trust_grant_toctou_and_continuity() {
             harness_id: None,
             model: None,
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -669,6 +671,7 @@ async fn provider_lane_does_not_head_of_line_block_across_threads() {
             harness_id: None,
             model: None,
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -1068,6 +1071,7 @@ async fn ephemeral_turn_deltas_are_thread_scoped_and_flush_unfinalized_on_interr
             harness_id: None,
             model: None,
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -1143,6 +1147,7 @@ async fn ephemeral_turn_deltas_are_thread_scoped_and_flush_unfinalized_on_interr
             harness_id: None,
             model: None,
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )

@@ -451,6 +451,7 @@ async fn opus_l2_workspace_file_canary_blocks_checkpoint_and_git_commit_and_chor
                 model: None,
                 review_comment_ids: None,
                 harness_id: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -1371,6 +1372,7 @@ async fn astra_11_failed_send_turn_aborts_event_pump_and_evicts_session() {
                 model: None,
                 review_comment_ids: None,
                 harness_id: None,
+                clear_model: None,
             })
             .unwrap(),
         )

@@ -479,6 +479,7 @@ async fn opus_m3_m4_l3_binary_subdir_large_5mb_and_non_ascii_checkpoints_block_a
                 model: None,
                 review_comment_ids: None,
                 harness_id: None,
+                clear_model: None,
             })
             .unwrap(),
         )

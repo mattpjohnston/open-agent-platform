@@ -810,6 +810,10 @@ pub struct QueuedTurn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub model: Option<String>,
+    /// When `Some(true)`, clears the thread's persisted model override on dequeue so the CLI default applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub clear_model: Option<bool>,
     /// Current lifecycle state.
     pub state: QueuedTurnState,
     /// Enqueue timestamp in Unix milliseconds.

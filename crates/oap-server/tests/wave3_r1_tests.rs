@@ -470,6 +470,7 @@ async fn harness_switch_validates_target_capabilities_clears_session_id_and_pres
             harness_id: Some("codex".to_owned()),
             model: None,
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -523,6 +524,7 @@ async fn harness_switch_validates_target_capabilities_clears_session_id_and_pres
             harness_id: Some("codex".to_owned()),
             model: None,
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -710,6 +712,7 @@ async fn revert_clears_native_session_id_and_stale_resume_retries_fresh_with_sys
             harness_id: None,
             model: Some("model-a".to_owned()),
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -732,6 +735,7 @@ async fn revert_clears_native_session_id_and_stale_resume_retries_fresh_with_sys
             harness_id: None,
             model: Some("model-b".to_owned()),
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -958,6 +962,7 @@ async fn steer_during_session_startup_waits_and_succeeds() {
             harness_id: None,
             model: None,
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )

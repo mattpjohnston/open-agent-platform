@@ -687,6 +687,40 @@ describe("createCockpitActions P0/P1/P2 regressions", () => {
         result: { thread_id: "thr_1", turn_id: "trn_sw", disposition: "started" },
       });
       await switched;
+
+      // B1: clearModel sends clear_model: true and uses a fresh command_id distinct from setting a model.
+      h.drafts.patch("thr_1", { text: "Back to CLI default" }, true);
+      const clearedFirst = h.actions.sendPrompt(h.drafts.get("thr_1"), undefined, {
+        model: "gpt-5",
+      });
+      const clearedFirstRpc = h.findRpcs("thread.send").at(-1)!;
+      const setModelCmdId = (clearedFirstRpc.params as { command_id: string }).command_id;
+      window.dispatchEvent(new Event("offline"));
+      await clearedFirst;
+
+      h.connection.connect();
+      h.currentSocket().emitOpen();
+      h.currentSocket().emitServerFrame({
+        type: "connected",
+        version: "2.0.0",
+        event_log_id: "log_act",
+        latest_seq: 2,
+        server_time_ms: 1001,
+      });
+
+      const clearedRetry = h.actions.sendPrompt(h.drafts.get("thr_1"), undefined, {
+        clearModel: true,
+      });
+      const clearedRpc = h.findRpcs("thread.send").at(-1)!;
+      expect((clearedRpc.params as { command_id: string }).command_id).not.toBe(setModelCmdId);
+      expect(clearedRpc.params).toMatchObject({ clear_model: true });
+      expect((clearedRpc.params as { model?: string }).model).toBeUndefined();
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: clearedRpc.id,
+        result: { thread_id: "thr_1", turn_id: "trn_clr", disposition: "started" },
+      });
+      await clearedRetry;
     } finally {
       h.cleanup();
     }

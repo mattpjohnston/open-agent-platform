@@ -272,6 +272,10 @@ harness_id?: string,
  */
 model?: string,
 /**
+ * When `Some(true)`, clears the thread's persisted model override on dequeue so the CLI default applies.
+ */
+clear_model?: boolean,
+/**
  * Current lifecycle state.
  */
 state: QueuedTurnState,
@@ -1480,6 +1484,11 @@ harness_id?: string,
  * Optional model override.
  */
 model?: string,
+/**
+ * Clear any persisted thread model override and return to the CLI default.
+ * Mutually exclusive with a non-empty `model`.
+ */
+clear_model?: boolean,
 /**
  * Reserved for Phase 2 durable diff review comment references.
  *

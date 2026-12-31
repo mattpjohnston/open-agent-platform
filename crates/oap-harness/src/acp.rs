@@ -36,6 +36,9 @@ use crate::traits::{
 };
 
 const DEFAULT_ACP_CANCEL_TIMEOUT: Duration = Duration::from_millis(500);
+/// Default deadline across ACP `initialize`, `session/new|load`, and model configuration.
+/// Cold `opencode acp` / `agy acp` startup loads plugins and skill directories and can exceed 10s.
+pub const DEFAULT_ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Supported ACP agent CLI variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,6 +263,13 @@ fn extract_acp_model_config_option_id(result: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+fn has_acp_session_models(result: &Value) -> bool {
+    result
+        .get("models")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.contains_key("availableModels") || m.contains_key("currentModelId"))
 }
 
 /// Encodes `session/prompt` (optionally tagging `_meta.steering: true` for mid-turn steering).
@@ -611,6 +621,7 @@ pub struct AcpHarness {
     binary_override: Option<String>,
     args_override: Option<Vec<String>>,
     cancel_timeout: Duration,
+    handshake_timeout: Duration,
 }
 
 impl Default for AcpHarness {
@@ -627,6 +638,7 @@ impl AcpHarness {
             binary_override: None,
             args_override: None,
             cancel_timeout: DEFAULT_ACP_CANCEL_TIMEOUT,
+            handshake_timeout: DEFAULT_ACP_HANDSHAKE_TIMEOUT,
         }
     }
 
@@ -637,6 +649,7 @@ impl AcpHarness {
             binary_override: Some(binary.into()),
             args_override: None,
             cancel_timeout: DEFAULT_ACP_CANCEL_TIMEOUT,
+            handshake_timeout: DEFAULT_ACP_HANDSHAKE_TIMEOUT,
         }
     }
 
@@ -647,6 +660,7 @@ impl AcpHarness {
             binary_override: Some(binary.into()),
             args_override: Some(args),
             cancel_timeout: DEFAULT_ACP_CANCEL_TIMEOUT,
+            handshake_timeout: DEFAULT_ACP_HANDSHAKE_TIMEOUT,
         }
     }
 
@@ -655,6 +669,14 @@ impl AcpHarness {
     #[must_use]
     pub const fn with_cancel_timeout(mut self, timeout: Duration) -> Self {
         self.cancel_timeout = timeout;
+        self
+    }
+
+    /// Overrides the shared deadline covering ACP `initialize`, `session/new|load`, and initial
+    /// model configuration.
+    #[must_use]
+    pub const fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
         self
     }
 
@@ -919,11 +941,14 @@ impl Harness for AcpHarness {
         let (resolved_session_id, negotiated_caps, next_req_id) = match perform_acp_handshake(
             &mut stdin,
             &mut reader,
-            &cwd,
-            &init_line,
-            &cfg.thread_id,
-            cfg.native_session_id.as_deref(),
-            cfg.model.as_deref(),
+            AcpHandshakeRequest {
+                cwd: &cwd,
+                init_line: &init_line,
+                thread_id: &cfg.thread_id,
+                native_session_id: cfg.native_session_id.as_deref(),
+                model: cfg.model.as_deref(),
+                timeout: self.handshake_timeout,
+            },
         )
         .await
         {
@@ -991,8 +1016,6 @@ fn apply_acp_xdg_isolation(cmd: &mut Command) -> Result<Option<TempDir>, Harness
     Ok(Some(dir))
 }
 
-const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-
 #[allow(clippy::too_many_arguments)]
 async fn read_acp_handshake_response(
     reader: &mut LfLineReader<BufReader<tokio::process::ChildStdout>>,
@@ -1057,18 +1080,90 @@ fn ensure_acp_resume_supported(
     Ok(has_resume_id)
 }
 
+struct AcpModelSetup<'a> {
+    session_id: &'a str,
+    open_result: Option<&'a Value>,
+    caps: AcpCapabilitiesSummary,
+    model: &'a str,
+    next_req_id: u64,
+}
+
+async fn apply_acp_session_model(
+    stdin: &mut ChildStdin,
+    reader: &mut LfLineReader<BufReader<tokio::process::ChildStdout>>,
+    init_turn: &TurnId,
+    deadline: tokio::time::Instant,
+    mut setup: AcpModelSetup<'_>,
+) -> Result<u64, HarnessError> {
+    let mut used_config_option = false;
+    if let Some(config_id) = setup
+        .open_result
+        .and_then(extract_acp_model_config_option_id)
+    {
+        let opt_line = encode_acp_set_config_option(
+            setup.next_req_id,
+            setup.session_id,
+            &config_id,
+            setup.model,
+        )?;
+        stdin.write_all(opt_line.as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
+        let _ = read_acp_handshake_response(
+            reader,
+            init_turn,
+            setup.next_req_id,
+            deadline,
+            "ACP subprocess exited before session/set_config_option completed",
+            "ACP rejected requested model via session/set_config_option; check the model name",
+            "ACP session/set_config_option timed out",
+            false,
+        )
+        .await?;
+        setup.next_req_id += 1;
+        used_config_option = true;
+    }
+    let has_session_models =
+        !used_config_option && setup.open_result.is_some_and(has_acp_session_models);
+    if setup.caps.set_model || has_session_models {
+        let set_model_line =
+            encode_acp_set_model(setup.next_req_id, setup.session_id, setup.model)?;
+        stdin.write_all(set_model_line.as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
+        let _ = read_acp_handshake_response(
+            reader,
+            init_turn,
+            setup.next_req_id,
+            deadline,
+            "ACP subprocess exited before session/set_model completed",
+            "ACP rejected requested model via session/set_model; check the model name",
+            "ACP session/set_model timed out",
+            false,
+        )
+        .await?;
+        setup.next_req_id += 1;
+    }
+    Ok(setup.next_req_id)
+}
+
+struct AcpHandshakeRequest<'a> {
+    cwd: &'a Path,
+    init_line: &'a str,
+    thread_id: &'a oap_domain::ThreadId,
+    native_session_id: Option<&'a str>,
+    model: Option<&'a str>,
+    timeout: Duration,
+}
+
 async fn perform_acp_handshake(
     stdin: &mut ChildStdin,
     reader: &mut LfLineReader<BufReader<tokio::process::ChildStdout>>,
-    cwd: &Path,
-    init_line: &str,
-    thread_id: &oap_domain::ThreadId,
-    native_session_id: Option<&str>,
-    model: Option<&str>,
+    req: AcpHandshakeRequest<'_>,
 ) -> Result<(String, AcpCapabilitiesSummary, u64), HarnessError> {
     // Keep stdin open across initialize -> session/load|new -> optional session/set_model -> prompt!
-    let deadline = tokio::time::Instant::now() + ACP_HANDSHAKE_TIMEOUT;
-    stdin.write_all(init_line.as_bytes()).await?;
+    let deadline = tokio::time::Instant::now() + req.timeout;
+    stdin.write_all(req.init_line.as_bytes()).await?;
     stdin.write_all(b"\n").await?;
     stdin.flush().await?;
 
@@ -1087,15 +1182,21 @@ async fn perform_acp_handshake(
     )
     .await?;
     let negotiated_caps = init_caps.unwrap_or_default();
-    let is_resume = ensure_acp_resume_supported(native_session_id, negotiated_caps)?;
-    let open_line =
-        encode_acp_session_open_with_model(2, cwd, native_session_id, negotiated_caps, model)?;
+    let is_resume = ensure_acp_resume_supported(req.native_session_id, negotiated_caps)?;
+    let open_line = encode_acp_session_open_with_model(
+        2,
+        req.cwd,
+        req.native_session_id,
+        negotiated_caps,
+        req.model,
+    )?;
     stdin.write_all(open_line.as_bytes()).await?;
     stdin.write_all(b"\n").await?;
     stdin.flush().await?;
 
-    let mut resolved_session_id =
-        native_session_id.map_or_else(|| format!("acp_{thread_id}"), ToOwned::to_owned);
+    let mut resolved_session_id = req
+        .native_session_id
+        .map_or_else(|| format!("acp_{}", req.thread_id), ToOwned::to_owned);
     let (open_result, _) = read_acp_handshake_response(
         reader,
         &init_turn,
@@ -1117,52 +1218,21 @@ async fn perform_acp_handshake(
     }
 
     let mut next_req_id = 3u64;
-    if let Some(clean_model) = model.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(config_id) = open_result
-            .as_ref()
-            .and_then(extract_acp_model_config_option_id)
-        {
-            let opt_line = encode_acp_set_config_option(
+    if let Some(clean_model) = req.model.map(str::trim).filter(|s| !s.is_empty()) {
+        next_req_id = apply_acp_session_model(
+            stdin,
+            reader,
+            &init_turn,
+            deadline,
+            AcpModelSetup {
+                session_id: &resolved_session_id,
+                open_result: open_result.as_ref(),
+                caps: negotiated_caps,
+                model: clean_model,
                 next_req_id,
-                &resolved_session_id,
-                &config_id,
-                clean_model,
-            )?;
-            stdin.write_all(opt_line.as_bytes()).await?;
-            stdin.write_all(b"\n").await?;
-            stdin.flush().await?;
-            let _ = read_acp_handshake_response(
-                reader,
-                &init_turn,
-                next_req_id,
-                deadline,
-                "ACP subprocess exited before session/set_config_option completed",
-                "ACP session/set_config_option returned JSON-RPC error",
-                "ACP session/set_config_option timed out",
-                false,
-            )
-            .await?;
-            next_req_id += 1;
-        }
-        if negotiated_caps.set_model {
-            let set_model_line =
-                encode_acp_set_model(next_req_id, &resolved_session_id, clean_model)?;
-            stdin.write_all(set_model_line.as_bytes()).await?;
-            stdin.write_all(b"\n").await?;
-            stdin.flush().await?;
-            let _ = read_acp_handshake_response(
-                reader,
-                &init_turn,
-                next_req_id,
-                deadline,
-                "ACP subprocess exited before session/set_model completed",
-                "ACP session/set_model returned JSON-RPC error",
-                "ACP session/set_model timed out",
-                false,
-            )
-            .await?;
-            next_req_id += 1;
-        }
+            },
+        )
+        .await?;
     }
 
     Ok((resolved_session_id, negotiated_caps, next_req_id))

@@ -1430,7 +1430,7 @@ export function App(props: AppProps) {
                 void actions.createThread(wsId, {
                   harness: chosen?.kind,
                   harnessId: chosen?.id,
-                  model: defaultModel() || undefined,
+                  model: defaultModel().trim() || undefined,
                 });
               }}
               onCreateWorktreeThread={(projectId, workspace) => {
@@ -1438,7 +1438,7 @@ export function App(props: AppProps) {
                 void actions.createWorktreeThread(projectId, workspace, {
                   harness: chosen?.kind,
                   harnessId: chosen?.id,
-                  model: defaultModel() || undefined,
+                  model: defaultModel().trim() || undefined,
                 });
               }}
               onUnarchiveThread={(tid) =>
@@ -1493,6 +1493,9 @@ export function App(props: AppProps) {
                 const resolvedHarness = overrideHarnessId
                   ? harnesses().find((h) => h.id === overrideHarnessId)
                   : undefined;
+                const trimmedOverrideModel = overrideModel?.trim();
+                const shouldClearModel =
+                  overrideModel !== undefined && !trimmedOverrideModel && Boolean(thread?.model);
                 const sendPromise = actions.sendPrompt(drafts.get(tid ?? ""), undefined, {
                   ...(overrideHarnessId
                     ? {
@@ -1500,10 +1503,10 @@ export function App(props: AppProps) {
                         ...(resolvedHarness ? { harness: resolvedHarness.kind } : {}),
                       }
                     : {}),
-                  ...(overrideModel !== undefined
-                    ? { model: overrideModel || undefined }
-                    : thread?.model
-                      ? {}
+                  ...(trimmedOverrideModel
+                    ? { model: trimmedOverrideModel }
+                    : shouldClearModel
+                      ? { clearModel: true }
                       : {}),
                 });
                 void sendPromise.then(() => {

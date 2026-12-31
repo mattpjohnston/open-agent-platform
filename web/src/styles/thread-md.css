@@ -663,6 +663,11 @@
     font-size: 12px;
   }
 
+  .harness-model-input {
+    width: clamp(150px, 24ch, 260px);
+    max-width: 100%;
+  }
+
   .harness-meta {
     display: inline-flex;
     flex-wrap: wrap;

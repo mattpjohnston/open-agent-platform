@@ -359,9 +359,12 @@ fn is_expected_turn_inactive(
         .is_some_and(|t| !t.status.is_active())
 }
 
+const DEFAULT_STARTING_SESSION_WAIT: Duration =
+    Duration::from_secs(oap_harness::DEFAULT_ACP_HANDSHAKE_TIMEOUT.as_secs() * 2 + 10);
+
 async fn wait_for_starting_session(state: &Arc<AppState>, thread_id: &ThreadId) -> bool {
     // Allow enough time for a failed resume + single fresh-session retry to finish startup.
-    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let wait_deadline = tokio::time::Instant::now() + DEFAULT_STARTING_SESSION_WAIT;
     loop {
         let waiting = state
             .starting_sessions
@@ -1208,12 +1211,14 @@ async fn acquire_or_replace_session(
             Some(_) => {
                 let removed = guard.remove(thread_id);
                 let live_sid = removed.as_ref().and_then(|e| {
-                    HarnessKind::same_identity(
-                        e.harness,
-                        e.harness_id.as_deref(),
-                        harness_kind,
-                        harness_id.as_deref(),
-                    )
+                    let model_cleared = e.model.is_some() && model.is_none();
+                    (!model_cleared
+                        && HarnessKind::same_identity(
+                            e.harness,
+                            e.harness_id.as_deref(),
+                            harness_kind,
+                            harness_id.as_deref(),
+                        ))
                     .then(|| e.session.native_session_id())
                     .flatten()
                 });
@@ -3176,5 +3181,15 @@ async fn run_command_output_bridge(state: Arc<AppState>, mut shutdown_rx: watch:
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DEFAULT_STARTING_SESSION_WAIT;
+
+    #[test]
+    fn starting_session_wait_covers_two_acp_handshakes() {
+        assert!(DEFAULT_STARTING_SESSION_WAIT > oap_harness::DEFAULT_ACP_HANDSHAKE_TIMEOUT * 2);
     }
 }

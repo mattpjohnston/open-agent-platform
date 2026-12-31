@@ -430,6 +430,7 @@ async fn ws_round_trip_mock_harness_idempotency_approvals_and_pty() {
                 model: None,
                 review_comment_ids: None,
                 harness_id: None,
+                clear_model: None,
             })
             .unwrap(),
         },
@@ -492,6 +493,7 @@ async fn ws_round_trip_mock_harness_idempotency_approvals_and_pty() {
                 model: None,
                 review_comment_ids: None,
                 harness_id: None,
+                clear_model: None,
             })
             .unwrap(),
         },
@@ -522,6 +524,7 @@ async fn ws_round_trip_mock_harness_idempotency_approvals_and_pty() {
                 model: None,
                 review_comment_ids: None,
                 harness_id: None,
+                clear_model: None,
             })
             .unwrap(),
         },

@@ -472,6 +472,7 @@ async fn harness_switch_clears_old_model_and_queue_preserves_model() {
             harness_id: Some("codex".to_owned()),
             model: Some("gpt-5".to_owned()),
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -497,6 +498,7 @@ async fn harness_switch_clears_old_model_and_queue_preserves_model() {
             harness_id: Some("claude".to_owned()),
             model: None,
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -607,6 +609,7 @@ async fn transient_resume_error_preserves_native_session_id() {
             harness_id: None,
             model: Some("m2".to_owned()),
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -780,6 +783,7 @@ esac
             harness_id: None,
             model: None,
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -918,6 +922,7 @@ exit 1
             harness_id: None,
             model: None,
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -2210,6 +2215,7 @@ esac
             harness_id: None,
             model: None,
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -2459,6 +2465,7 @@ async fn stale_steer_bound_to_finished_turn_never_hits_later_turn() {
             harness_id: None,
             model: None,
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -2662,6 +2669,7 @@ esac
             harness_id: None,
             model: None,
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -3005,6 +3013,7 @@ esac
             harness_id: None,
             model: None,
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -3144,6 +3153,7 @@ esac
             harness_id: None,
             model: None,
             review_comment_ids: None,
+            clear_model: None,
         })
         .unwrap(),
     )

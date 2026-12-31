@@ -531,6 +531,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       readonly harness: string;
       readonly harnessId: string;
       readonly model: string;
+      readonly clearModel: boolean;
       readonly commandId: CommandId;
     }
   >();
@@ -1072,6 +1073,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       readonly harness?: HarnessKind;
       readonly harnessId?: string;
       readonly model?: string;
+      readonly clearModel?: boolean;
     },
   ): Promise<void> => {
     const id = threadIdOverride ?? deps.getSelectedThreadId();
@@ -1109,6 +1111,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     const reqHarness = options?.harness ?? "";
     const reqHarnessId = options?.harnessId ?? "";
     const reqModel = options?.model ?? "";
+    const reqClearModel = Boolean(options?.clearModel);
     const prevPending = pendingSendCommands.get(thread.id);
     const commandId =
       prevPending &&
@@ -1118,7 +1121,8 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       prevPending.interactionMode === interactionMode &&
       prevPending.harness === reqHarness &&
       prevPending.harnessId === reqHarnessId &&
-      prevPending.model === reqModel
+      prevPending.model === reqModel &&
+      prevPending.clearModel === reqClearModel
         ? prevPending.commandId
         : generateCommandId();
     pendingSendCommands.set(thread.id, {
@@ -1129,6 +1133,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       harness: reqHarness,
       harnessId: reqHarnessId,
       model: reqModel,
+      clearModel: reqClearModel,
       commandId,
     });
 
@@ -1143,6 +1148,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         ...(options?.harness ? { harness: options.harness } : {}),
         ...(options?.harnessId ? { harness_id: options.harnessId } : {}),
         ...(options?.model ? { model: options.model } : {}),
+        ...(reqClearModel ? { clear_model: true } : {}),
       })
       .then(() => {
         if (pendingSendCommands.get(thread.id)?.commandId === commandId) {

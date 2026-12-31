@@ -363,6 +363,7 @@ async fn exec_send_prompt<B: TuiBackend + ?Sized>(
         harness: Some(harness),
         harness_id: None,
         model,
+        clear_model: None,
         review_comment_ids: None,
     };
     match backend.send_prompt(params).await {

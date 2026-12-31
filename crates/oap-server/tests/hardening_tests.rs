@@ -694,6 +694,7 @@ async fn opus_m2_m3_m4_secret_backstop_streaming_fields_diff_canary_and_chore_ab
                 model: None,
                 review_comment_ids: None,
                 harness_id: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -795,6 +796,7 @@ async fn opus_m2_m3_m4_secret_backstop_streaming_fields_diff_canary_and_chore_ab
                 model: None,
                 review_comment_ids: None,
                 harness_id: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -1151,6 +1153,7 @@ async fn opus_m6_untrusted_workspace_configs_fail_closed_without_spawning_harnes
             model: None,
             review_comment_ids: None,
             harness_id: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -1176,6 +1179,7 @@ async fn opus_m6_untrusted_workspace_configs_fail_closed_without_spawning_harnes
             model: None,
             review_comment_ids: None,
             harness_id: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -1567,6 +1571,7 @@ async fn astra_3_12_13_15_start_ref_fail_closed_worktree_missing_git_and_retry_c
             model: None,
             review_comment_ids: None,
             harness_id: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -1768,6 +1773,7 @@ async fn astra_9_16_17_opus_m1_claude_interrupt_eviction_mode_switch_and_steer_r
             model: None,
             review_comment_ids: None,
             harness_id: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -1817,6 +1823,7 @@ async fn astra_9_16_17_opus_m1_claude_interrupt_eviction_mode_switch_and_steer_r
                 model: None,
                 review_comment_ids: None,
                 harness_id: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -1851,6 +1858,7 @@ async fn astra_9_16_17_opus_m1_claude_interrupt_eviction_mode_switch_and_steer_r
                 model: None,
                 review_comment_ids: None,
                 harness_id: None,
+                clear_model: None,
             })
             .unwrap(),
         )

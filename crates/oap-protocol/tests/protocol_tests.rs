@@ -107,6 +107,7 @@ fn sample_thread() -> Thread {
             model: None,
             state: QueuedTurnState::Queued,
             created_at_ms: 1_050,
+            clear_model: None,
         }],
         last_visited_at_ms: Some(1_100),
         last_completed_at_ms: Some(1_090),
@@ -842,6 +843,22 @@ fn all_24_rpc_methods_and_payloads_round_trip_cleanly() {
             harness_id: None,
             model: None,
             review_comment_ids: None,
+            clear_model: None,
+        }
+    );
+    assert_rt!(
+        ThreadSendParams,
+        ThreadSendParams {
+            command_id: cmd_id.clone(),
+            thread_id: thr_id.clone(),
+            prompt: "Reset model".to_owned(),
+            delivery_mode: Some(DeliveryMode::Steer),
+            interaction_mode: None,
+            harness: None,
+            harness_id: None,
+            model: None,
+            review_comment_ids: None,
+            clear_model: Some(true),
         }
     );
     assert_rt!(

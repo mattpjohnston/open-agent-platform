@@ -1,13 +1,29 @@
-import { For, Show, createMemo } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import type { HarnessDescriptor } from "../generated/protocol";
 
+const CUSTOM_MODEL_OPTION = "__oap_custom_model__";
+
 export interface HarnessPickerProps {
+  readonly threadId?: string;
   readonly harnesses: readonly HarnessDescriptor[];
   readonly selectedHarnessId: string;
   readonly selectedModel: string;
   readonly disabled?: boolean;
   readonly onSelectHarness: (harness: HarnessDescriptor) => void;
   readonly onSelectModel: (model: string) => void;
+}
+
+function modelPlaceholder(h: HarnessDescriptor | undefined): string {
+  if (!h) {
+    return "Model (CLI default)";
+  }
+  if (h.id === "pi" || h.id === "opencode") {
+    return "Model (e.g. provider/model)";
+  }
+  if (h.is_custom) {
+    return "Model (custom ACP default)";
+  }
+  return "Model (CLI default)";
 }
 
 function capabilityTags(h: HarnessDescriptor): readonly string[] {
@@ -31,8 +47,56 @@ function capabilityTags(h: HarnessDescriptor): readonly string[] {
 }
 
 export function HarnessPicker(props: HarnessPickerProps) {
+  const [customModeScopeKey, setCustomModeScopeKey] = createSignal<string | null>(null);
+  const [lastListedModelByScope, setLastListedModelByScope] = createSignal<
+    Readonly<Record<string, string | undefined>>
+  >({});
+  let modelSelectEl: HTMLSelectElement | undefined;
+  let modelInputEl: HTMLInputElement | undefined;
+  let pendingFocusTarget: "input" | "select" | null = null;
+
   const activeHarness = createMemo<HarnessDescriptor | undefined>(
     () => props.harnesses.find((h) => h.id === props.selectedHarnessId) ?? props.harnesses[0],
+  );
+
+  const pickerScopeKey = createMemo(
+    () => `${props.threadId ?? "__new__"}::${activeHarness()?.id ?? ""}`,
+  );
+
+  const isCustomModelMode = createMemo(() => {
+    const h = activeHarness();
+    if (!h || h.kind === "mock") {
+      return false;
+    }
+    const current = props.selectedModel.trim();
+    return (
+      h.models.length === 0 ||
+      customModeScopeKey() === pickerScopeKey() ||
+      (current.length > 0 && !h.models.includes(current))
+    );
+  });
+
+  createEffect(
+    () => isCustomModelMode(),
+    (customMode) => {
+      const target = pendingFocusTarget;
+      pendingFocusTarget = null;
+      if (!target) {
+        return;
+      }
+      const focusTarget = () => {
+        if (target === "input" && customMode) {
+          modelInputEl?.focus();
+        } else if (target === "select" && !customMode) {
+          modelSelectEl?.focus();
+        }
+      };
+      if ((target === "input" && modelInputEl) || (target === "select" && modelSelectEl)) {
+        focusTarget();
+      } else {
+        queueMicrotask(focusTarget);
+      }
+    },
   );
 
   const caps = createMemo(() => {
@@ -51,6 +115,8 @@ export function HarnessPicker(props: HarnessPickerProps) {
           onChange={(ev) => {
             const next = props.harnesses.find((h) => h.id === ev.currentTarget.value);
             if (next) {
+              pendingFocusTarget = null;
+              setCustomModeScopeKey(null);
               props.onSelectHarness(next);
             }
           }}
@@ -66,18 +132,87 @@ export function HarnessPicker(props: HarnessPickerProps) {
           </For>
         </select>
 
-        <Show when={(activeHarness()?.models.length ?? 0) > 0}>
-          <select
-            class="harness-select mono"
-            aria-label="Model"
-            disabled={Boolean(props.disabled)}
-            value={props.selectedModel || activeHarness()?.default_model || ""}
-            onChange={(ev) => props.onSelectModel(ev.currentTarget.value)}
+        <Show when={activeHarness()?.kind !== "mock"}>
+          <Show
+            when={isCustomModelMode()}
+            fallback={
+              <select
+                ref={(el) => {
+                  modelSelectEl = el;
+                }}
+                class="harness-select mono"
+                aria-label="Model"
+                disabled={Boolean(props.disabled)}
+                value={props.selectedModel || activeHarness()?.default_model || ""}
+                onChange={(ev) => {
+                  const h = activeHarness();
+                  const scopeKey = pickerScopeKey();
+                  const next = ev.currentTarget.value;
+                  if (next === CUSTOM_MODEL_OPTION) {
+                    const cur = props.selectedModel.trim() || h?.default_model || "";
+                    if (cur && h?.models.includes(cur)) {
+                      setLastListedModelByScope((prev) => ({ ...prev, [scopeKey]: cur }));
+                    }
+                    pendingFocusTarget = "input";
+                    setCustomModeScopeKey(scopeKey);
+                  } else {
+                    setLastListedModelByScope((prev) => ({ ...prev, [scopeKey]: next }));
+                    pendingFocusTarget = null;
+                    setCustomModeScopeKey(null);
+                    props.onSelectModel(next);
+                  }
+                }}
+              >
+                <For each={activeHarness()?.models ?? []}>
+                  {(model) => <option value={model}>{model}</option>}
+                </For>
+                <option value={CUSTOM_MODEL_OPTION}>Custom model...</option>
+              </select>
+            }
           >
-            <For each={activeHarness()?.models ?? []}>
-              {(model) => <option value={model}>{model}</option>}
-            </For>
-          </select>
+            <input
+              ref={(el) => {
+                modelInputEl = el;
+              }}
+              type="text"
+              class="harness-select harness-model-input mono"
+              aria-label="Model"
+              data-testid="harness-model-input"
+              placeholder={modelPlaceholder(activeHarness())}
+              disabled={Boolean(props.disabled)}
+              value={props.selectedModel}
+              onInput={(ev) => {
+                const h = activeHarness();
+                const scopeKey = pickerScopeKey();
+                if (h && h.models.length > 0 && customModeScopeKey() !== scopeKey) {
+                  setCustomModeScopeKey(scopeKey);
+                }
+                props.onSelectModel(ev.currentTarget.value);
+              }}
+            />
+            <Show when={(activeHarness()?.models.length ?? 0) > 0}>
+              <button
+                type="button"
+                class="btn btn-sm"
+                aria-label="Choose listed model"
+                disabled={Boolean(props.disabled)}
+                onClick={() => {
+                  const h = activeHarness();
+                  const scopeKey = pickerScopeKey();
+                  const saved = lastListedModelByScope()[scopeKey];
+                  const restore =
+                    saved && h?.models.includes(saved)
+                      ? saved
+                      : (h?.default_model ?? h?.models[0] ?? "");
+                  pendingFocusTarget = "select";
+                  setCustomModeScopeKey(null);
+                  props.onSelectModel(restore);
+                }}
+              >
+                List
+              </button>
+            </Show>
+          </Show>
         </Show>
 
         <Show when={activeHarness()}>

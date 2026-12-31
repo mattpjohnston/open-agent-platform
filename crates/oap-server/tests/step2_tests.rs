@@ -1904,6 +1904,7 @@ async fn h3_pre_dispatch_cancel_and_stale_turn_interrupt_and_m7_harness_switch()
                 harness: None,
                 model: None,
                 harness_id: None,
+                clear_model: false,
             },
             20,
         )
@@ -1984,6 +1985,7 @@ async fn h3_pre_dispatch_cancel_and_stale_turn_interrupt_and_m7_harness_switch()
                 model: None,
                 review_comment_ids: None,
                 harness_id: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -2065,6 +2067,7 @@ async fn h3_pre_dispatch_cancel_and_stale_turn_interrupt_and_m7_harness_switch()
                 model: None,
                 review_comment_ids: None,
                 harness_id: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -2349,6 +2352,7 @@ async fn h6_m1_m2_l1_checkpoint_failed_queued_auto_start_turn_diff_and_review_co
             model: None,
             review_comment_ids: Some(vec!["rc_1".to_owned()]),
             harness_id: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -2372,6 +2376,7 @@ async fn h6_m1_m2_l1_checkpoint_failed_queued_auto_start_turn_diff_and_review_co
                 model: None,
                 review_comment_ids: None,
                 harness_id: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -2397,6 +2402,7 @@ async fn h6_m1_m2_l1_checkpoint_failed_queued_auto_start_turn_diff_and_review_co
                 model: None,
                 review_comment_ids: None,
                 harness_id: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -2498,6 +2504,7 @@ async fn h6_m1_m2_l1_checkpoint_failed_queued_auto_start_turn_diff_and_review_co
                 model: None,
                 review_comment_ids: None,
                 harness_id: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -2553,6 +2560,7 @@ async fn h6_m1_m2_l1_checkpoint_failed_queued_auto_start_turn_diff_and_review_co
             model: None,
             review_comment_ids: None,
             harness_id: None,
+            clear_model: None,
         })
         .unwrap(),
     )
@@ -2840,6 +2848,7 @@ done
                 harness: Some(HarnessKind::Acp),
                 model: None,
                 harness_id: Some("opencode".to_owned()),
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -2907,6 +2916,7 @@ done
                 harness: Some(HarnessKind::Acp),
                 model: None,
                 harness_id: Some("opencode".to_owned()),
+                clear_model: None,
             })
             .unwrap(),
         )

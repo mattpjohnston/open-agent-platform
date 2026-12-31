@@ -1132,6 +1132,7 @@ export function ThreadComposer(props: ThreadComposerProps) {
           }
         >
           <HarnessPicker
+            threadId={props.threadId}
             harnesses={props.harnesses!}
             selectedHarnessId={props.selectedHarnessId ?? ""}
             selectedModel={props.selectedModel ?? ""}

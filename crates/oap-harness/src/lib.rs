@@ -15,10 +15,10 @@ pub mod traits;
 
 pub use acp::{
     AcpAgentVariant, AcpAssistantTextTracker, AcpCapabilitiesSummary, AcpHarness, AcpInboundFrame,
-    encode_acp_initialize, encode_acp_permission_response, encode_acp_prompt,
-    encode_acp_prompt_with_model, encode_acp_session_open, encode_acp_session_open_with_model,
-    encode_acp_set_config_option, encode_acp_set_model, parse_acp_json_line,
-    parse_acp_json_line_with_session,
+    DEFAULT_ACP_HANDSHAKE_TIMEOUT, encode_acp_initialize, encode_acp_permission_response,
+    encode_acp_prompt, encode_acp_prompt_with_model, encode_acp_session_open,
+    encode_acp_session_open_with_model, encode_acp_set_config_option, encode_acp_set_model,
+    parse_acp_json_line, parse_acp_json_line_with_session,
 };
 pub use claude::{
     ClaudeArgsConfig, ClaudeHarness, ClaudePermissionMode, encode_claude_user_turn,

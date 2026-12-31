@@ -164,6 +164,7 @@ fn seeded_state() -> AppState {
         model: None,
         state: QueuedTurnState::Queued,
         created_at_ms: 3_000,
+        clear_model: None,
     });
     t_queue.updated_at_ms = 3_000;
 

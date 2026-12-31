@@ -403,6 +403,7 @@ fn read_session_keeps_edited_records_and_tool_outcomes_after_pruning() -> TestRe
             harness: None,
             model: None,
             harness_id: None,
+            clear_model: false,
         },
         4_000,
     )?;

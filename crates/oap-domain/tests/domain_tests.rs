@@ -409,6 +409,7 @@ fn both_steer_commands_record_each_prompt_once_on_the_running_turn() {
             harness: None,
             model: None,
             harness_id: None,
+            clear_model: false,
         },
         DomainCommand::SteerThread {
             command_id: cid("cmd_steer"),
@@ -494,6 +495,7 @@ fn approval_pending_blocks_send_and_resolution_broadcasts_dismissal() {
         harness: None,
         model: None,
         harness_id: None,
+        clear_model: false,
     };
     let err = Orchestrator::decide(&state, blocked_send, 2_200).unwrap_err();
     assert_eq!(err, DomainError::ApprovalPending);
@@ -741,6 +743,7 @@ fn checkpoint_barrier_queue_mutations_and_context_edit_validation() {
         harness: None,
         model: None,
         harness_id: None,
+        clear_model: false,
     };
     assert_eq!(
         Orchestrator::decide(&state, blocked_by_ckpt, 3_450).unwrap_err(),
@@ -759,6 +762,7 @@ fn checkpoint_barrier_queue_mutations_and_context_edit_validation() {
         harness: None,
         model: None,
         harness_id: None,
+        clear_model: false,
     };
     let dec = Orchestrator::decide(&state, queued.clone(), 3_460).unwrap();
     assert!(matches!(
@@ -890,6 +894,7 @@ fn checkpoint_failed_keeps_barrier_active_and_recovery_clears_it() {
         harness: None,
         model: None,
         harness_id: None,
+        clear_model: false,
     };
     assert_eq!(
         Orchestrator::decide(&state, blocked, 1_250).unwrap_err(),
@@ -956,6 +961,7 @@ fn checkpoint_captured_auto_progresses_oldest_queued_turn_and_strands_if_approva
             harness: None,
             model: None,
             harness_id: None,
+            clear_model: false,
         };
         let dec = Orchestrator::decide(&state, q.clone(), 1_050).unwrap();
         state.apply_decision(&q, &dec);
@@ -1202,6 +1208,7 @@ fn duplicate_checkpoint_captured_for_finalized_turn_is_rejected_and_prevents_dou
             harness: None,
             model: None,
             harness_id: None,
+            clear_model: false,
         };
         let dec = Orchestrator::decide(&state, q.clone(), 1_050).unwrap();
         state.apply_decision(&q, &dec);
@@ -1590,6 +1597,7 @@ fn harness_capabilities_enforce_plan_mode_and_mid_turn_steer() {
         harness: None,
         model: None,
         harness_id: None,
+        clear_model: false,
     };
     assert!(matches!(
         Orchestrator::decide(&state, send_plan, 2_060).unwrap_err(),
@@ -1660,6 +1668,7 @@ fn harness_capabilities_enforce_plan_mode_and_mid_turn_steer() {
         harness: None,
         model: None,
         harness_id: None,
+        clear_model: false,
     };
     let err = Orchestrator::decide(&state, active_steer_send, 2_120).unwrap_err();
     assert!(matches!(err, DomainError::UnsupportedCapability(_)));
@@ -1681,6 +1690,7 @@ fn harness_capabilities_enforce_plan_mode_and_mid_turn_steer() {
         harness: None,
         model: None,
         harness_id: None,
+        clear_model: false,
     };
     let dec = Orchestrator::decide(&state, active_queue_send, 2_130).unwrap();
     assert!(matches!(
@@ -1703,6 +1713,7 @@ fn harness_capabilities_enforce_plan_mode_and_mid_turn_steer() {
         harness: Some(HarnessKind::Codex),
         model: None,
         harness_id: None,
+        clear_model: false,
     };
     assert!(matches!(
         Orchestrator::decide(&state, bad_switch, 2_140).unwrap_err(),
@@ -1746,6 +1757,7 @@ fn queued_plan_prompt_on_build_thread_starts_in_plan_mode_and_strands_if_unsuppo
         harness: None,
         model: None,
         harness_id: None,
+        clear_model: false,
     };
     let dec = Orchestrator::decide(&state, queue_plan.clone(), 1_050).unwrap();
     state.apply_decision(&queue_plan, &dec);
@@ -1824,6 +1836,7 @@ fn queued_plan_prompt_on_build_thread_starts_in_plan_mode_and_strands_if_unsuppo
         harness: None,
         model: None,
         harness_id: None,
+        clear_model: false,
     };
     let dec = Orchestrator::decide(&state, queue_plan2.clone(), 1_250).unwrap();
     state.apply_decision(&queue_plan2, &dec);
@@ -1909,6 +1922,7 @@ fn queued_prompts_snapshot_effective_interaction_mode_across_intervening_mode_ch
         harness: None,
         model: None,
         harness_id: None,
+        clear_model: false,
     };
     let dec = Orchestrator::decide(&state, queue_a.clone(), 1_010).unwrap();
     state.apply_decision(&queue_a, &dec);
@@ -1925,6 +1939,7 @@ fn queued_prompts_snapshot_effective_interaction_mode_across_intervening_mode_ch
         harness: None,
         model: None,
         harness_id: None,
+        clear_model: false,
     };
     let dec = Orchestrator::decide(&state, queue_b.clone(), 1_020).unwrap();
     state.apply_decision(&queue_b, &dec);
@@ -2158,6 +2173,7 @@ fn fork_and_revert_thread_enforce_invariants_and_idempotency() {
         harness: None,
         model: None,
         harness_id: None,
+        clear_model: false,
     };
     let dec = Orchestrator::decide(&state, send2.clone(), 1_200).unwrap();
     state.apply_decision(&send2, &dec);
@@ -2361,6 +2377,7 @@ fn queued_provider_switch_without_harness_id_preserves_target_harness_and_model(
         harness: Some(HarnessKind::Codex),
         model: Some("gpt-5-codex".to_owned()),
         harness_id: None,
+        clear_model: false,
     };
     let dec = Orchestrator::decide(&state, q_active.clone(), 1_020).unwrap();
     state.apply_decision(&q_active, &dec);
@@ -2390,6 +2407,7 @@ fn queued_provider_switch_without_harness_id_preserves_target_harness_and_model(
         harness: Some(HarnessKind::Pi),
         model: Some("pi-fast".to_owned()),
         harness_id: None,
+        clear_model: false,
     };
     let dec = Orchestrator::decide(&state, q_barrier.clone(), 1_040).unwrap();
     state.apply_decision(&q_barrier, &dec);
@@ -2489,6 +2507,7 @@ fn steer_turn_outbox_effect_binds_active_turn_id() {
         harness: None,
         model: None,
         harness_id: None,
+        clear_model: false,
     };
     let dec = Orchestrator::decide(&state, send_steer, 1_010).unwrap();
     assert!(dec.effects.iter().any(|ef| matches!(
@@ -2790,4 +2809,268 @@ fn set_triage_covers_pin_snooze_unsnooze_woke_settle_archive_and_section_precede
     );
     assert!(!t.archived);
     assert_eq!(t.section, ThreadSection::Pinned);
+}
+
+#[test]
+fn send_prompt_clear_model_resets_model_and_native_session_for_immediate_and_queued_turns() {
+    let mut state = DomainSnapshot::default();
+    let run = |s: &mut DomainSnapshot, cmd: DomainCommand, ts: u64| {
+        let dec = Orchestrator::decide(s, cmd.clone(), ts).unwrap();
+        s.apply_decision(&cmd, &dec);
+        dec
+    };
+    run(
+        &mut state,
+        DomainCommand::RegisterProject {
+            command_id: cid("cmd_cm_proj"),
+            project_id: ProjectId::new("proj_cm").unwrap(),
+            default_workspace_id: WorkspaceId::new("ws_cm").unwrap(),
+            root_path: "/tmp/cm".to_owned(),
+            name: None,
+            default_trust_mode: Some(TrustMode::NativeLocal),
+            default_harness: Some(HarnessKind::Pi),
+            harness_id: Some("pi".to_owned()),
+        },
+        1_000,
+    );
+
+    run(
+        &mut state,
+        DomainCommand::CreateThread {
+            command_id: cid("cmd_cm_thr"),
+            thread_id: tid("thr_cm"),
+            initial_turn_id: None,
+            workspace_id: WorkspaceId::new("ws_cm").unwrap(),
+            title: Some("Clear model".to_owned()),
+            harness: Some(HarnessKind::Pi),
+            harness_id: Some("pi".to_owned()),
+            model: Some("openrouter/~deepseek/deepseek-flash-latest".to_owned()),
+            interaction_mode: Some(InteractionMode::Build),
+            activity_verbosity: None,
+            parent_thread_id: None,
+            group_id: None,
+            initial_prompt: None,
+            priority_class: PriorityClass::Craft,
+        },
+        1_100,
+    );
+    state
+        .threads
+        .get_mut(&tid("thr_cm"))
+        .unwrap()
+        .native_session_id = Some("sess_old".to_owned());
+
+    // Setting both model and clear_model fails closed with InvalidParams.
+    let err = Orchestrator::decide(
+        &state,
+        DomainCommand::SendPrompt {
+            command_id: cid("cmd_cm_bad"),
+            thread_id: tid("thr_cm"),
+            turn_id: turn_id("trn_cm_bad"),
+            queue_item_id: "q_bad".to_owned(),
+            prompt: "bad".to_owned(),
+            delivery_mode: DeliveryMode::Steer,
+            interaction_mode: None,
+            harness: None,
+            harness_id: None,
+            model: Some("other-model".to_owned()),
+            clear_model: true,
+        },
+        1_200,
+    )
+    .unwrap_err();
+    assert!(matches!(err, DomainError::InvalidParams(_)), "{err:?}");
+
+    // Immediate clear_model resets model and clears native_session_id.
+    let d_clear = run(
+        &mut state,
+        DomainCommand::SendPrompt {
+            command_id: cid("cmd_cm_imm"),
+            thread_id: tid("thr_cm"),
+            turn_id: turn_id("trn_cm_1"),
+            queue_item_id: "q_1".to_owned(),
+            prompt: "back to default".to_owned(),
+            delivery_mode: DeliveryMode::Steer,
+            interaction_mode: None,
+            harness: None,
+            harness_id: None,
+            model: None,
+            clear_model: true,
+        },
+        1_300,
+    );
+    let thr = state.threads.get(&tid("thr_cm")).unwrap();
+    assert_eq!(thr.model, None);
+    assert_eq!(thr.native_session_id, None);
+    assert!(
+        d_clear
+            .events
+            .iter()
+            .any(|e| matches!(e, DomainEvent::TurnStarted { model: None, .. }))
+    );
+
+    // Calling clear_model when model is already None preserves native_session_id.
+    run(
+        &mut state,
+        DomainCommand::RecordTurnCompleted {
+            command_id: cid("cmd_cm_done1"),
+            thread_id: tid("thr_cm"),
+            turn_id: turn_id("trn_cm_1"),
+            status: TurnCompletionStatus::Succeeded,
+            summary: None,
+            error_code: None,
+            quiet: false,
+            duration_ms: 10,
+        },
+        1_400,
+    );
+    run(
+        &mut state,
+        DomainCommand::RecordCheckpointCaptured {
+            command_id: cid("cmd_cm_ckpt1"),
+            thread_id: tid("thr_cm"),
+            turn_id: turn_id("trn_cm_1"),
+            git_ref: "refs/oap/checkpoints/thr_cm/trn_cm_1".to_owned(),
+            diff_sha256: "deadbeef".to_owned(),
+            files_changed: 0,
+            insertions: 0,
+            deletions: 0,
+            excluded_base_drift_files: vec![],
+            skipped_non_git: true,
+            next_turn_id: None,
+        },
+        1_410,
+    );
+    state
+        .threads
+        .get_mut(&tid("thr_cm"))
+        .unwrap()
+        .native_session_id = Some("sess_default".to_owned());
+    run(
+        &mut state,
+        DomainCommand::SendPrompt {
+            command_id: cid("cmd_cm_noop"),
+            thread_id: tid("thr_cm"),
+            turn_id: turn_id("trn_cm_2"),
+            queue_item_id: "q_2".to_owned(),
+            prompt: "still default".to_owned(),
+            delivery_mode: DeliveryMode::Steer,
+            interaction_mode: None,
+            harness: None,
+            harness_id: None,
+            model: None,
+            clear_model: true,
+        },
+        1_500,
+    );
+    let thr = state.threads.get(&tid("thr_cm")).unwrap();
+    assert_eq!(thr.model, None);
+    assert_eq!(thr.native_session_id.as_deref(), Some("sess_default"));
+
+    // Queued clear_model clears a model on dequeue.
+    run(
+        &mut state,
+        DomainCommand::RecordTurnCompleted {
+            command_id: cid("cmd_cm_done2"),
+            thread_id: tid("thr_cm"),
+            turn_id: turn_id("trn_cm_2"),
+            status: TurnCompletionStatus::Succeeded,
+            summary: None,
+            error_code: None,
+            quiet: false,
+            duration_ms: 10,
+        },
+        1_600,
+    );
+    run(
+        &mut state,
+        DomainCommand::RecordCheckpointCaptured {
+            command_id: cid("cmd_cm_ckpt2"),
+            thread_id: tid("thr_cm"),
+            turn_id: turn_id("trn_cm_2"),
+            git_ref: "refs/oap/checkpoints/thr_cm/trn_cm_2".to_owned(),
+            diff_sha256: "deadbeef".to_owned(),
+            files_changed: 0,
+            insertions: 0,
+            deletions: 0,
+            excluded_base_drift_files: vec![],
+            skipped_non_git: true,
+            next_turn_id: None,
+        },
+        1_610,
+    );
+    run(
+        &mut state,
+        DomainCommand::SendPrompt {
+            command_id: cid("cmd_cm_set"),
+            thread_id: tid("thr_cm"),
+            turn_id: turn_id("trn_cm_3"),
+            queue_item_id: "q_3".to_owned(),
+            prompt: "use custom".to_owned(),
+            delivery_mode: DeliveryMode::Steer,
+            interaction_mode: None,
+            harness: None,
+            harness_id: None,
+            model: Some("custom-model".to_owned()),
+            clear_model: false,
+        },
+        1_700,
+    );
+    run(
+        &mut state,
+        DomainCommand::SendPrompt {
+            command_id: cid("cmd_cm_q"),
+            thread_id: tid("thr_cm"),
+            turn_id: turn_id("trn_cm_unused"),
+            queue_item_id: "q_clear".to_owned(),
+            prompt: "queued reset".to_owned(),
+            delivery_mode: DeliveryMode::Queue,
+            interaction_mode: None,
+            harness: None,
+            harness_id: None,
+            model: None,
+            clear_model: true,
+        },
+        1_800,
+    );
+    run(
+        &mut state,
+        DomainCommand::RecordTurnCompleted {
+            command_id: cid("cmd_cm_done3"),
+            thread_id: tid("thr_cm"),
+            turn_id: turn_id("trn_cm_3"),
+            status: TurnCompletionStatus::Succeeded,
+            summary: None,
+            error_code: None,
+            quiet: false,
+            duration_ms: 10,
+        },
+        1_900,
+    );
+    let d_ckpt3 = run(
+        &mut state,
+        DomainCommand::RecordCheckpointCaptured {
+            command_id: cid("cmd_cm_ckpt3"),
+            thread_id: tid("thr_cm"),
+            turn_id: turn_id("trn_cm_3"),
+            git_ref: "refs/oap/checkpoints/thr_cm/trn_cm_3".to_owned(),
+            diff_sha256: "deadbeef".to_owned(),
+            files_changed: 0,
+            insertions: 0,
+            deletions: 0,
+            excluded_base_drift_files: vec![],
+            skipped_non_git: true,
+            next_turn_id: Some(turn_id("trn_cm_4")),
+        },
+        1_910,
+    );
+    let thr = state.threads.get(&tid("thr_cm")).unwrap();
+    assert_eq!(thr.model, None);
+    assert_eq!(thr.native_session_id, None);
+    assert!(
+        d_ckpt3
+            .events
+            .iter()
+            .any(|e| matches!(e, DomainEvent::TurnStarted { model: None, .. }))
+    );
 }

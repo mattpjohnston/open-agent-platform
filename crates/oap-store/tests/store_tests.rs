@@ -1330,6 +1330,7 @@ fn commit_decision_with_outbox_ack_is_atomic_and_rolls_back_on_missing_outbox() 
             harness: None,
             model: None,
             harness_id: None,
+            clear_model: false,
         },
         b"oa-q1",
         1_150,

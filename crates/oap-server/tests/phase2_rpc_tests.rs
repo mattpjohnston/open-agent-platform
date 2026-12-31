@@ -648,6 +648,7 @@ async fn git_restack_idempotency_conflict_canary_and_revert_guard() {
                 model: None,
                 review_comment_ids: None,
                 harness_id: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -2261,6 +2262,7 @@ done
                 harness_id: None,
                 model: None,
                 review_comment_ids: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -2320,6 +2322,7 @@ done
                 harness_id: None,
                 model: None,
                 review_comment_ids: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -2487,6 +2490,7 @@ done
                 harness_id: None,
                 model: None,
                 review_comment_ids: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -2546,6 +2550,7 @@ done
                 harness_id: None,
                 model: None,
                 review_comment_ids: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -2728,6 +2733,7 @@ esac
                 harness_id: None,
                 model: None,
                 review_comment_ids: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -2833,6 +2839,7 @@ esac
                 harness_id: None,
                 model: None,
                 review_comment_ids: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -2986,6 +2993,7 @@ done
                 harness_id: None,
                 model: None,
                 review_comment_ids: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -3033,6 +3041,7 @@ done
                     harness_id: None,
                     model: None,
                     review_comment_ids: None,
+                    clear_model: None,
                 })
                 .unwrap(),
             )
@@ -3067,6 +3076,7 @@ done
                 harness_id: None,
                 model: None,
                 review_comment_ids: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -3105,6 +3115,7 @@ done
                 harness_id: None,
                 model: None,
                 review_comment_ids: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -3159,6 +3170,7 @@ done
                 harness_id: None,
                 model: None,
                 review_comment_ids: None,
+                clear_model: None,
             })
             .unwrap(),
         )

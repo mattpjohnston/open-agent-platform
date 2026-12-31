@@ -1246,6 +1246,7 @@ fn handle_thread_send(state: &Arc<AppState>, params: Value) -> Result<Value, Rpc
         harness: req.harness,
         harness_id: req.harness_id,
         model: req.model,
+        clear_model: req.clear_model.unwrap_or(false),
     };
 
     let (outcome, _) = state.decide_and_commit(cmd, payload_sha256, |receipt| match receipt {

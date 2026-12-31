@@ -541,6 +541,11 @@ pub struct ThreadSendParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub model: Option<String>,
+    /// Clear any persisted thread model override and return to the CLI default.
+    /// Mutually exclusive with a non-empty `model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub clear_model: Option<bool>,
     /// Reserved for Phase 2 durable diff review comment references.
     ///
     /// **Phase 1 fail-closed contract:** supplying a non-empty `review_comment_ids` list MUST

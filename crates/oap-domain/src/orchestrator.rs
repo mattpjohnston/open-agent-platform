@@ -535,6 +535,8 @@ pub enum DomainCommand {
         harness_id: Option<String>,
         /// Optional model override.
         model: Option<String>,
+        /// When `true`, clears any persisted thread model override and returns to the CLI default.
+        clear_model: bool,
     },
     /// Inject a steering prompt into an actively running turn.
     SteerThread {
@@ -1311,6 +1313,7 @@ impl Orchestrator {
                 harness,
                 harness_id,
                 model,
+                clear_model,
             } => Self::decide_send_prompt(
                 state,
                 SendPromptArgs {
@@ -1324,6 +1327,7 @@ impl Orchestrator {
                     harness,
                     harness_id,
                     model,
+                    clear_model,
                 },
                 now_ms,
             ),
@@ -2048,6 +2052,11 @@ impl Orchestrator {
             .clone()
             .map(|m| m.trim().to_owned())
             .filter(|m| !m.is_empty());
+        if args.clear_model && normalized_model.is_some() {
+            return Err(DomainError::InvalidParams(
+                "cannot set both model and clear_model",
+            ));
+        }
 
         let queued_harness = args.harness.or_else(|| {
             normalized_harness_id
@@ -2061,14 +2070,17 @@ impl Orchestrator {
                 DeliveryMode::Queue => enqueue_prompt_on_thread(
                     state,
                     existing,
-                    args.command_id,
-                    args.queue_item_id,
-                    prompt,
-                    args.delivery_mode,
-                    effective_interaction_mode,
-                    queued_harness,
-                    normalized_harness_id,
-                    normalized_model,
+                    EnqueuePromptArgs {
+                        command_id: args.command_id,
+                        queue_item_id: args.queue_item_id,
+                        prompt,
+                        delivery_mode: args.delivery_mode,
+                        effective_interaction_mode,
+                        harness: queued_harness,
+                        harness_id: normalized_harness_id,
+                        model: normalized_model,
+                        clear_model: args.clear_model,
+                    },
                     now_ms,
                 ),
             };
@@ -2092,14 +2104,17 @@ impl Orchestrator {
                 DeliveryMode::Queue => enqueue_prompt_on_thread(
                     state,
                     existing,
-                    args.command_id,
-                    args.queue_item_id,
-                    prompt,
-                    args.delivery_mode,
-                    effective_interaction_mode,
-                    queued_harness,
-                    normalized_harness_id,
-                    normalized_model,
+                    EnqueuePromptArgs {
+                        command_id: args.command_id,
+                        queue_item_id: args.queue_item_id,
+                        prompt,
+                        delivery_mode: args.delivery_mode,
+                        effective_interaction_mode,
+                        harness: queued_harness,
+                        harness_id: normalized_harness_id,
+                        model: normalized_model,
+                        clear_model: args.clear_model,
+                    },
                     now_ms,
                 ),
             };
@@ -2969,6 +2984,7 @@ struct SendPromptArgs {
     harness: Option<HarnessKind>,
     harness_id: Option<String>,
     model: Option<String>,
+    clear_model: bool,
 }
 
 struct SetTriageArgs {
@@ -3145,9 +3161,15 @@ fn progress_queued_turn_after_checkpoint(
             item_harness,
             item_harness_id.as_deref(),
         );
+        let item_clear_model = item.clear_model == Some(true);
         if harness_changed {
             updated_thread.native_session_id = None;
-            updated_thread.model = item.model;
+            updated_thread.model = if item_clear_model { None } else { item.model };
+        } else if item_clear_model {
+            if updated_thread.model.is_some() {
+                updated_thread.native_session_id = None;
+            }
+            updated_thread.model = None;
         } else if let Some(m) = item.model {
             updated_thread.model = Some(m);
         }
@@ -3442,7 +3464,13 @@ fn start_turn_on_thread(
     if harness_changed {
         updated.native_session_id = None;
         // Never leak the previous harness's model name into a different provider when switching.
-        updated.model = args.model;
+        updated.model = if args.clear_model { None } else { args.model };
+    } else if args.clear_model {
+        // Start a fresh native session so resumed CLIs cannot remain pinned to the prior model.
+        if updated.model.is_some() {
+            updated.native_session_id = None;
+        }
+        updated.model = None;
     } else if let Some(model) = args.model {
         updated.model = Some(model);
     }
@@ -3532,6 +3560,7 @@ fn apply_queue_op(
                 harness: None,
                 harness_id,
                 model: None,
+                clear_model: None,
                 state: QueuedTurnState::Queued,
                 created_at_ms: now_ms,
             });
@@ -3596,9 +3625,7 @@ fn apply_queue_op(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn enqueue_prompt_on_thread(
-    state: &DomainSnapshot,
-    existing: &Thread,
+struct EnqueuePromptArgs {
     command_id: CommandId,
     queue_item_id: String,
     prompt: String,
@@ -3607,9 +3634,16 @@ fn enqueue_prompt_on_thread(
     harness: Option<HarnessKind>,
     harness_id: Option<String>,
     model: Option<String>,
+    clear_model: bool,
+}
+
+fn enqueue_prompt_on_thread(
+    state: &DomainSnapshot,
+    existing: &Thread,
+    args: EnqueuePromptArgs,
     now_ms: u64,
 ) -> Result<Decision, DomainError> {
-    if queue_item_id.trim().is_empty() {
+    if args.queue_item_id.trim().is_empty() {
         return Err(DomainError::InvalidParams(
             "queue_item_id must not be empty",
         ));
@@ -3617,13 +3651,14 @@ fn enqueue_prompt_on_thread(
     let mut updated = existing.clone();
     let position = u32::try_from(updated.queue.len()).unwrap_or(u32::MAX);
     updated.queue.push(QueuedTurn {
-        queue_item_id: queue_item_id.clone(),
-        prompt: prompt.clone(),
-        delivery_mode,
-        interaction_mode: Some(effective_interaction_mode),
-        harness,
-        harness_id,
-        model,
+        queue_item_id: args.queue_item_id.clone(),
+        prompt: args.prompt.clone(),
+        delivery_mode: args.delivery_mode,
+        interaction_mode: Some(args.effective_interaction_mode),
+        harness: args.harness,
+        harness_id: args.harness_id,
+        model: args.model,
+        clear_model: args.clear_model.then_some(true),
         state: QueuedTurnState::Queued,
         created_at_ms: now_ms,
     });
@@ -3632,14 +3667,14 @@ fn enqueue_prompt_on_thread(
     let queue = updated.queue.clone();
 
     Ok(Decision {
-        command_id,
+        command_id: args.command_id,
         method: "thread.send",
         events: vec![
             DomainEvent::TurnQueued {
                 thread_id: existing.id.clone(),
-                queue_item_id: queue_item_id.clone(),
-                prompt,
-                delivery_mode,
+                queue_item_id: args.queue_item_id.clone(),
+                prompt: args.prompt,
+                delivery_mode: args.delivery_mode,
                 position,
                 created_at_ms: now_ms,
             },
@@ -3653,7 +3688,7 @@ fn enqueue_prompt_on_thread(
         receipt: DecisionReceipt::PromptAccepted {
             thread_id: existing.id.clone(),
             turn_id: None,
-            queue_item_id: Some(queue_item_id),
+            queue_item_id: Some(args.queue_item_id),
             disposition: PromptDisposition::Queued,
         },
         replayed: false,

@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
-import { flush } from "solid-js";
+import { flush, createSignal } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
 import { AuthModal } from "../src/components/AuthModal";
@@ -315,6 +315,184 @@ describe("Stage 1 parity components & runtime modules", () => {
     expect(screen.getByTestId("harness-meta").textContent).toContain("steer");
     fireEvent.change(screen.getByLabelText("Harness"), { target: { value: "my-acp" } });
     expect(selected[0]?.id).toBe("my-acp");
+  });
+
+  it("renders free-text model input for pi/opencode, hides it for mock, and toggles custom model for listed descriptors", () => {
+    const picked: string[] = [];
+    const byoHarnesses: readonly HarnessDescriptor[] = [
+      {
+        id: "pi",
+        kind: "pi",
+        display_name: "Pi",
+        binary_name: "pi",
+        available: true,
+        is_custom: false,
+        models: [],
+        capabilities: {
+          supports_steer: true,
+          supports_resume: true,
+          supports_fork: true,
+          supports_permission_mediation: true,
+          supports_plan_mode: true,
+        },
+      },
+      {
+        id: "opencode",
+        kind: "acp",
+        display_name: "OpenCode",
+        binary_name: "opencode",
+        available: true,
+        is_custom: false,
+        models: [],
+        capabilities: {
+          supports_steer: true,
+          supports_resume: true,
+          supports_fork: true,
+          supports_permission_mediation: true,
+          supports_plan_mode: false,
+        },
+      },
+      {
+        id: "mock",
+        kind: "mock",
+        display_name: "Mock Harness",
+        binary_name: "mock",
+        available: true,
+        is_custom: false,
+        models: [],
+        capabilities: {
+          supports_steer: true,
+          supports_resume: false,
+          supports_fork: false,
+          supports_permission_mediation: false,
+          supports_plan_mode: true,
+        },
+      },
+      {
+        id: "listed-acp",
+        kind: "acp",
+        display_name: "Listed ACP",
+        binary_name: "listed-acp",
+        available: true,
+        is_custom: true,
+        default_model: "opencode-go/glm-5.3-flash",
+        models: ["opencode-go/glm-5.3-flash", "opencode-go/deepseek-v4.1-flash"],
+        capabilities: {
+          supports_steer: true,
+          supports_resume: true,
+          supports_fork: false,
+          supports_permission_mediation: true,
+          supports_plan_mode: false,
+        },
+      },
+    ];
+
+    const piView = render(() => (
+      <HarnessPicker
+        harnesses={byoHarnesses}
+        selectedHarnessId="pi"
+        selectedModel=""
+        onSelectHarness={() => undefined}
+        onSelectModel={(m) => picked.push(m)}
+      />
+    ));
+    flush();
+    const piInput = screen.getByTestId("harness-model-input") as HTMLInputElement;
+    expect(piInput.placeholder).toBe("Model (e.g. provider/model)");
+    fireEvent.input(piInput, {
+      target: { value: "openrouter/~deepseek/deepseek-flash-latest" },
+    });
+    expect(picked.at(-1)).toBe("openrouter/~deepseek/deepseek-flash-latest");
+    piView.unmount();
+
+    const ocView = render(() => (
+      <HarnessPicker
+        harnesses={byoHarnesses}
+        selectedHarnessId="opencode"
+        selectedModel=""
+        onSelectHarness={() => undefined}
+        onSelectModel={(m) => picked.push(m)}
+      />
+    ));
+    flush();
+    const ocInput = screen.getByTestId("harness-model-input") as HTMLInputElement;
+    expect(ocInput.placeholder).toBe("Model (e.g. provider/model)");
+    fireEvent.input(ocInput, { target: { value: "opencode-go/deepseek-v4.1-flash" } });
+    expect(picked.at(-1)).toBe("opencode-go/deepseek-v4.1-flash");
+    ocView.unmount();
+
+    const mockView = render(() => (
+      <HarnessPicker
+        harnesses={byoHarnesses}
+        selectedHarnessId="mock"
+        selectedModel=""
+        onSelectHarness={() => undefined}
+        onSelectModel={() => undefined}
+      />
+    ));
+    flush();
+    expect(screen.queryByLabelText("Model")).toBeNull();
+    mockView.unmount();
+
+    const [threadId, setThreadId] = createSignal("thr_listed_a");
+    const [model, setModel] = createSignal("opencode-go/glm-5.3-flash-x");
+    render(() => (
+      <HarnessPicker
+        threadId={threadId()}
+        harnesses={byoHarnesses}
+        selectedHarnessId="listed-acp"
+        selectedModel={model()}
+        onSelectHarness={() => undefined}
+        onSelectModel={(m) => {
+          picked.push(m);
+          setModel(m);
+        }}
+      />
+    ));
+    flush();
+
+    // B2: Starting on an unlisted model keeps input mounted while clearing to "" or typing a listed name.
+    const stickyInput = screen.getByTestId("harness-model-input") as HTMLInputElement;
+    stickyInput.focus();
+    fireEvent.input(stickyInput, { target: { value: "" } });
+    flush();
+    expect(screen.getByTestId("harness-model-input")).toBe(stickyInput);
+    fireEvent.input(stickyInput, { target: { value: "opencode-go/deepseek-v4.1-flash" } });
+    flush();
+    expect(screen.getByTestId("harness-model-input")).toBe(stickyInput);
+
+    // B3 + N1: Click List focuses select, then switching from model B -> Custom -> List restores model B and focuses both ways.
+    fireEvent.click(screen.getByRole("button", { name: "Choose listed model" }));
+    flush();
+    let modelSelect = screen.getByLabelText("Model") as HTMLSelectElement;
+    expect(modelSelect.tagName).toBe("SELECT");
+    expect(document.activeElement).toBe(modelSelect);
+    fireEvent.change(modelSelect, { target: { value: "opencode-go/deepseek-v4.1-flash" } });
+    flush();
+    expect(model()).toBe("opencode-go/deepseek-v4.1-flash");
+    fireEvent.change(modelSelect, { target: { value: "__oap_custom_model__" } });
+    flush();
+    const customInput = screen.getByTestId("harness-model-input") as HTMLInputElement;
+    expect(customInput.tagName).toBe("INPUT");
+    expect(document.activeElement).toBe(customInput);
+    fireEvent.input(customInput, { target: { value: "ollama/qwen3-coder" } });
+    flush();
+    expect(picked.at(-1)).toBe("ollama/qwen3-coder");
+    fireEvent.click(screen.getByRole("button", { name: "Choose listed model" }));
+    flush();
+    modelSelect = screen.getByLabelText("Model") as HTMLSelectElement;
+    expect(modelSelect.tagName).toBe("SELECT");
+    expect(document.activeElement).toBe(modelSelect);
+    expect(model()).toBe("opencode-go/deepseek-v4.1-flash");
+
+    // N2: Switching threadId on the same harness exits custom mode when the new thread uses a listed model.
+    fireEvent.change(modelSelect, { target: { value: "__oap_custom_model__" } });
+    flush();
+    expect(screen.getByTestId("harness-model-input").tagName).toBe("INPUT");
+    setThreadId("thr_listed_b");
+    setModel("opencode-go/glm-5.3-flash");
+    flush();
+    expect(screen.getByLabelText("Model").tagName).toBe("SELECT");
   });
 
   it("persists durable review comments in localStorage and formats quoted path:line feedback", () => {

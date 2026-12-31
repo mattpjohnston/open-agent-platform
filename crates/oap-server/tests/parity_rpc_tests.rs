@@ -360,6 +360,7 @@ async fn thread_revert_rpc_supports_chat_only_and_checkpoint_file_restore_preser
                 model: None,
                 review_comment_ids: None,
                 harness_id: None,
+                clear_model: None,
             })
             .unwrap(),
         )
@@ -1009,6 +1010,7 @@ async fn thread_revert_releases_store_lock_during_restore_and_blocks_same_worksp
                 model: None,
                 review_comment_ids: None,
                 harness_id: None,
+                clear_model: None,
             })?,
         )
         .await
@@ -1084,6 +1086,7 @@ async fn thread_revert_releases_store_lock_during_restore_and_blocks_same_worksp
             model: None,
             review_comment_ids: None,
             harness_id: None,
+            clear_model: None,
         })?,
     )
     .await
@@ -1104,6 +1107,7 @@ async fn thread_revert_releases_store_lock_during_restore_and_blocks_same_worksp
             model: None,
             review_comment_ids: None,
             harness_id: None,
+            clear_model: None,
         })?,
     )
     .await
@@ -1668,7 +1672,15 @@ async fn git_restack_allows_existing_trailers_and_rejects_new_ones_when_disabled
         assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]), squashed.new_head);
     }
 
-    // D: Replaying a rejected command_id returns the cached InvalidParams error and leaves HEAD unchanged.
+    // E: Rewording a commit whose original message uses CRLF preserves its OAP-Session-ID trailer.
+    let crlf_commit = write_commit(
+        "d.txt",
+        "delta\n",
+        "feat: crlf legacy\r\n\r\nOAP-Session-ID: thr_hist_crlf\r\n",
+    );
+
+    // D (N5): Replaying the rejected command_id *after* HEAD advanced past `squashed.new_head`
+    // returns the cached InvalidParams receipt rather than failing with Conflict/BranchDrifted.
     let replayed = dispatch_rpc(
         &st,
         20,
@@ -1703,14 +1715,8 @@ async fn git_restack_allows_existing_trailers_and_rejects_new_ones_when_disabled
         "{}",
         replayed.message
     );
-    assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]), squashed.new_head);
+    assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]), crlf_commit);
 
-    // E: Rewording a commit whose original message uses CRLF preserves its OAP-Session-ID trailer.
-    let crlf_commit = write_commit(
-        "d.txt",
-        "delta\n",
-        "feat: crlf legacy\r\n\r\nOAP-Session-ID: thr_hist_crlf\r\n",
-    );
     let crlf_res: GitRestackResult = serde_json::from_value(
         dispatch_rpc(
             &st,
@@ -1825,5 +1831,387 @@ async fn git_restack_allows_existing_trailers_and_rejects_new_ones_when_disabled
     );
 
     srv_on.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_exec_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, body).unwrap();
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn thread_send_clear_model_resets_native_session_and_starts_fresh()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oap_harness::{AcpAgentVariant, AcpHarness, HarnessRegistry, MockHarnessConfig};
+    use oap_protocol::ThreadSteerParams;
+    use oap_server::rpc::dispatch_rpc;
+
+    let _ = std::mem::size_of::<ThreadSteerParams>();
+    let repo = init_temp_repo();
+    let tmp = TempDir::new()?;
+    let log_path = tmp.path().join("acp_clear_model.log");
+    let script_path = tmp.path().join("acp_clear_model.sh");
+    write_exec_script(
+        &script_path,
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"acp_old"}}}}'
+      ;;
+    *'"method":"session/load"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"acp_old"}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      req_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"ok"}}}}}}}}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$req_id"
+      ;;
+  esac
+done
+"#,
+            log_path.display()
+        ),
+    );
+
+    let mut registry = HarnessRegistry::with_mock_and_custom(MockHarnessConfig::default(), vec![]);
+    registry.register_named(
+        "acp-cm",
+        std::sync::Arc::new(AcpHarness::with_binary(
+            AcpAgentVariant::OpenCode,
+            script_path.to_string_lossy(),
+        )),
+    );
+    let srv = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        default_harness: HarnessKind::Acp,
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await?;
+    let st = srv.state();
+    let proj: ProjectRegisterResult = serde_json::from_value(
+        dispatch_rpc(
+            &st,
+            1,
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_cm_srv_proj")?,
+                root_path: repo.path().to_string_lossy().into_owned(),
+                name: Some("clear-model".to_owned()),
+                default_trust_mode: Some(TrustMode::NativeLocal),
+                default_harness: Some(HarnessKind::Acp),
+                harness_id: Some("acp-cm".to_owned()),
+            })?,
+        )
+        .await
+        .map_err(|e| e.message)?,
+    )?;
+    let thr: ThreadCreateResult = serde_json::from_value(
+        dispatch_rpc(
+            &st,
+            2,
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_cm_srv_thr")?,
+                workspace_id: proj.default_workspace.id,
+                title: Some("clear model test".to_owned()),
+                harness: Some(HarnessKind::Acp),
+                harness_id: Some("acp-cm".to_owned()),
+                model: Some("ollama/qwen3-coder".to_owned()),
+                interaction_mode: None,
+                activity_verbosity: None,
+                initial_prompt: None,
+                group_id: None,
+                parent_thread_id: None,
+            })?,
+        )
+        .await
+        .map_err(|e| e.message)?,
+    )?;
+    let tid = thr.thread.id;
+
+    let sent1: oap_protocol::ThreadSendResult = serde_json::from_value(
+        dispatch_rpc(
+            &st,
+            3,
+            RpcMethod::ThreadSend,
+            serde_json::to_value(oap_protocol::ThreadSendParams {
+                command_id: CommandId::new("cmd_cm_srv_s1")?,
+                thread_id: tid.clone(),
+                prompt: "turn 1".to_owned(),
+                delivery_mode: None,
+                interaction_mode: None,
+                harness: None,
+                harness_id: None,
+                model: None,
+                clear_model: None,
+                review_comment_ids: None,
+            })?,
+        )
+        .await
+        .map_err(|e| e.message)?,
+    )?;
+    let t1 = sent1.turn_id.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let done = st
+            .store
+            .lock()
+            .unwrap()
+            .get_turn_for_thread(&tid, &t1)?
+            .is_some_and(|t| !t.status.is_active());
+        if done {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "turn 1 timed out");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let sent2: oap_protocol::ThreadSendResult = serde_json::from_value(
+        dispatch_rpc(
+            &st,
+            4,
+            RpcMethod::ThreadSend,
+            serde_json::to_value(oap_protocol::ThreadSendParams {
+                command_id: CommandId::new("cmd_cm_srv_s2")?,
+                thread_id: tid.clone(),
+                prompt: "turn 2".to_owned(),
+                delivery_mode: None,
+                interaction_mode: None,
+                harness: None,
+                harness_id: None,
+                model: None,
+                clear_model: Some(true),
+                review_comment_ids: None,
+            })?,
+        )
+        .await
+        .map_err(|e| e.message)?,
+    )?;
+    let t2 = sent2.turn_id.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let done = st
+            .store
+            .lock()
+            .unwrap()
+            .get_turn_for_thread(&tid, &t2)?
+            .is_some_and(|t| !t.status.is_active());
+        if done {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "turn 2 timed out");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let snap = st.store.lock().unwrap().load_snapshot()?;
+    let thread_after = snap.threads.into_iter().find(|t| t.id == tid).unwrap();
+    assert_eq!(thread_after.model, None);
+    let wire = fs::read_to_string(&log_path)?;
+    assert_eq!(
+        wire.matches(r#""method":"session/new""#).count(),
+        2,
+        "turn 2 after clear_model must open a fresh session, got: {wire}"
+    );
+    assert!(
+        !wire.contains(r#""method":"session/load""#),
+        "turn 2 after clear_model must not resume old session, got: {wire}"
+    );
+    let prompt2 = wire
+        .lines()
+        .filter(|l| l.contains(r#""method":"session/prompt""#))
+        .nth(1)
+        .unwrap();
+    assert!(
+        !prompt2.contains(r#""model":"#),
+        "turn 2 prompt must omit _meta.model after clear_model, got: {prompt2}"
+    );
+
+    srv.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn thread_steer_waits_across_delayed_resume_and_fresh_start()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oap_harness::{AcpAgentVariant, AcpHarness, HarnessRegistry, MockHarnessConfig};
+    use oap_server::rpc::dispatch_rpc;
+
+    let repo = init_temp_repo();
+    let tmp = TempDir::new()?;
+    let log_path = tmp.path().join("acp_steer_wait.log");
+    let script_path = tmp.path().join("acp_steer_wait.sh");
+    write_exec_script(
+        &script_path,
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}},"_meta":{{"steering":{{"supported":true}}}}}}}}'
+      ;;
+    *'"method":"session/load"'*)
+      sleep 0.3
+      req_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32002,"message":"session not found"}}}}\n' "$req_id"
+      ;;
+    *'"method":"session/new"'*)
+      sleep 0.3
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"fresh_steer_1"}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      case "$line" in
+        *'"steering":true'*)
+          req_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$req_id"
+          ;;
+        *)
+          sleep 0.6
+          req_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$req_id"
+          ;;
+      esac
+      ;;
+  esac
+done
+"#,
+            log_path.display()
+        ),
+    );
+
+    let mut registry = HarnessRegistry::with_mock_and_custom(MockHarnessConfig::default(), vec![]);
+    registry.register_named(
+        "acp-sw",
+        std::sync::Arc::new(AcpHarness::with_binary(
+            AcpAgentVariant::OpenCode,
+            script_path.to_string_lossy(),
+        )),
+    );
+    let srv = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        default_harness: HarnessKind::Acp,
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await?;
+    let st = srv.state();
+    let proj: ProjectRegisterResult = serde_json::from_value(
+        dispatch_rpc(
+            &st,
+            1,
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_sw_proj")?,
+                root_path: repo.path().to_string_lossy().into_owned(),
+                name: Some("steer-wait".to_owned()),
+                default_trust_mode: Some(TrustMode::NativeLocal),
+                default_harness: Some(HarnessKind::Acp),
+                harness_id: Some("acp-sw".to_owned()),
+            })?,
+        )
+        .await
+        .map_err(|e| e.message)?,
+    )?;
+    let thr: ThreadCreateResult = serde_json::from_value(
+        dispatch_rpc(
+            &st,
+            2,
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_sw_thr")?,
+                workspace_id: proj.default_workspace.id,
+                title: Some("steer wait test".to_owned()),
+                harness: Some(HarnessKind::Acp),
+                harness_id: Some("acp-sw".to_owned()),
+                model: None,
+                interaction_mode: None,
+                activity_verbosity: None,
+                initial_prompt: None,
+                group_id: None,
+                parent_thread_id: None,
+            })?,
+        )
+        .await
+        .map_err(|e| e.message)?,
+    )?;
+    let tid = thr.thread.id;
+    st.store
+        .lock()
+        .unwrap()
+        .set_thread_native_session_id(&tid, "missing_old_sid")?;
+
+    let sent: oap_protocol::ThreadSendResult = serde_json::from_value(
+        dispatch_rpc(
+            &st,
+            3,
+            RpcMethod::ThreadSend,
+            serde_json::to_value(oap_protocol::ThreadSendParams {
+                command_id: CommandId::new("cmd_sw_send")?,
+                thread_id: tid.clone(),
+                prompt: "initial delayed turn".to_owned(),
+                delivery_mode: None,
+                interaction_mode: None,
+                harness: None,
+                harness_id: None,
+                model: None,
+                clear_model: None,
+                review_comment_ids: None,
+            })?,
+        )
+        .await
+        .map_err(|e| e.message)?,
+    )?;
+    let t1 = sent.turn_id.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    dispatch_rpc(
+        &st,
+        4,
+        RpcMethod::ThreadSteer,
+        serde_json::to_value(oap_protocol::ThreadSteerParams {
+            command_id: CommandId::new("cmd_sw_steer")?,
+            thread_id: tid.clone(),
+            prompt: "steer during startup".to_owned(),
+            queue_item_id: None,
+        })?,
+    )
+    .await
+    .map_err(|e| e.message)?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let done = st
+            .store
+            .lock()
+            .unwrap()
+            .get_turn_for_thread(&tid, &t1)?
+            .is_some_and(|t| !t.status.is_active());
+        if done {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "turn timed out");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let wire = fs::read_to_string(&log_path)?;
+    assert!(wire.contains(r#""method":"session/load""#), "{wire}");
+    assert!(wire.contains(r#""method":"session/new""#), "{wire}");
+    assert!(
+        wire.contains("steer during startup") && wire.contains(r#""steering":true"#),
+        "expected pending steer to land after delayed resume + fresh start, got: {wire}"
+    );
+    srv.shutdown().await;
     Ok(())
 }

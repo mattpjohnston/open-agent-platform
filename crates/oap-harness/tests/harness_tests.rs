@@ -3669,6 +3669,140 @@ done
         "expected session/set_config_option call, got: {log}"
     );
 
+    // ACP session/new exposing `models` (without agentCapabilities.setModel or configOptions)
+    // falls back to calling session/set_model.
+    let models_script = tmp.path().join("acp-models-fallback.sh");
+    let models_log = tmp.path().join("acp_models_fallback.log");
+    write_exec_script(
+        &models_script,
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"acp_models_1","models":{{"currentModelId":"default","availableModels":[{{"modelId":"ollama/qwen3-coder"}}]}} }}}}'
+      ;;
+    *'"method":"session/set_model"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{}}}}'
+      ;;
+  esac
+done
+"#,
+            models_log.display()
+        ),
+    );
+    let models_sess =
+        AcpHarness::with_binary(AcpAgentVariant::OpenCode, models_script.to_string_lossy())
+            .start(HarnessSessionConfig {
+                thread_id: ThreadId::new("thr_acp_models_fb").unwrap(),
+                workspace_path: tmp.path().to_path_buf(),
+                trust_mode: TrustMode::NativeLocal,
+                interaction_mode: InteractionMode::Build,
+                model: Some("ollama/qwen3-coder".to_owned()),
+                native_session_id: None,
+                canary_token: None,
+            })
+            .await
+            .unwrap();
+    models_sess.close().await.unwrap();
+    let models_wire = std::fs::read_to_string(&models_log).unwrap();
+    assert!(
+        models_wire.contains(r#""method":"session/set_model""#)
+            && models_wire.contains(r#""modelId":"ollama/qwen3-coder""#),
+        "expected session/set_model fallback call, got: {models_wire}"
+    );
+
+    // Configurable short handshake timeout fails with Protocol naming timeout when session/new stalls.
+    let stall_script = tmp.path().join("acp-handshake-stall.sh");
+    write_exec_script(
+        &stall_script,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+      ;;
+    *'"method":"session/new"'*)
+      sleep 2
+      ;;
+  esac
+done
+"#,
+    );
+    let stall_err =
+        AcpHarness::with_binary(AcpAgentVariant::OpenCode, stall_script.to_string_lossy())
+            .with_handshake_timeout(Duration::from_millis(200))
+            .start(HarnessSessionConfig {
+                thread_id: ThreadId::new("thr_acp_hs_timeout").unwrap(),
+                workspace_path: tmp.path().to_path_buf(),
+                trust_mode: TrustMode::NativeLocal,
+                interaction_mode: InteractionMode::Build,
+                model: None,
+                native_session_id: None,
+                canary_token: None,
+            })
+            .await;
+    match stall_err {
+        Err(HarnessError::Protocol(msg)) => {
+            assert!(msg.contains("timed out"), "expected timeout msg: {msg}");
+        }
+        other => panic!("expected Protocol handshake timeout, got {other:?}"),
+    }
+
+    // N4: session/load exposing `models` (without agentCapabilities.setModel or configOptions)
+    // also falls back to session/set_model.
+    let load_models_script = tmp.path().join("acp-load-models-fallback.sh");
+    let load_models_log = tmp.path().join("acp_load_models_fallback.log");
+    write_exec_script(
+        &load_models_script,
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+      ;;
+    *'"method":"session/load"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"acp_loaded_1","models":{{"currentModelId":"old-model","availableModels":[{{"modelId":"ollama/qwen3-coder"}}]}} }}}}'
+      ;;
+    *'"method":"session/set_model"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{}}}}'
+      ;;
+  esac
+done
+"#,
+            load_models_log.display()
+        ),
+    );
+    let loaded_sess = AcpHarness::with_binary(
+        AcpAgentVariant::OpenCode,
+        load_models_script.to_string_lossy(),
+    )
+    .start(HarnessSessionConfig {
+        thread_id: ThreadId::new("thr_acp_load_models_fb").unwrap(),
+        workspace_path: tmp.path().to_path_buf(),
+        trust_mode: TrustMode::NativeLocal,
+        interaction_mode: InteractionMode::Build,
+        model: Some("ollama/qwen3-coder".to_owned()),
+        native_session_id: Some("acp_loaded_1".to_owned()),
+        canary_token: None,
+    })
+    .await
+    .unwrap();
+    loaded_sess.close().await.unwrap();
+    let load_wire = std::fs::read_to_string(&load_models_log).unwrap();
+    assert!(
+        load_wire.contains(r#""method":"session/load""#)
+            && load_wire.contains(r#""method":"session/set_model""#)
+            && load_wire.contains(r#""modelId":"ollama/qwen3-coder""#),
+        "expected session/set_model fallback after session/load, got: {load_wire}"
+    );
+
     // ACP session/load "session not found" maps to SessionNotFound; other errors stay Protocol.
     let not_found_script = tmp.path().join("acp-nf.sh");
     write_exec_script(
