@@ -64,6 +64,19 @@ import {
 
 export type { ThreadNotice, ThreadNoticeKind };
 
+export type ThreadTriageAction =
+  | {
+      readonly action:
+        | "pin"
+        | "unpin"
+        | "unsnooze"
+        | "settle"
+        | "unsettle"
+        | "archive"
+        | "unarchive";
+    }
+  | { readonly action: "snooze"; readonly untilMs?: number };
+
 export interface PtySessionState {
   readonly ptyId: PtyId;
   readonly workspaceId: WorkspaceId;
@@ -496,7 +509,7 @@ export interface CockpitActionDeps {
   readonly onPtySessionChanged: (workspaceId: WorkspaceId, session: PtySessionState | null) => void;
   readonly onAgentPtySessionChanged?: (threadId: ThreadId, session: PtySessionState | null) => void;
   readonly onPtyDrawerMode?: (mode: "shell" | "agent") => void;
-  readonly onThreadSelected: (threadId: ThreadId) => void;
+  readonly onThreadSelected: (threadId: ThreadId | null) => void;
   readonly onOpenPtyDrawer?: () => void;
 }
 
@@ -1276,6 +1289,75 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     const current = deps.store.getEffectiveInteractionMode(id);
     const next: InteractionMode = current === "plan" ? "build" : "plan";
     void setInteractionMode(id, next);
+  };
+
+  const setThreadTriage = (threadId: ThreadId, op: ThreadTriageAction): Promise<boolean> => {
+    const patch = (() => {
+      switch (op.action) {
+        case "pin":
+          return { pinned: true, snoozed: false, settled: false, archived: false };
+        case "unpin":
+          return { pinned: false };
+        case "snooze":
+          return {
+            snoozed: true,
+            ...(op.untilMs !== undefined ? { snoozed_until_ms: op.untilMs } : {}),
+            archived: false,
+          };
+        case "unsnooze":
+          return {
+            snoozed: false,
+            ...(deps.getSelectedThreadId() === threadId ? { mark_visited: true } : {}),
+          };
+        case "settle":
+          return { settled: true, snoozed: false, archived: false };
+        case "unsettle":
+          return { settled: false };
+        case "archive":
+          return { archived: true };
+        case "unarchive":
+          return { archived: false };
+      }
+    })();
+    return deps.connection
+      .rpc("thread.set_triage", {
+        command_id: generateCommandId(),
+        thread_id: threadId,
+        ...patch,
+      })
+      .then((res) => {
+        if (res?.thread) {
+          deps.store.upsertThread(res.thread);
+        }
+        setNotice(threadId, null);
+        if (res?.thread?.archived && deps.getSelectedThreadId() === threadId) {
+          const candidates = deps.store.state.threads.filter(
+            (t) => t.id !== threadId && !t.archived,
+          );
+          const next =
+            candidates.find((t) => t.workspace_id === res.thread.workspace_id) ?? candidates[0];
+          if (next) {
+            selectThread(next.id);
+          } else {
+            selectionGeneration += 1;
+            diffGeneration += 1;
+            hydrationGeneration += 1;
+            deps.store.setSelectedThreadId(null);
+            deps.onThreadSelected(null);
+            deps.onTranscriptLoading(false);
+            deps.onDiffState(EMPTY_DIFF_STATE);
+            deps.onRedirectNotice?.(null);
+          }
+        }
+        return true;
+      })
+      .catch((err: unknown) => {
+        setNotice(threadId, {
+          kind: "error",
+          text: formatRpcOrTransportError("Could not update thread triage", err),
+        });
+        return false;
+      });
   };
 
   const setVerbosity = (mode: ActivityVerbosity): void => {
@@ -2644,6 +2726,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     setInteractionMode,
     getEffectiveInteractionMode,
     toggleMode,
+    setThreadTriage,
     setVerbosity,
     isApprovalBusy,
     approvalError,

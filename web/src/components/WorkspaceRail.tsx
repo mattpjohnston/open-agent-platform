@@ -45,11 +45,13 @@ export interface WorkspaceRailProps {
   readonly onSelectThread: (threadId: ThreadId) => void;
   readonly onCreateThread?: (workspaceId: WorkspaceId) => void;
   readonly onCreateWorktreeThread?: (projectId: ProjectId, workspace: Workspace) => void;
+  readonly onUnarchiveThread?: (threadId: ThreadId) => void;
   readonly onCloseDrawer?: () => void;
 }
 
 export function WorkspaceRail(props: WorkspaceRailProps) {
   const [frozenJumpIds, setFrozenJumpIds] = createSignal<readonly ThreadId[] | null>(null);
+  const [showArchived, setShowArchived] = createSignal(false);
   let railEl: HTMLElement | undefined;
   let previousDrawerFocus: HTMLElement | null = null;
   let wasDrawerOpen = false;
@@ -67,6 +69,17 @@ export function WorkspaceRail(props: WorkspaceRailProps) {
       props.selectedThreadId,
       resolvedConnectionState(),
     ),
+  );
+
+  const archivedThreads = createMemo(() => props.threads.filter((t) => t.archived));
+
+  createEffect(
+    () => model().archivedCount,
+    (count) => {
+      if (count === 0) {
+        setShowArchived(false);
+      }
+    },
   );
 
   const jumpSlotByThread = createMemo(() => {
@@ -402,8 +415,54 @@ export function WorkspaceRail(props: WorkspaceRailProps) {
               )}
             </For>
             <Show when={model().archivedCount > 0}>
-              <div class="rail-archived-note text-xs text-muted" data-testid="rail-archived-count">
-                {model().archivedCount} archived hidden
+              <div class="rail-archived-note">
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm rail-archived-toggle text-xs text-muted"
+                  data-testid="rail-archived-count"
+                  aria-expanded={showArchived() ? "true" : "false"}
+                  onClick={() => setShowArchived((prev) => !prev)}
+                >
+                  {showArchived()
+                    ? `Hide archived (${model().archivedCount})`
+                    : `${model().archivedCount} archived hidden`}
+                </button>
+                <Show when={showArchived()}>
+                  <div class="rail-archived-list" data-testid="rail-archived-list">
+                    <For each={archivedThreads()}>
+                      {(archived) => (
+                        <div class="rail-archived-row" data-archived-thread-id={archived.id}>
+                          <button
+                            type="button"
+                            class={[
+                              "btn",
+                              "btn-ghost",
+                              "btn-sm",
+                              "rail-archived-select",
+                              { selected: archived.id === props.selectedThreadId },
+                            ]}
+                            aria-current={
+                              archived.id === props.selectedThreadId ? "true" : undefined
+                            }
+                            onClick={() => props.onSelectThread(archived.id)}
+                          >
+                            <span class="thread-row-title">{archived.title}</span>
+                          </button>
+                          <Show when={props.onUnarchiveThread}>
+                            <button
+                              type="button"
+                              class="btn btn-ghost btn-sm"
+                              aria-label={`Unarchive ${archived.title}`}
+                              onClick={() => props.onUnarchiveThread?.(archived.id)}
+                            >
+                              Unarchive
+                            </button>
+                          </Show>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </Show>
               </div>
             </Show>
           </Show>

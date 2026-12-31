@@ -2692,4 +2692,52 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
 
     connection.dispose();
   });
+
+  it("reveals archived threads in WorkspaceRail without nested buttons and unarchives cleanly", () => {
+    const selected: string[] = [];
+    const unarchived: string[] = [];
+    const [threads, setThreads] = createSignal([
+      makeThread("thr_live", "Active thread"),
+      makeThread("thr_arch", "Archived thread", { archived: true, section: "archived" }),
+    ]);
+
+    render(() => (
+      <WorkspaceRail
+        projects={[PROJECT]}
+        workspaces={[WORKSPACE]}
+        threads={threads()}
+        approvals={[]}
+        selectedThreadId="thr_live"
+        onSelectThread={(id) => selected.push(id)}
+        onUnarchiveThread={(id) => {
+          unarchived.push(id);
+          setThreads((prev) =>
+            prev.map((t) =>
+              t.id === id ? { ...t, archived: false, section: "active" as const } : t,
+            ),
+          );
+        }}
+      />
+    ));
+    flush();
+
+    const toggle = screen.getByTestId("rail-archived-count");
+    expect(toggle.textContent).toContain("1 archived hidden");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByTestId("rail-archived-list")).toBeNull();
+
+    fireEvent.click(toggle);
+    flush();
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    const list = screen.getByTestId("rail-archived-list");
+    expect(list.querySelectorAll("button button")).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Archived thread" }));
+    expect(selected).toEqual(["thr_arch"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Unarchive Archived thread" }));
+    flush();
+    expect(unarchived).toEqual(["thr_arch"]);
+    expect(screen.queryByTestId("rail-archived-count")).toBeNull();
+  });
 });

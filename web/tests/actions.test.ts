@@ -1939,4 +1939,149 @@ describe("createCockpitActions P0/P1/P2 regressions", () => {
       h.cleanup();
     }
   });
+
+  it("maps setThreadTriage precedence flags, advances selection on archive, clears when empty, and surfaces errors", async () => {
+    const h = setupHarness({
+      threads: [
+        makeThread("thr_1", { workspace_id: "ws_1" }),
+        makeThread("thr_2", { workspace_id: "ws_1" }),
+      ],
+    });
+    try {
+      h.actions.selectThread("thr_1");
+
+      // Pin clears snoozed, settled, and archived.
+      const pinP = h.actions.setThreadTriage("thr_1", { action: "pin" });
+      const pinRpc = h.findRpcs("thread.set_triage").at(-1)!;
+      expect(pinRpc.params).toMatchObject({
+        thread_id: "thr_1",
+        pinned: true,
+        snoozed: false,
+        settled: false,
+        archived: false,
+      });
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: pinRpc.id,
+        result: { thread: makeThread("thr_1", { pinned: true, section: "pinned" }) },
+      });
+      expect(await pinP).toBe(true);
+      expect(h.store.getThread("thr_1")?.pinned).toBe(true);
+
+      // Snooze passes snoozed_until_ms and clears archived.
+      const snoozeP = h.actions.setThreadTriage("thr_1", { action: "snooze", untilMs: 9_999_000 });
+      const snoozeRpc = h.findRpcs("thread.set_triage").at(-1)!;
+      expect(snoozeRpc.params).toMatchObject({
+        thread_id: "thr_1",
+        snoozed: true,
+        snoozed_until_ms: 9_999_000,
+        archived: false,
+      });
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: snoozeRpc.id,
+        result: {
+          thread: makeThread("thr_1", {
+            snoozed: true,
+            snoozed_until_ms: 9_999_000,
+            section: "snoozed",
+          }),
+        },
+      });
+      expect(await snoozeP).toBe(true);
+
+      // Unsnooze clears snoozed and marks the selected thread visited.
+      const unsnoozeP = h.actions.setThreadTriage("thr_1", { action: "unsnooze" });
+      const unsnoozeRpc = h.findRpcs("thread.set_triage").at(-1)!;
+      expect(unsnoozeRpc.params).toMatchObject({
+        thread_id: "thr_1",
+        snoozed: false,
+        mark_visited: true,
+      });
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: unsnoozeRpc.id,
+        result: { thread: makeThread("thr_1", { snoozed: false, woke: false }) },
+      });
+      expect(await unsnoozeP).toBe(true);
+
+      // Settle clears snoozed and archived.
+      const settleP = h.actions.setThreadTriage("thr_1", { action: "settle" });
+      const settleRpc = h.findRpcs("thread.set_triage").at(-1)!;
+      expect(settleRpc.params).toMatchObject({
+        thread_id: "thr_1",
+        settled: true,
+        snoozed: false,
+        archived: false,
+      });
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: settleRpc.id,
+        result: { thread: makeThread("thr_1", { settled: true, section: "settled" }) },
+      });
+      expect(await settleP).toBe(true);
+
+      // Archiving the active thread advances selection to sibling non-archived thread.
+      const arch1P = h.actions.setThreadTriage("thr_1", { action: "archive" });
+      const arch1Rpc = h.findRpcs("thread.set_triage").at(-1)!;
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: arch1Rpc.id,
+        result: { thread: makeThread("thr_1", { archived: true, section: "archived" }) },
+      });
+      expect(await arch1P).toBe(true);
+      flush();
+      expect(h.getSelectedThreadId()).toBe("thr_2");
+      const pendingDiffRpc = h.findRpcs("diff.get").at(-1)!;
+      expect(pendingDiffRpc).toBeDefined();
+
+      // Archiving the last visible thread clears selection and diff state.
+      h.setDiffState({
+        ...h.getDiffState(),
+        data: makeDiff("thr_2", ["src/last.ts"]),
+      });
+      const arch2P = h.actions.setThreadTriage("thr_2", { action: "archive" });
+      const arch2Rpc = h.findRpcs("thread.set_triage").at(-1)!;
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: arch2Rpc.id,
+        result: { thread: makeThread("thr_2", { archived: true, section: "archived" }) },
+      });
+      expect(await arch2P).toBe(true);
+      flush();
+      expect(h.getSelectedThreadId()).toBeNull();
+      expect(h.getDiffState().target).toBeNull();
+      expect(h.getDiffState().data).toBeNull();
+
+      // Late diff.get error from the archived thread must not reappear with no selection.
+      h.currentSocket().emitServerFrame({
+        type: "rpc_error",
+        id: pendingDiffRpc.id,
+        code: "internal_error",
+        message: "late diff failure",
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      flush();
+      expect(h.getDiffState().error).toBeNull();
+      expect(h.getDiffState().data).toBeNull();
+
+      // Unarchive sends archived: false; RPC error surfaces a thread error notice.
+      const errP = h.actions.setThreadTriage("thr_1", { action: "unarchive" });
+      const errRpc = h.findRpcs("thread.set_triage").at(-1)!;
+      expect(errRpc.params).toMatchObject({ thread_id: "thr_1", archived: false });
+      h.currentSocket().emitServerFrame({
+        type: "rpc_error",
+        id: errRpc.id,
+        code: "internal_error",
+        message: "storage unavailable",
+      });
+      expect(await errP).toBe(false);
+      flush();
+      expect(h.actions.threadNotice("thr_1")?.kind).toBe("error");
+      expect(h.actions.threadNotice("thr_1")?.text).toContain("storage unavailable");
+    } finally {
+      h.cleanup();
+    }
+  });
 });

@@ -12,6 +12,7 @@ import type {
   Workspace,
   WorkspaceTrustStatusResult,
 } from "../generated/protocol";
+import type { ThreadTriageAction } from "../runtime/actions";
 import type { ThreadDraft } from "../runtime/drafts";
 import { renderCachedMarkdownBlocks } from "../runtime/markdown";
 import type { CommandOutputBuffer, EphemeralTurnDeltaEntry } from "../runtime/store";
@@ -56,6 +57,7 @@ export interface ThreadViewProps {
   readonly onSend: () => boolean | void | Promise<boolean | void>;
   readonly onInterrupt: () => void;
   readonly onToggleMode: () => void;
+  readonly onTriage?: (op: ThreadTriageAction) => boolean | void | Promise<boolean | void>;
   readonly onVerbosityChange: (mode: ActivityVerbosity) => void;
   readonly onResolveApproval: (
     approvalId: ApprovalId,
@@ -133,6 +135,32 @@ const DEFAULT_SCROLL_STATE: ThreadScrollState = {
 
 const MAX_SAVED_SCROLL_THREADS = 100;
 const TAIL_STICK_THRESHOLD_PX = 48;
+const SNOOZE_15M_MS = 15 * 60 * 1000;
+const SNOOZE_1H_MS = 60 * 60 * 1000;
+const SNOOZE_4H_MS = 4 * 60 * 60 * 1000;
+
+function snoozeTomorrowMorningMs(nowMs = Date.now()): number {
+  const next = new Date(nowMs);
+  next.setDate(next.getDate() + 1);
+  next.setHours(9, 0, 0, 0);
+  return next.getTime();
+}
+
+function formatSnoozeUntil(untilMs: number, nowMs = Date.now()): string {
+  const target = new Date(untilMs);
+  const now = new Date(nowMs);
+  const sameDay =
+    target.getFullYear() === now.getFullYear() &&
+    target.getMonth() === now.getMonth() &&
+    target.getDate() === now.getDate();
+  if (sameDay) {
+    return formatTimestampShort(untilMs);
+  }
+  const yyyy = String(target.getFullYear()).padStart(4, "0");
+  const mm = String(target.getMonth() + 1).padStart(2, "0");
+  const dd = String(target.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd} ${formatTimestampShort(untilMs)}`;
+}
 
 function asMessageItem(item: TimelineItem): MessageTimelineItem | undefined {
   return item.kind === "message" ? item : undefined;
@@ -763,8 +791,19 @@ export function ThreadView(props: ThreadViewProps) {
                     Handoff
                   </button>
                 </Show>
+                <Show when={props.onTriage && !thread().archived}>
+                  <button
+                    type="button"
+                    class={["btn", "btn-ghost", "btn-sm", { "btn-active": thread().pinned }]}
+                    aria-pressed={thread().pinned ? "true" : "false"}
+                    onClick={() => props.onTriage?.({ action: thread().pinned ? "unpin" : "pin" })}
+                  >
+                    Pin
+                  </button>
+                </Show>
                 <Show
                   when={
+                    props.onTriage ||
                     props.onOpenSessionInspector ||
                     props.onOpenGuidanceInspector ||
                     props.onOpenSessionImport ||
@@ -788,6 +827,136 @@ export function ThreadView(props: ThreadViewProps) {
                   >
                     <summary class="btn btn-ghost btn-sm">More</summary>
                     <div class="thread-more-popover" role="menu" aria-label="More thread tools">
+                      <Show when={props.onTriage}>
+                        {(onTriage) => {
+                          const closeAndRun = (op: ThreadTriageAction) => {
+                            if (moreMenuEl) {
+                              moreMenuEl.open = false;
+                              moreMenuEl.querySelector("summary")?.focus();
+                            }
+                            onTriage()(op);
+                          };
+                          return (
+                            <>
+                              <Show when={!thread().archived}>
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  class="btn btn-ghost btn-sm thread-more-item"
+                                  onClick={() =>
+                                    closeAndRun({ action: thread().pinned ? "unpin" : "pin" })
+                                  }
+                                >
+                                  {thread().pinned ? "Unpin thread" : "Pin thread"}
+                                </button>
+                                <Show
+                                  when={thread().snoozed}
+                                  fallback={
+                                    <>
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        class="btn btn-ghost btn-sm thread-more-item"
+                                        onClick={() =>
+                                          closeAndRun({
+                                            action: "snooze",
+                                            untilMs: Date.now() + SNOOZE_15M_MS,
+                                          })
+                                        }
+                                      >
+                                        Snooze 15m
+                                      </button>
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        class="btn btn-ghost btn-sm thread-more-item"
+                                        onClick={() =>
+                                          closeAndRun({
+                                            action: "snooze",
+                                            untilMs: Date.now() + SNOOZE_1H_MS,
+                                          })
+                                        }
+                                      >
+                                        Snooze 1h
+                                      </button>
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        class="btn btn-ghost btn-sm thread-more-item"
+                                        onClick={() =>
+                                          closeAndRun({
+                                            action: "snooze",
+                                            untilMs: Date.now() + SNOOZE_4H_MS,
+                                          })
+                                        }
+                                      >
+                                        Snooze 4h
+                                      </button>
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        class="btn btn-ghost btn-sm thread-more-item"
+                                        onClick={() =>
+                                          closeAndRun({
+                                            action: "snooze",
+                                            untilMs: snoozeTomorrowMorningMs(),
+                                          })
+                                        }
+                                      >
+                                        Snooze until tomorrow
+                                      </button>
+                                    </>
+                                  }
+                                >
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    class="btn btn-ghost btn-sm thread-more-item"
+                                    onClick={() => closeAndRun({ action: "unsnooze" })}
+                                  >
+                                    Unsnooze thread
+                                  </button>
+                                </Show>
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  class="btn btn-ghost btn-sm thread-more-item"
+                                  onClick={() =>
+                                    closeAndRun({
+                                      action: thread().settled ? "unsettle" : "settle",
+                                    })
+                                  }
+                                >
+                                  {thread().settled ? "Unsettle thread" : "Settle thread"}
+                                </button>
+                              </Show>
+                              <button
+                                type="button"
+                                role="menuitem"
+                                class="btn btn-ghost btn-sm thread-more-item"
+                                onClick={() =>
+                                  closeAndRun({
+                                    action: thread().archived ? "unarchive" : "archive",
+                                  })
+                                }
+                              >
+                                {thread().archived ? "Unarchive thread" : "Archive thread"}
+                              </button>
+                            </>
+                          );
+                        }}
+                      </Show>
+                      <Show
+                        when={
+                          props.onTriage &&
+                          (props.onOpenSessionInspector ||
+                            props.onOpenGuidanceInspector ||
+                            props.onOpenSessionImport ||
+                            props.onOpenRestack)
+                        }
+                      >
+                        <div class="thread-more-divider" role="separator" />
+                      </Show>
                       <Show when={props.onOpenSessionInspector}>
                         <button
                           type="button"
@@ -871,6 +1040,46 @@ export function ThreadView(props: ThreadViewProps) {
                 </div>
               </div>
             </header>
+
+            <Show when={thread().archived}>
+              <div class="triage-banner" role="status" data-testid="archived-thread-banner">
+                <span>This thread is archived.</span>
+                <Show when={props.onTriage}>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    onClick={() => {
+                      moreMenuEl?.querySelector("summary")?.focus();
+                      props.onTriage?.({ action: "unarchive" });
+                    }}
+                  >
+                    Unarchive
+                  </button>
+                </Show>
+              </div>
+            </Show>
+
+            <Show when={!thread().archived && thread().snoozed}>
+              <div class="triage-banner" role="status" data-testid="snoozed-thread-banner">
+                <span>
+                  {thread().snoozed_until_ms !== undefined
+                    ? `Snoozed until ${formatSnoozeUntil(thread().snoozed_until_ms!)}`
+                    : "Snoozed"}
+                </span>
+                <Show when={props.onTriage}>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    onClick={() => {
+                      moreMenuEl?.querySelector("summary")?.focus();
+                      props.onTriage?.({ action: "unsnooze" });
+                    }}
+                  >
+                    Unsnooze
+                  </button>
+                </Show>
+              </div>
+            </Show>
 
             <Show when={visibleThreadNotice()}>
               {(notice) => (

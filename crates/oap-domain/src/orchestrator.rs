@@ -2331,6 +2331,15 @@ impl Orchestrator {
             updated.snoozed = true;
             updated.snoozed_until_ms = Some(until);
         }
+        if updated.snoozed || updated.archived {
+            updated.woke = false;
+        } else if existing.snoozed
+            && args.settled != Some(true)
+            && args.pinned != Some(true)
+            && !args.mark_visited
+        {
+            updated.woke = true;
+        }
         if args.mark_visited {
             updated.last_visited_at_ms = Some(now_ms);
             updated.has_unseen_completion = false;

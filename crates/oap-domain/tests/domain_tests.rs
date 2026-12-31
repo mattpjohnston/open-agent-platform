@@ -2510,3 +2510,284 @@ fn steer_turn_outbox_effect_binds_active_turn_id() {
             if *thread_id == tid("thr_st") && *bound_turn_id == Some(turn_id("trn_st_1"))
     )));
 }
+
+#[test]
+fn set_triage_covers_pin_snooze_unsnooze_woke_settle_archive_and_section_precedence() {
+    let mut state = setup_base_snapshot();
+    let create = DomainCommand::CreateThread {
+        command_id: cid("cmd_tr_create"),
+        thread_id: tid("thr_tr"),
+        initial_turn_id: None,
+        workspace_id: wid("ws_1"),
+        title: Some("Triage test".to_owned()),
+        harness: Some(HarnessKind::Mock),
+        model: None,
+        interaction_mode: None,
+        activity_verbosity: None,
+        parent_thread_id: None,
+        group_id: None,
+        initial_prompt: None,
+        priority_class: PriorityClass::Craft,
+        harness_id: None,
+    };
+    let dec = Orchestrator::decide(&state, create.clone(), 1_000).unwrap();
+    state.apply_decision(&create, &dec);
+
+    let apply_triage = |state: &mut DomainSnapshot, cmd: DomainCommand, ts: u64| {
+        let d = Orchestrator::decide(state, cmd.clone(), ts).unwrap();
+        state.apply_decision(&cmd, &d);
+        match d.receipt {
+            DecisionReceipt::TriageUpdated { thread } => thread,
+            other => panic!("expected TriageUpdated, got {other:?}"),
+        }
+    };
+
+    // Pin moves thread to Pinned.
+    let t = apply_triage(
+        &mut state,
+        DomainCommand::SetTriage {
+            command_id: cid("cmd_tr_pin"),
+            thread_id: tid("thr_tr"),
+            pinned: Some(true),
+            settled: None,
+            archived: None,
+            snoozed: None,
+            snoozed_until_ms: None,
+            mark_visited: false,
+            interaction_mode: None,
+            activity_verbosity: None,
+            title: None,
+        },
+        1_100,
+    );
+    assert!(t.pinned);
+    assert_eq!(t.section, ThreadSection::Pinned);
+
+    // Waking an already-pinned snoozed thread with only snoozed: false sets woke = true.
+    let _ = apply_triage(
+        &mut state,
+        DomainCommand::SetTriage {
+            command_id: cid("cmd_tr_snooze_while_pinned"),
+            thread_id: tid("thr_tr"),
+            pinned: None,
+            settled: None,
+            archived: None,
+            snoozed: None,
+            snoozed_until_ms: Some(6_500),
+            mark_visited: false,
+            interaction_mode: None,
+            activity_verbosity: None,
+            title: None,
+        },
+        1_120,
+    );
+    let t = apply_triage(
+        &mut state,
+        DomainCommand::SetTriage {
+            command_id: cid("cmd_tr_wake_pinned"),
+            thread_id: tid("thr_tr"),
+            pinned: None,
+            settled: None,
+            archived: None,
+            snoozed: Some(false),
+            snoozed_until_ms: None,
+            mark_visited: false,
+            interaction_mode: None,
+            activity_verbosity: None,
+            title: None,
+        },
+        1_140,
+    );
+    assert!(!t.snoozed);
+    assert_eq!(t.snoozed_until_ms, None);
+    assert!(t.woke);
+    assert_eq!(t.section, ThreadSection::Pinned);
+
+    // Settled outranks Pinned.
+    let t = apply_triage(
+        &mut state,
+        DomainCommand::SetTriage {
+            command_id: cid("cmd_tr_settle"),
+            thread_id: tid("thr_tr"),
+            pinned: None,
+            settled: Some(true),
+            archived: None,
+            snoozed: None,
+            snoozed_until_ms: None,
+            mark_visited: false,
+            interaction_mode: None,
+            activity_verbosity: None,
+            title: None,
+        },
+        1_200,
+    );
+    assert!(t.settled);
+    assert_eq!(t.section, ThreadSection::Settled);
+
+    // Snoozed outranks Settled and clears woke.
+    let t = apply_triage(
+        &mut state,
+        DomainCommand::SetTriage {
+            command_id: cid("cmd_tr_snooze"),
+            thread_id: tid("thr_tr"),
+            pinned: None,
+            settled: None,
+            archived: None,
+            snoozed: None,
+            snoozed_until_ms: Some(5_000),
+            mark_visited: false,
+            interaction_mode: None,
+            activity_verbosity: None,
+            title: None,
+        },
+        1_300,
+    );
+    assert!(t.snoozed);
+    assert_eq!(t.snoozed_until_ms, Some(5_000));
+    assert!(!t.woke);
+    assert_eq!(t.section, ThreadSection::Snoozed);
+
+    // Settling a snoozed thread clears snoozed without setting woke = true.
+    let t = apply_triage(
+        &mut state,
+        DomainCommand::SetTriage {
+            command_id: cid("cmd_tr_settle_snoozed"),
+            thread_id: tid("thr_tr"),
+            pinned: None,
+            settled: Some(true),
+            archived: None,
+            snoozed: Some(false),
+            snoozed_until_ms: None,
+            mark_visited: false,
+            interaction_mode: None,
+            activity_verbosity: None,
+            title: None,
+        },
+        5_001,
+    );
+    assert!(!t.snoozed);
+    assert_eq!(t.snoozed_until_ms, None);
+    assert!(!t.woke);
+    assert_eq!(t.section, ThreadSection::Settled);
+
+    // Pinning a snoozed thread clears snoozed without setting woke = true.
+    let _ = apply_triage(
+        &mut state,
+        DomainCommand::SetTriage {
+            command_id: cid("cmd_tr_snooze_for_pin"),
+            thread_id: tid("thr_tr"),
+            pinned: None,
+            settled: None,
+            archived: None,
+            snoozed: None,
+            snoozed_until_ms: Some(6_000),
+            mark_visited: false,
+            interaction_mode: None,
+            activity_verbosity: None,
+            title: None,
+        },
+        5_010,
+    );
+    let t = apply_triage(
+        &mut state,
+        DomainCommand::SetTriage {
+            command_id: cid("cmd_tr_pin_snoozed"),
+            thread_id: tid("thr_tr"),
+            pinned: Some(true),
+            settled: Some(false),
+            archived: None,
+            snoozed: Some(false),
+            snoozed_until_ms: None,
+            mark_visited: false,
+            interaction_mode: None,
+            activity_verbosity: None,
+            title: None,
+        },
+        5_020,
+    );
+    assert!(!t.snoozed);
+    assert!(!t.woke);
+    assert_eq!(t.section, ThreadSection::Pinned);
+
+    // Plain unsnooze on an unpinned, unsettled thread without mark_visited sets woke = true.
+    let _ = apply_triage(
+        &mut state,
+        DomainCommand::SetTriage {
+            command_id: cid("cmd_tr_snooze_plain"),
+            thread_id: tid("thr_tr"),
+            pinned: Some(false),
+            settled: Some(false),
+            archived: None,
+            snoozed: None,
+            snoozed_until_ms: Some(7_000),
+            mark_visited: false,
+            interaction_mode: None,
+            activity_verbosity: None,
+            title: None,
+        },
+        5_030,
+    );
+    let t = apply_triage(
+        &mut state,
+        DomainCommand::SetTriage {
+            command_id: cid("cmd_tr_unsnooze"),
+            thread_id: tid("thr_tr"),
+            pinned: None,
+            settled: None,
+            archived: None,
+            snoozed: Some(false),
+            snoozed_until_ms: None,
+            mark_visited: false,
+            interaction_mode: None,
+            activity_verbosity: None,
+            title: None,
+        },
+        5_040,
+    );
+    assert!(!t.snoozed);
+    assert_eq!(t.snoozed_until_ms, None);
+    assert!(t.woke);
+
+    // Archived outranks everything and clears woke.
+    let t = apply_triage(
+        &mut state,
+        DomainCommand::SetTriage {
+            command_id: cid("cmd_tr_archive"),
+            thread_id: tid("thr_tr"),
+            pinned: None,
+            settled: None,
+            archived: Some(true),
+            snoozed: None,
+            snoozed_until_ms: None,
+            mark_visited: false,
+            interaction_mode: None,
+            activity_verbosity: None,
+            title: None,
+        },
+        5_100,
+    );
+    assert!(t.archived);
+    assert!(!t.woke);
+    assert_eq!(t.section, ThreadSection::Archived);
+
+    // Unarchiving restores prior section precedence cleanly.
+    let t = apply_triage(
+        &mut state,
+        DomainCommand::SetTriage {
+            command_id: cid("cmd_tr_unarchive"),
+            thread_id: tid("thr_tr"),
+            pinned: Some(true),
+            settled: Some(false),
+            archived: Some(false),
+            snoozed: None,
+            snoozed_until_ms: None,
+            mark_visited: false,
+            interaction_mode: None,
+            activity_verbosity: None,
+            title: None,
+        },
+        5_200,
+    );
+    assert!(!t.archived);
+    assert_eq!(t.section, ThreadSection::Pinned);
+}

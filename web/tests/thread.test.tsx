@@ -1095,3 +1095,145 @@ describe("ApprovalCard safety hierarchy, honest scope & focus-scoped 1/2/3 short
     expect(screen.getByRole("alert").textContent).toContain("Approval already expired");
   });
 });
+
+describe("ThreadView triage controls and status banners (#148)", () => {
+  it("dispatches pin, snooze, settle, archive, unsnooze, and unarchive actions", () => {
+    const ops: Array<Record<string, unknown>> = [];
+    const [thread, setThread] = createSignal<Thread>(
+      makeThread("thr_triage", "Triage controls", { pinned: false, snoozed: false }),
+    );
+
+    render(() => (
+      <ThreadView
+        thread={thread()}
+        workspace={WORKSPACE}
+        events={[]}
+        approvals={[]}
+        commandOutput={undefined}
+        draft={EMPTY_THREAD_DRAFT}
+        approvalRedirectNotice={null}
+        onDismissRedirectNotice={() => undefined}
+        onDraftChange={() => undefined}
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        onToggleMode={() => undefined}
+        onTriage={(op) => {
+          ops.push(op);
+        }}
+        onVerbosityChange={() => undefined}
+        onResolveApproval={() => undefined}
+        onEditQueued={() => undefined}
+        onPromoteQueued={() => undefined}
+        onRemoveQueued={() => undefined}
+      />
+    ));
+    flush();
+
+    // Header Pin button toggles pin while keeping a stable accessible label.
+    const pinBtn = screen.getByRole("button", { name: "Pin" });
+    expect(pinBtn.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(pinBtn);
+    expect(ops.at(-1)).toEqual({ action: "pin" });
+
+    setThread(makeThread("thr_triage", "Triage controls", { pinned: true, snoozed: false }));
+    flush();
+    const pinnedBtn = screen.getByRole("button", { name: "Pin" });
+    expect(pinnedBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(pinnedBtn.classList.contains("btn-active")).toBe(true);
+    setThread(makeThread("thr_triage", "Triage controls", { pinned: false, snoozed: false }));
+    flush();
+
+    // More menu exposes Snooze, Settle, and Archive.
+    const details = screen.getByTestId("thread-more-menu") as HTMLDetailsElement;
+    details.open = true;
+    fireEvent.click(screen.getByRole("menuitem", { name: "Snooze 1h" }));
+    expect(ops.at(-1)?.action).toBe("snooze");
+    expect(typeof ops.at(-1)?.untilMs).toBe("number");
+    expect(details.open).toBe(false);
+
+    details.open = true;
+    fireEvent.click(screen.getByRole("menuitem", { name: "Settle thread" }));
+    expect(ops.at(-1)).toEqual({ action: "settle" });
+
+    details.open = true;
+    fireEvent.click(screen.getByRole("menuitem", { name: "Archive thread" }));
+    expect(ops.at(-1)).toEqual({ action: "archive" });
+
+    // Snoozed banner offers one-click Unsnooze and moves focus to More summary.
+    setThread(
+      makeThread("thr_triage", "Triage controls", {
+        snoozed: true,
+        snoozed_until_ms: Date.now() + 3_600_000,
+      }),
+    );
+    flush();
+    const snoozeBanner = screen.getByTestId("snoozed-thread-banner");
+    expect(snoozeBanner.textContent).toContain("Snoozed until");
+    fireEvent.click(screen.getByRole("button", { name: "Unsnooze" }));
+    expect(ops.at(-1)).toEqual({ action: "unsnooze" });
+    expect(document.activeElement).toBe(details.querySelector("summary"));
+
+    // Archived banner offers one-click Unarchive, moves focus to More summary, and hides Pin.
+    setThread(makeThread("thr_triage", "Triage controls", { archived: true }));
+    flush();
+    expect(screen.queryByRole("button", { name: "Pin" })).toBeNull();
+    expect(screen.getByTestId("archived-thread-banner").textContent).toContain("archived");
+    fireEvent.click(screen.getByRole("button", { name: "Unarchive" }));
+    expect(ops.at(-1)).toEqual({ action: "unarchive" });
+    expect(document.activeElement).toBe(details.querySelector("summary"));
+  });
+
+  it("snoozes until 09:00 tomorrow even when clicked before 09:00 and shows the date", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 31, 8, 55, 0));
+
+    const ops: Array<Record<string, unknown>> = [];
+    const [thread, setThread] = createSignal<Thread>(
+      makeThread("thr_tomorrow", "Morning snooze", { pinned: false, snoozed: false }),
+    );
+
+    render(() => (
+      <ThreadView
+        thread={thread()}
+        workspace={WORKSPACE}
+        events={[]}
+        approvals={[]}
+        commandOutput={undefined}
+        draft={EMPTY_THREAD_DRAFT}
+        approvalRedirectNotice={null}
+        onDismissRedirectNotice={() => undefined}
+        onDraftChange={() => undefined}
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        onToggleMode={() => undefined}
+        onTriage={(op) => {
+          ops.push(op);
+        }}
+        onVerbosityChange={() => undefined}
+        onResolveApproval={() => undefined}
+        onEditQueued={() => undefined}
+        onPromoteQueued={() => undefined}
+        onRemoveQueued={() => undefined}
+      />
+    ));
+    flush();
+
+    const details = screen.getByTestId("thread-more-menu") as HTMLDetailsElement;
+    details.open = true;
+    fireEvent.click(screen.getByRole("menuitem", { name: "Snooze until tomorrow" }));
+
+    const expectedUntil = new Date(2027, 0, 1, 9, 0, 0).getTime();
+    expect(ops.at(-1)).toEqual({ action: "snooze", untilMs: expectedUntil });
+
+    setThread(
+      makeThread("thr_tomorrow", "Morning snooze", {
+        snoozed: true,
+        snoozed_until_ms: expectedUntil,
+      }),
+    );
+    flush();
+    const banner = screen.getByTestId("snoozed-thread-banner");
+    expect(banner.textContent).toContain("2027-01-01");
+    expect(banner.textContent).toContain("09:00");
+  });
+});

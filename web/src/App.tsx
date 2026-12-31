@@ -1202,7 +1202,8 @@ export function App(props: AppProps) {
       onSelectThread: (id) => actions.selectThread(id),
     });
     const tid = selectedThreadId();
-    const tTitle = selectedThread()?.title;
+    const activeThread = selectedThread();
+    const tTitle = activeThread?.title;
     const wsId = activeWorkspaceId();
     return [
       {
@@ -1218,8 +1219,51 @@ export function App(props: AppProps) {
         label: theme() === "dark" ? "Switch to light theme" : "Switch to dark theme",
         onSelect: toggleTheme,
       },
-      ...(tid
+      ...(tid && activeThread
         ? [
+            ...(!activeThread.archived
+              ? [
+                  {
+                    id: "cmd-thread-pin",
+                    group: "Thread",
+                    label: activeThread.pinned ? "Unpin thread" : "Pin thread",
+                    onSelect: () =>
+                      void actions.setThreadTriage(tid, {
+                        action: activeThread.pinned ? "unpin" : "pin",
+                      }),
+                  },
+                  {
+                    id: "cmd-thread-snooze",
+                    group: "Thread",
+                    label: activeThread.snoozed ? "Unsnooze thread" : "Snooze thread (1h)",
+                    onSelect: () =>
+                      void actions.setThreadTriage(
+                        tid,
+                        activeThread.snoozed
+                          ? { action: "unsnooze" }
+                          : { action: "snooze", untilMs: Date.now() + 60 * 60 * 1000 },
+                      ),
+                  },
+                  {
+                    id: "cmd-thread-settle",
+                    group: "Thread",
+                    label: activeThread.settled ? "Unsettle thread" : "Settle thread",
+                    onSelect: () =>
+                      void actions.setThreadTriage(tid, {
+                        action: activeThread.settled ? "unsettle" : "settle",
+                      }),
+                  },
+                ]
+              : []),
+            {
+              id: "cmd-thread-archive",
+              group: "Thread",
+              label: activeThread.archived ? "Unarchive thread" : "Archive thread",
+              onSelect: () =>
+                void actions.setThreadTriage(tid, {
+                  action: activeThread.archived ? "unarchive" : "archive",
+                }),
+            },
             {
               id: "cmd-session-inspector",
               group: "Session",
@@ -1397,11 +1441,20 @@ export function App(props: AppProps) {
                   model: defaultModel() || undefined,
                 });
               }}
+              onUnarchiveThread={(tid) =>
+                void actions.setThreadTriage(tid, { action: "unarchive" })
+              }
               onCloseDrawer={() => setRailDrawerOpen(false)}
             />
             <ThreadView
               thread={displayThread()}
               workspace={selectedWorkspace()}
+              onTriage={(op) => {
+                const t = displayThread();
+                if (t) {
+                  return actions.setThreadTriage(t.id, op);
+                }
+              }}
               events={activeThreadEvents()}
               ephemeralDeltas={activeEphemeralDeltas()}
               loadingTranscript={transcriptLoading()}
