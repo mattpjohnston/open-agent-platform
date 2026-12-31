@@ -40,7 +40,7 @@ OAP combines both strengths without runtime bloat.
 2. **Independent verification.** Host code extracts diffs, runs checks, verifies byte-equal commit restacks, and records `command_receipts`, hidden-ref checkpoints, scrubbed transcripts, and audit logs. Model agreement never counts as proof.
 3. **CLI-first with optional MCP.** Every operation belongs on `oap` with `--json`, bounded output, and clear exit codes. MCP stays optional and host-mediated, never auto-trusted from repository `.mcp.json` files.
 4. **Honest controls and explicit uncertainty.** Separate recorded, delivered, acknowledged, and `"outcome uncertain"` states so crashes and disconnects never hide whether a side effect ran.
-5. **Respect user settings and files.** Never write to or `chmod` read-only user config directories (NixOS and home-manager friendly). Separate desired user choices from observed worker reports so stale reports never overwrite user settings.
+5. **Respect user settings and files.** Never write to or `chmod` read-only user config directories (read-only regular config directories and files). Separate desired user choices from observed worker reports so stale reports never overwrite user settings.
 6. **Zero default telemetry.** Emit no analytics, crash reports, update pings, or external CDN requests. Self-host Paper Mono and Instrument Sans.
 
 ## Product family boundaries
