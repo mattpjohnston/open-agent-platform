@@ -2,9 +2,11 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches:
       - main
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -16,6 +18,7 @@ permissions:
 jobs:
   static-and-formal:
     name: static-and-formal
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -24,6 +27,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
 
       - name: Lint GitHub Actions workflows
         shell: bash
@@ -189,6 +193,7 @@ jobs:
 
   web-e2e:
     name: web-e2e
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -219,12 +224,21 @@ jobs:
         shell: bash
         run: pnpm --dir web install --frozen-lockfile
 
+      - name: Resolve Playwright version
+        id: pw-ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="$(pnpm --dir web exec playwright --version | awk '{print $NF}')"
+          test -n "$ver"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
       - name: Cache Playwright headless Chromium shell
         id: pw-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-shell-${{ runner.os }}-${{ hashFiles('web/pnpm-lock.yaml') }}
+          key: playwright-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.pw-ver.outputs.version }}
 
       - name: Install Playwright headless Chromium shell
         if: steps.pw-cache.outputs.cache-hit != 'true'
@@ -245,6 +259,7 @@ jobs:
 
   test-race:
     name: test-race
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -299,6 +314,7 @@ jobs:
 
   mutate-and-evals:
     name: mutate-and-evals
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -336,6 +352,7 @@ jobs:
 
   reproducible-build:
     name: reproducible-build
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -397,6 +414,7 @@ jobs:
 
   hygiene:
     name: hygiene
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
@@ -406,6 +424,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - name: Install pinned gitleaks
         shell: bash
@@ -443,7 +462,7 @@ jobs:
       - mutate-and-evals
       - reproducible-build
       - hygiene
-    if: always()
+    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     permissions:
       contents: read
     steps:
