@@ -19,6 +19,8 @@ Use one exact name per concept across CLI output, UI copy, wire schemas, and doc
 | `Workspace` | A working directory or isolated Git worktree belonging to a `Project`. |
 | `Thread` | One persistent, event-sourced conversation and task stream inside a `Workspace`. |
 | `Turn` | One agent execution step inside a `Thread`, producing events, optional approvals, and a hidden-ref checkpoint on Git workspaces (non-Git turns skip checkpoints). |
+| `Loop` | (Stage 3) One durable deterministic outer controller managing queued work, schedules, or idle-fallback verification for a `Project`, with explicit policy and circuit-breaker state. |
+| `Attempt` | (Stage 3) One fresh-context execution of a `Loop` work item or idle sweep under an exclusive `WorkspaceLease`, producing an immutable receipt and torn down before the next attempt. |
 | `Harness` | The pluggable adapter that runs a coding agent CLI or runtime (`claude`, `codex`, `pi`, `acp`, `mock`, or Stage 2 `native`). |
 
 ## Positioning
@@ -46,8 +48,8 @@ OAP combines both strengths without runtime bloat.
 Each sibling tool owns one job behind narrow, versioned contracts. No shared database, compulsory account, or monolithic event bus.
 
 - **Passdown.** OAP owns live session-compaction and `/handoff` prompts for session-to-session and cross-provider transfers. OAP consumes Passdown for durable, code-pinned repository lessons and maps instead of duplicating repo memory inside live compaction prompts.
-- **Pace.** Owns account-wide allowance tracking and local spend accounting. OAP reads Pace allowance status read-only and treats missing or stale readings as unknown.
-- **Cede.** Owns host usability, Linux cgroup v2 memory caps, and bounded admission queues. Cede stays network-free.
+- **Pace.** Owns account-wide allowance tracking and local spend accounting. OAP reads `pace status --format json` (`schema_version: 2`, `stdout` only) read-only under a 3-state caller model, treats missing or stale readings as unknown, and falls back to OAP integer `cost_usd_ticks` limits for metered BYOK/local runs when `Pace` is absent.
+- **Cede.** Owns host usability, Linux cgroup v2 memory caps, and bounded admission queues. Cede stays network-free. OAP optionally runs gates and idle sweeps through `cede run --wait 0`, disambiguating exit `75` via `cede inspect <id> --json`, and falls back to `/proc` + PSI or OS load/memory checks when `Cede` is absent.
 - **Baro.** Owns host performance investigation and redacted incident reports attached to slow or failed runs.
 - **Latis.** Owns CycloneDX CBOM and SARIF post-quantum verification and revision-bound review receipts.
 - **ProofRig.** Owns offline held-out failure scenarios and mutant grading consumed externally by `oap bench`.
