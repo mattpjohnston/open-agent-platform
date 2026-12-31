@@ -3365,3 +3365,230 @@ async fn pi_terminal_attach_rejects_prefix_and_cross_workspace_sessions() {
 
     server.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn guidance_inspect_and_harness_list_honor_readonly_and_fail_closed_on_insecure_configs() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use oap_protocol::HarnessListResult;
+    use oap_server::{OapPaths, ScopedPathDirs};
+
+    struct RestoreModes(Vec<(std::path::PathBuf, u32)>);
+    impl Drop for RestoreModes {
+        fn drop(&mut self) {
+            for (path, mode) in self.0.drain(..).rev() {
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
+            }
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mut restore = RestoreModes(Vec::new());
+    let repo = init_temp_repo();
+    fs::write(repo.path().join("AGENTS.md"), "REPO_ONLY_RULE").unwrap();
+
+    // 1. Read-only 0o555/0o444 system & user config dirs + harnesses.json.
+    let sys_ro = tmp.path().join("sys-ro");
+    let user_ro = tmp.path().join("user-ro");
+    fs::create_dir_all(sys_ro.join("skills/sys-skill")).unwrap();
+    fs::create_dir_all(user_ro.join("skills/usr-skill")).unwrap();
+    fs::write(sys_ro.join("AGENTS.md"), "SYS_GUIDANCE_RO").unwrap();
+    fs::write(user_ro.join("AGENTS.md"), "USER_GUIDANCE_RO").unwrap();
+    fs::write(
+        sys_ro.join("skills/sys-skill/SKILL.md"),
+        "---\nname: sys-skill\ndescription: ro system skill\n---\nsys\n",
+    )
+    .unwrap();
+    fs::write(
+        user_ro.join("skills/usr-skill/SKILL.md"),
+        "---\nname: usr-skill\ndescription: ro user skill\n---\nusr\n",
+    )
+    .unwrap();
+    let harnesses_ro = user_ro.join("harnesses.json");
+    fs::write(
+        &harnesses_ro,
+        r#"[{"id":"custom-rpc-ro","display_name":"Custom RPC RO","binary":"sh","args":[],"models":[]}]"#,
+    )
+    .unwrap();
+    for f in [
+        sys_ro.join("AGENTS.md"),
+        user_ro.join("AGENTS.md"),
+        sys_ro.join("skills/sys-skill/SKILL.md"),
+        user_ro.join("skills/usr-skill/SKILL.md"),
+        harnesses_ro.clone(),
+    ] {
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    for d in [
+        sys_ro.join("skills/sys-skill"),
+        sys_ro.join("skills"),
+        sys_ro.clone(),
+        user_ro.join("skills/usr-skill"),
+        user_ro.join("skills"),
+        user_ro.clone(),
+    ] {
+        restore.0.push((d.clone(), 0o700));
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    let ro_paths = OapPaths {
+        config_dir: Some(user_ro.clone()),
+        data_dir: None,
+        state_dir: None,
+        cache_dir: None,
+        system_config_dirs: vec![sys_ro.clone()],
+        db_path: None,
+        harnesses_config_path: Some(harnesses_ro),
+        device_policy_path: None,
+        guidance_dirs: ScopedPathDirs {
+            system: vec![sys_ro.clone()],
+            user: vec![user_ro.clone()],
+        },
+        skill_dirs: ScopedPathDirs {
+            system: vec![sys_ro.join("skills")],
+            user: vec![user_ro.join("skills")],
+        },
+    };
+    let ro_server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        paths: Some(ro_paths),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let mut ro_ws = connect_ws(ro_server.local_addr()).await;
+
+    let ro_inspect: GuidanceInspectResult = serde_json::from_value(
+        rpc_call(
+            &mut ro_ws,
+            "gi_ro",
+            RpcMethod::GuidanceInspect,
+            serde_json::to_value(GuidanceInspectParams {
+                workspace_id: None,
+                path: Some(repo.path().to_string_lossy().into_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let entries = ro_inspect.inspection["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e["tier"] == "system"));
+    assert!(entries.iter().any(|e| e["tier"] == "global"));
+    assert!(entries.iter().any(|e| {
+        e["trigger"] == "skill"
+            && e["source"]
+                .as_str()
+                .is_some_and(|s| s.contains("sys-skill"))
+    }));
+    assert!(entries.iter().any(|e| {
+        e["trigger"] == "skill"
+            && e["source"]
+                .as_str()
+                .is_some_and(|s| s.contains("usr-skill"))
+    }));
+
+    let ro_harnesses: HarnessListResult = serde_json::from_value(
+        rpc_call(
+            &mut ro_ws,
+            "hl_ro",
+            RpcMethod::HarnessList,
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        ro_harnesses
+            .harnesses
+            .iter()
+            .any(|h| h.id == "custom-rpc-ro")
+    );
+    ro_server.shutdown().await;
+
+    // 2. Group-writable (0o775 / 0o664) and symlinked user/system dirs & harnesses.json fail closed.
+    let bad_sys = tmp.path().join("bad-sys");
+    fs::create_dir_all(bad_sys.join("skills/evil-sys")).unwrap();
+    fs::write(bad_sys.join("AGENTS.md"), "EVIL_SYS").unwrap();
+    fs::write(
+        bad_sys.join("skills/evil-sys/SKILL.md"),
+        "---\nname: evil-sys\ndescription: evil\n---\nEVIL\n",
+    )
+    .unwrap();
+    fs::set_permissions(&bad_sys, fs::Permissions::from_mode(0o775)).unwrap();
+
+    let bad_user_link = tmp.path().join("bad-user-link");
+    symlink(&user_ro, &bad_user_link).unwrap();
+
+    let bad_paths = OapPaths {
+        config_dir: Some(bad_user_link.clone()),
+        data_dir: None,
+        state_dir: None,
+        cache_dir: None,
+        system_config_dirs: vec![bad_sys.clone()],
+        db_path: None,
+        harnesses_config_path: Some(bad_user_link.join("harnesses.json")),
+        device_policy_path: None,
+        guidance_dirs: ScopedPathDirs {
+            system: vec![bad_sys.clone()],
+            user: vec![bad_user_link.clone()],
+        },
+        skill_dirs: ScopedPathDirs {
+            system: vec![bad_sys.join("skills")],
+            user: vec![bad_user_link.join("skills")],
+        },
+    };
+    let bad_server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        paths: Some(bad_paths),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let mut bad_ws = connect_ws(bad_server.local_addr()).await;
+
+    let bad_inspect: GuidanceInspectResult = serde_json::from_value(
+        rpc_call(
+            &mut bad_ws,
+            "gi_bad",
+            RpcMethod::GuidanceInspect,
+            serde_json::to_value(GuidanceInspectParams {
+                workspace_id: None,
+                path: Some(repo.path().to_string_lossy().into_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let skipped = bad_inspect.inspection["skipped"].as_array().unwrap();
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s["reason"] == "insecure_permissions")
+    );
+    assert!(skipped.iter().any(|s| s["reason"] == "symlink_rejected"));
+
+    let bad_harnesses: HarnessListResult = serde_json::from_value(
+        rpc_call(
+            &mut bad_ws,
+            "hl_bad",
+            RpcMethod::HarnessList,
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !bad_harnesses
+            .harnesses
+            .iter()
+            .any(|h| h.id == "custom-rpc-ro")
+    );
+    bad_server.shutdown().await;
+}

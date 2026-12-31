@@ -12,8 +12,9 @@ use crate::glob::{matches_any_glob, normalize_rel_path};
 use crate::inspect::{GuidanceTrigger, SkipReason, SkippedGuidanceEntry};
 use crate::{
     GuidanceError, IGNORE_GUIDANCE_ENV, MAX_GUIDANCE_FILE_BYTES, canonicalize_contained,
-    display_path, estimate_tokens, normalize_for_dedup, path_to_slash_string, read_contained_file,
-    read_ignore_guidance_env,
+    check_rules_subdir_strict, display_path, estimate_tokens, normalize_for_dedup,
+    path_to_slash_string, read_contained_file, read_ignore_guidance_env, read_strict_config_file,
+    skip_reason_from_error, validate_config_dir,
 };
 
 /// Precedence tier for Markdown guidance files (lowest to highest).
@@ -256,11 +257,7 @@ impl GuidanceBundle {
         };
 
         // System policy directories stay active even under eval isolation.
-        for dir in &config.system_dirs {
-            if dir.exists() {
-                builder.scan_directory(dir, GuidanceTier::System, false, None);
-            }
-        }
+        builder.scan_config_dirs(&config.system_dirs, GuidanceTier::System);
 
         let isolated = config.ignore_guidance_files;
         let isolation_reason = if isolated {
@@ -276,11 +273,7 @@ impl GuidanceBundle {
             });
             Some(IGNORE_GUIDANCE_ENV.to_string())
         } else {
-            for dir in &config.global_dirs {
-                if dir.exists() {
-                    builder.scan_directory(dir, GuidanceTier::Global, false, None);
-                }
-            }
+            builder.scan_config_dirs(&config.global_dirs, GuidanceTier::Global);
 
             if has_repo_root {
                 builder.scan_directory(&canonical_root, GuidanceTier::RepoRoot, true, None);
@@ -775,6 +768,19 @@ struct BundleBuilder {
 }
 
 impl BundleBuilder {
+    fn scan_config_dirs(&mut self, dirs: &[PathBuf], tier: GuidanceTier) {
+        for dir in dirs {
+            match validate_config_dir(dir) {
+                Ok(Some(_)) => self.scan_directory(dir, tier, false, None),
+                Ok(None) => {}
+                Err(err) => self.skipped.push(SkippedGuidanceEntry {
+                    source: path_to_slash_string(dir),
+                    reason: skip_reason_from_error(&err),
+                }),
+            }
+        }
+    }
+
     fn scan_directory(
         &mut self,
         dir: &Path,
@@ -800,10 +806,10 @@ impl BundleBuilder {
 
         for (sub_path, ext) in [(".claude/rules", "md"), (".cursor/rules", "mdc")] {
             let rules_dir = dir.join(sub_path);
-            if rules_dir.symlink_metadata().is_err() {
-                continue;
-            }
             let resolved_rules_dir = if contain_in_repo {
+                if rules_dir.symlink_metadata().is_err() {
+                    continue;
+                }
                 if let Ok(p) = canonicalize_contained(&dir_root, &rules_dir) {
                     p
                 } else {
@@ -814,9 +820,16 @@ impl BundleBuilder {
                     continue;
                 }
             } else {
-                match std::fs::canonicalize(&rules_dir) {
-                    Ok(p) => p,
-                    Err(_) => continue,
+                match check_rules_subdir_strict(dir, sub_path) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        self.skipped.push(SkippedGuidanceEntry {
+                            source: display_path(self.repo_root_display.as_deref(), &rules_dir),
+                            reason: skip_reason_from_error(&err),
+                        });
+                        continue;
+                    }
                 }
             };
             for file in sorted_files_with_ext(&resolved_rules_dir, ext) {
@@ -845,7 +858,7 @@ impl BundleBuilder {
         let read_result = if contain_in_root {
             read_contained_file(containment_root, candidate, self.max_file_bytes)
         } else {
-            read_trusted_file(candidate, self.max_file_bytes)
+            read_strict_config_file(candidate, self.max_file_bytes)
         };
         let (canonical_path, raw) = match read_result {
             Ok(pair) => pair,
@@ -996,23 +1009,6 @@ fn classify_rule(fm: &crate::frontmatter::Frontmatter) -> RuleClass {
     }
 }
 
-fn read_trusted_file(candidate: &Path, max_bytes: u64) -> Result<(PathBuf, String), GuidanceError> {
-    let canonical = std::fs::canonicalize(candidate)?;
-    let meta = std::fs::metadata(&canonical)?;
-    if !meta.is_file() {
-        return Err(GuidanceError::PathEscape);
-    }
-    if meta.len() > max_bytes {
-        return Err(GuidanceError::FileTooLarge {
-            bytes: meta.len(),
-            max: max_bytes,
-        });
-    }
-    let bytes = std::fs::read(&canonical)?;
-    let content = String::from_utf8(bytes).map_err(|_| GuidanceError::InvalidUtf8)?;
-    Ok((canonical, content))
-}
-
 fn sorted_files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -1075,14 +1071,4 @@ fn find_content_owner(owners: &[(Vec<u8>, String)], content: &[u8]) -> String {
         .iter()
         .find(|(c, _)| c.as_slice() == content)
         .map_or_else(|| "unknown".to_string(), |(_, s)| s.clone())
-}
-
-fn skip_reason_from_error(err: &GuidanceError) -> SkipReason {
-    match err {
-        GuidanceError::PathEscape => SkipReason::SymlinkEscape,
-        GuidanceError::FileTooLarge { .. } => SkipReason::TooLarge,
-        GuidanceError::InvalidUtf8 => SkipReason::InvalidUtf8,
-        GuidanceError::InvalidFrontmatter { .. } => SkipReason::InvalidFrontmatter,
-        _ => SkipReason::IoError,
-    }
 }

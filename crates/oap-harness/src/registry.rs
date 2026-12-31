@@ -3,11 +3,14 @@
 //! probing installed stock CLIs.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use oap_domain::{HarnessDescriptor, HarnessKind};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::acp::{AcpAgentVariant, AcpHarness};
 use crate::claude::ClaudeHarness;
@@ -60,57 +63,130 @@ impl CustomAcpConfig {
     }
 }
 
-/// Returns the default `$XDG_CONFIG_HOME/oap/harnesses.json` path if resolvable.
-pub fn default_custom_harnesses_path() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("oap").join("harnesses.json"));
-    }
-    std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.trim().is_empty())
-        .map(|home| {
-            PathBuf::from(home)
-                .join(".config")
-                .join("oap")
-                .join("harnesses.json")
-        })
+/// Maximum byte size allowed for `$XDG_CONFIG_HOME/oap/harnesses.json` (`1 MiB`).
+pub const MAX_CUSTOM_HARNESSES_BYTES: u64 = 1024 * 1024;
+
+/// Value-free errors returned when loading custom ACP descriptors fail-closed.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CustomHarnessesLoadError {
+    /// Config directory containing `harnesses.json` is a symlink.
+    #[error("custom harnesses config directory must not be a symlink")]
+    ConfigDirSymlink,
+    /// Config directory path exists but is not a directory.
+    #[error("custom harnesses config directory path is not a directory")]
+    ConfigDirNotDirectory,
+    /// Config directory is group- or world-writable (`mode & 0o022 != 0`).
+    #[error("custom harnesses config directory has group- or world-writable permissions")]
+    ConfigDirInsecurePermissions,
+    /// `harnesses.json` itself is a symlink.
+    #[error("custom harnesses file must not be a symlink")]
+    FileSymlink,
+    /// `harnesses.json` exists but is not a regular file.
+    #[error("custom harnesses path is not a regular file")]
+    NotRegularFile,
+    /// `harnesses.json` is group- or world-writable (`mode & 0o022 != 0`).
+    #[error("custom harnesses file has group- or world-writable permissions")]
+    FileInsecurePermissions,
+    /// `harnesses.json` changed device or inode between lstat and open.
+    #[error("custom harnesses file changed identity during read")]
+    IdentityChanged,
+    /// `harnesses.json` exceeded [`MAX_CUSTOM_HARNESSES_BYTES`].
+    #[error("custom harnesses file size {bytes} exceeds maximum of {max} bytes")]
+    FileTooLarge {
+        /// Observed file size in bytes.
+        bytes: u64,
+        /// Configured ceiling in bytes.
+        max: u64,
+    },
+    /// `harnesses.json` was not valid UTF-8.
+    #[error("custom harnesses file is not valid UTF-8")]
+    InvalidUtf8,
+    /// `harnesses.json` was not valid JSON matching the descriptor schema.
+    #[error("custom harnesses file is not valid JSON")]
+    InvalidJson,
+    /// Underlying filesystem error without reflecting file contents.
+    #[error("custom harnesses filesystem error ({kind:?})")]
+    Io {
+        /// Coarse I/O error kind.
+        kind: ErrorKind,
+    },
 }
 
-/// Loads valid custom ACP descriptors from `path` (missing files return an empty list).
-/// Accepts either a bare JSON array `[...]` or `{ "harnesses": [...] }`.
-pub fn load_custom_acp_configs_from_path(path: &Path) -> Vec<CustomAcpConfig> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-        Err(err) => {
-            eprintln!(
-                "oap-harness: failed to read custom harnesses file {}: {err}",
-                path.display()
-            );
-            return Vec::new();
+fn abs_env_path(val: Option<OsString>) -> Option<PathBuf> {
+    let raw = val?;
+    if raw.is_empty() || raw.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    path.is_absolute().then_some(path)
+}
+
+fn resolve_custom_harnesses_path_with<F: Fn(&str) -> Option<OsString>>(
+    get_env: F,
+) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        abs_env_path(get_env("APPDATA")).map(|dir| dir.join("oap").join("harnesses.json"))
+    }
+    #[cfg(not(windows))]
+    {
+        abs_env_path(get_env("XDG_CONFIG_HOME"))
+            .map(|dir| dir.join("oap").join("harnesses.json"))
+            .or_else(|| {
+                abs_env_path(get_env("HOME"))
+                    .map(|home| home.join(".config").join("oap").join("harnesses.json"))
+            })
+    }
+}
+
+/// Returns the default `$XDG_CONFIG_HOME/oap/harnesses.json` path if resolvable and absolute.
+pub fn default_custom_harnesses_path() -> Option<PathBuf> {
+    resolve_custom_harnesses_path_with(|k| std::env::var_os(k))
+}
+
+#[cfg(unix)]
+fn is_group_or_world_writable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o022 != 0
+}
+
+#[cfg(not(unix))]
+fn is_group_or_world_writable(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+fn validate_config_parent(parent_dir: &Path) -> Result<bool, CustomHarnessesLoadError> {
+    match std::fs::symlink_metadata(parent_dir) {
+        Ok(pmeta) => {
+            if pmeta.file_type().is_symlink() {
+                return Err(CustomHarnessesLoadError::ConfigDirSymlink);
+            }
+            if !pmeta.is_dir() {
+                return Err(CustomHarnessesLoadError::ConfigDirNotDirectory);
+            }
+            if is_group_or_world_writable(&pmeta) {
+                return Err(CustomHarnessesLoadError::ConfigDirInsecurePermissions);
+            }
+            Ok(true)
         }
-    };
-    let parsed: Vec<CustomAcpConfig> = if let Ok(list) = serde_json::from_str(&raw) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(CustomHarnessesLoadError::Io { kind: err.kind() }),
+    }
+}
+
+fn parse_custom_acp_json(raw: &str) -> Result<Vec<CustomAcpConfig>, CustomHarnessesLoadError> {
+    let parsed: Vec<CustomAcpConfig> = if let Ok(list) = serde_json::from_str(raw) {
         list
     } else {
         #[derive(Deserialize)]
         struct Wrapper {
             harnesses: Vec<CustomAcpConfig>,
         }
-        match serde_json::from_str::<Wrapper>(&raw) {
-            Ok(w) => w.harnesses,
-            Err(err) => {
-                eprintln!(
-                    "oap-harness: invalid custom harnesses JSON in {}: {err}",
-                    path.display()
-                );
-                return Vec::new();
-            }
-        }
+        serde_json::from_str::<Wrapper>(raw)
+            .map(|w| w.harnesses)
+            .map_err(|_| CustomHarnessesLoadError::InvalidJson)?
     };
-    parsed
+    Ok(parsed
         .into_iter()
         .filter(|entry| {
             if entry.is_valid() {
@@ -123,7 +199,109 @@ pub fn load_custom_acp_configs_from_path(path: &Path) -> Vec<CustomAcpConfig> {
                 false
             }
         })
-        .collect()
+        .collect())
+}
+
+/// Loads and validates custom ACP descriptors from `path` fail-closed.
+///
+/// Never creates, writes, or `chmod`s any directory or file. Absent directories or files return
+/// `Ok(vec![])`. Symlinked or group/world-writable directories and files, non-regular files,
+/// identity changes during read, oversized payloads, invalid UTF-8, and invalid JSON return
+/// typed value-free errors.
+pub fn load_custom_acp_configs_checked(
+    path: &Path,
+) -> Result<Vec<CustomAcpConfig>, CustomHarnessesLoadError> {
+    let parent = path.parent().map(|p| {
+        if p.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            p
+        }
+    });
+    if let Some(parent_dir) = parent
+        && !validate_config_parent(parent_dir)?
+    {
+        return Ok(Vec::new());
+    }
+
+    let lmeta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(CustomHarnessesLoadError::Io { kind: err.kind() }),
+    };
+    if lmeta.file_type().is_symlink() {
+        return Err(CustomHarnessesLoadError::FileSymlink);
+    }
+    if !lmeta.is_file() {
+        return Err(CustomHarnessesLoadError::NotRegularFile);
+    }
+    if is_group_or_world_writable(&lmeta) {
+        return Err(CustomHarnessesLoadError::FileInsecurePermissions);
+    }
+    if lmeta.len() > MAX_CUSTOM_HARNESSES_BYTES {
+        return Err(CustomHarnessesLoadError::FileTooLarge {
+            bytes: lmeta.len(),
+            max: MAX_CUSTOM_HARNESSES_BYTES,
+        });
+    }
+
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(CustomHarnessesLoadError::Io { kind: err.kind() }),
+    };
+    let fmeta = file
+        .metadata()
+        .map_err(|err| CustomHarnessesLoadError::Io { kind: err.kind() })?;
+    if !fmeta.is_file() {
+        return Err(CustomHarnessesLoadError::NotRegularFile);
+    }
+    if is_group_or_world_writable(&fmeta) {
+        return Err(CustomHarnessesLoadError::FileInsecurePermissions);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(CustomHarnessesLoadError::IdentityChanged);
+        }
+    }
+    if fmeta.len() > MAX_CUSTOM_HARNESSES_BYTES {
+        return Err(CustomHarnessesLoadError::FileTooLarge {
+            bytes: fmeta.len(),
+            max: MAX_CUSTOM_HARNESSES_BYTES,
+        });
+    }
+
+    let mut buf = Vec::new();
+    file.take(MAX_CUSTOM_HARNESSES_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| CustomHarnessesLoadError::Io { kind: err.kind() })?;
+    let read_len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+    if read_len > MAX_CUSTOM_HARNESSES_BYTES {
+        return Err(CustomHarnessesLoadError::FileTooLarge {
+            bytes: read_len,
+            max: MAX_CUSTOM_HARNESSES_BYTES,
+        });
+    }
+    let raw = String::from_utf8(buf).map_err(|_| CustomHarnessesLoadError::InvalidUtf8)?;
+    parse_custom_acp_json(&raw)
+}
+
+/// Loads valid custom ACP descriptors from `path` (missing files return an empty list).
+/// Accepts either a bare JSON array `[...]` or `{ "harnesses": [...] }`.
+/// Logs a value-free warning and returns an empty list on any fail-closed error.
+pub fn load_custom_acp_configs_from_path(path: &Path) -> Vec<CustomAcpConfig> {
+    match load_custom_acp_configs_checked(path) {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!(
+                "oap-harness: refusing custom harnesses file {}: {err}",
+                path.display()
+            );
+            Vec::new()
+        }
+    }
 }
 
 /// Lookup registry for Stage 1 harness adapters (`mock`, `claude`, `codex`, `pi`, `opencode`,
@@ -136,6 +314,7 @@ pub struct HarnessRegistry {
     adapters: HashMap<HarnessKind, Arc<dyn Harness>>,
     by_id: HashMap<String, Arc<dyn Harness>>,
     custom_configs: Vec<CustomAcpConfig>,
+    custom_config_error: Option<CustomHarnessesLoadError>,
     has_native: bool,
 }
 
@@ -149,10 +328,38 @@ impl HarnessRegistry {
     /// Builds the default registry with custom [`MockHarnessConfig`] and loads optional custom
     /// ACP descriptors from `$XDG_CONFIG_HOME/oap/harnesses.json`.
     pub fn with_mock_config(mock_config: MockHarnessConfig) -> Self {
-        let custom_configs = default_custom_harnesses_path()
-            .map(|p| load_custom_acp_configs_from_path(&p))
-            .unwrap_or_default();
-        Self::with_mock_and_custom(mock_config, custom_configs)
+        Self::with_mock_and_harnesses_path(mock_config, default_custom_harnesses_path().as_deref())
+    }
+
+    /// Builds a registry loading custom ACP descriptors from `path` fail-closed.
+    ///
+    /// On any load or permission error, no custom descriptors are registered and
+    /// [`Self::custom_config_error`] records the value-free diagnostic.
+    pub fn with_mock_and_harnesses_path(
+        mock_config: MockHarnessConfig,
+        path: Option<&Path>,
+    ) -> Self {
+        let (custom_configs, custom_config_error) = match path {
+            Some(p) => match load_custom_acp_configs_checked(p) {
+                Ok(list) => (list, None),
+                Err(err) => {
+                    eprintln!(
+                        "oap-harness: refusing custom harnesses file {}: {err}",
+                        p.display()
+                    );
+                    (Vec::new(), Some(err))
+                }
+            },
+            None => (Vec::new(), None),
+        };
+        let mut reg = Self::with_mock_and_custom(mock_config, custom_configs);
+        reg.custom_config_error = custom_config_error;
+        reg
+    }
+
+    /// Returns the fail-closed load error recorded when reading `harnesses.json`, if any.
+    pub const fn custom_config_error(&self) -> Option<&CustomHarnessesLoadError> {
+        self.custom_config_error.as_ref()
     }
 
     /// Builds a registry with explicit custom ACP configs (useful for deterministic tests).
@@ -204,6 +411,7 @@ impl HarnessRegistry {
             adapters,
             by_id,
             custom_configs: accepted_custom,
+            custom_config_error: None,
             has_native: false,
         }
     }
@@ -478,5 +686,40 @@ fn descriptor_from_probe(
         default_model,
         models,
         capabilities: probe.capabilities,
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_custom_harnesses_path_rejects_relative_xdg_and_home() {
+        let abs_xdg = resolve_custom_harnesses_path_with(|k| match k {
+            "XDG_CONFIG_HOME" => Some(OsString::from("/opt/cfg")),
+            "HOME" => Some(OsString::from("/home/u")),
+            _ => None,
+        });
+        assert_eq!(abs_xdg, Some(PathBuf::from("/opt/cfg/oap/harnesses.json")));
+
+        let rel_xdg = resolve_custom_harnesses_path_with(|k| match k {
+            "XDG_CONFIG_HOME" => Some(OsString::from("relative/cfg")),
+            "HOME" => Some(OsString::from("/home/u")),
+            _ => None,
+        });
+        assert_eq!(
+            rel_xdg,
+            Some(PathBuf::from("/home/u/.config/oap/harnesses.json"))
+        );
+
+        let blank_xdg = resolve_custom_harnesses_path_with(|k| match k {
+            "XDG_CONFIG_HOME" => Some(OsString::from("   ")),
+            "HOME" => Some(OsString::from("rel/home")),
+            _ => None,
+        });
+        assert_eq!(blank_xdg, None);
+
+        let absent = resolve_custom_harnesses_path_with(|_| None);
+        assert_eq!(absent, None);
     }
 }

@@ -1,5 +1,5 @@
 //! Single static `oap` CLI (`oap up`, `oap server`, `oap tui`, `oap export`, `oap find`,
-//! `oap restack`, `oap import`, `oap pair`, `oap doctor`, `oap inspect`, `oap db`).
+//! `oap restack`, `oap import`, `oap pair`, `oap paths`, `oap doctor`, `oap inspect`, `oap db`).
 
 mod export;
 
@@ -13,10 +13,11 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use oap_domain::{CommandId, DomainCommand, HarnessKind, ProjectId, WorkspaceId};
 use oap_server::state::{generate_prefixed_id, sha256_hex};
 use oap_server::{
-    ForeignSessionFormat, ImportSessionRequest, OapServer, RestackGroup, RestackOptions,
-    ScanOutcome, SecretBackstop, ServerConfig, build_scrubbed_snippet, check_sqlite_health,
-    find_repo_root, import_session_into_store, probe_installed_harnesses, restack_commits,
-    rotate_db_epoch, scan_untrusted_workspace_configs, validate_restack_plan,
+    ForeignSessionFormat, ImportSessionRequest, OapPaths, OapServer, RestackGroup, RestackOptions,
+    ScanOutcome, SecretBackstop, ServerConfig, build_scrubbed_snippet,
+    build_workspace_guidance_configs, check_sqlite_health, find_repo_root,
+    import_session_into_store, probe_installed_harnesses, restack_commits, rotate_db_epoch,
+    scan_untrusted_workspace_configs, validate_restack_plan,
 };
 use oap_store::{CommitRequest, EventSink, FindSessionQuery, SqliteEventStore};
 use serde::Serialize;
@@ -44,6 +45,8 @@ enum Commands {
     Export(ExportArgs),
     /// Post-quantum remote pairing status (scheduled for Stage 3).
     Pair(PairArgs),
+    /// Report every config, data, state, cache, guidance, and skill path used by `oap`.
+    Paths(PathsArgs),
     /// Check Rust binary, Git, installed agent CLIs, and SQLite WAL/FTS5 health (PQ pairing skipped until Stage 3).
     Doctor(DoctorArgs),
     /// Inspect discovered `AGENTS.md` guidance, `SKILL.md` index, and `.mcp.json` policy.
@@ -344,6 +347,13 @@ enum PairAction {
 }
 
 #[derive(Debug, Args)]
+struct PathsArgs {
+    /// Emit structured JSON output.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 struct DoctorArgs {
     /// Optional SQLite database path to probe (uses ephemeral in-memory check when omitted).
     #[arg(long)]
@@ -441,6 +451,7 @@ async fn main() -> ExitCode {
         Commands::Tui(args) => run_tui(args).await,
         Commands::Export(args) => run_export(&args),
         Commands::Pair(args) => run_pair(args),
+        Commands::Paths(args) => run_paths(&args),
         Commands::Doctor(args) => run_doctor(&args),
         Commands::Inspect(args) => run_inspect(&args),
         Commands::Find(args) => run_find(&args),
@@ -935,21 +946,85 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
 }
 
 fn default_db_path() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("oap").join("oap-v2.db"));
+    OapPaths::resolve().db_path
+}
+
+fn format_opt_path(path: Option<&Path>) -> String {
+    path.map_or_else(
+        || "(unresolved)".to_owned(),
+        |p| p.to_string_lossy().into_owned(),
+    )
+}
+
+fn format_path_list(paths: &[PathBuf]) -> String {
+    if paths.is_empty() {
+        "(none)".to_owned()
+    } else {
+        paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(", ")
     }
-    std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.trim().is_empty())
-        .map(|home| {
-            PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("oap")
-                .join("oap-v2.db")
-        })
+}
+
+fn run_paths(args: &PathsArgs) -> Result<(), String> {
+    let paths = OapPaths::resolve();
+    if args.json {
+        let json = serde_json::to_string_pretty(&paths)
+            .map_err(|err| format!("failed to encode paths json: {err}"))?;
+        println!("{json}");
+    } else {
+        println!(
+            "config_dir:            {}",
+            format_opt_path(paths.config_dir.as_deref())
+        );
+        println!(
+            "data_dir:              {}",
+            format_opt_path(paths.data_dir.as_deref())
+        );
+        println!(
+            "state_dir:             {}",
+            format_opt_path(paths.state_dir.as_deref())
+        );
+        println!(
+            "cache_dir:             {}",
+            format_opt_path(paths.cache_dir.as_deref())
+        );
+        println!(
+            "db_path:               {}",
+            format_opt_path(paths.db_path.as_deref())
+        );
+        println!(
+            "harnesses_config_path: {}",
+            format_opt_path(paths.harnesses_config_path.as_deref())
+        );
+        println!(
+            "device_policy_path:    {}",
+            format_opt_path(paths.device_policy_path.as_deref())
+        );
+        println!(
+            "system_config_dirs:    {}",
+            format_path_list(&paths.system_config_dirs)
+        );
+        println!(
+            "guidance_dirs.system:  {}",
+            format_path_list(&paths.guidance_dirs.system)
+        );
+        println!(
+            "guidance_dirs.user:    {}",
+            format_path_list(&paths.guidance_dirs.user)
+        );
+        println!(
+            "skill_dirs.system:     {}",
+            format_path_list(&paths.skill_dirs.system)
+        );
+        println!(
+            "skill_dirs.user:       {}",
+            format_path_list(&paths.skill_dirs.user)
+        );
+    }
+    Ok(())
 }
 
 /// Resolves static `web/dist` assets ONLY relative to the running `oap` executable — NEVER
@@ -1022,13 +1097,12 @@ fn run_inspect(args: &InspectArgs) -> Result<(), String> {
     };
     let canonical_target = target.canonicalize().unwrap_or(target);
     let repo_root = find_repo_root(&canonical_target);
-    let discovery_cfg =
-        oap_guidance::DiscoveryConfig::with_repo_root(&repo_root, &canonical_target);
+    let paths = OapPaths::resolve();
+    let (discovery_cfg, skill_cfg) =
+        build_workspace_guidance_configs(&paths, &repo_root, &canonical_target);
     let bundle = oap_guidance::GuidanceBundle::discover(&discovery_cfg)
         .map_err(|err| format!("failed to discover guidance: {err}"))?;
     let tracker = oap_guidance::GuidanceSessionTracker::new(bundle);
-    let skill_cfg =
-        oap_guidance::SkillDiscoveryConfig::for_workspace(&repo_root, &canonical_target);
     let skills = oap_guidance::SkillIndex::discover(&skill_cfg)
         .map_err(|err| format!("failed to discover skills: {err}"))?;
     let mcp_policy = oap_guidance::check_repo_mcp_json_policy(&repo_root);
@@ -1051,9 +1125,19 @@ fn run_inspect(args: &InspectArgs) -> Result<(), String> {
                 "  [{}:{}] {} ({} bytes, ~{} tok)",
                 entry.trigger.as_str(),
                 entry.tier,
-                entry.source,
+                strip_terminal_controls(&entry.source),
                 entry.bytes,
                 entry.projected_tokens
+            );
+        }
+        for skipped in &report.skipped {
+            let reason = serde_json::to_value(skipped.reason)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "unknown".to_owned());
+            println!(
+                "  [skipped:{reason}] {}",
+                strip_terminal_controls(&skipped.source)
             );
         }
     }

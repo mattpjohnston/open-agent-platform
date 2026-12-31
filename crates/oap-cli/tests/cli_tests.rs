@@ -783,3 +783,260 @@ fn opus_b1_cli_find_redacts_full_text_before_windowing_and_strips_controls() {
         "canary leaked into stdout"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn paths_json_and_human_match_xdg_ignore_relative_and_tolerate_readonly_config() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreDirMode(std::path::PathBuf);
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let help = Command::new(oap_bin())
+        .args(["paths", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--json"));
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let cfg = tmp.path().join("cfg");
+    let data = tmp.path().join("data");
+    let state = tmp.path().join("state");
+    let cache = tmp.path().join("cache");
+    let sys_etc = tmp.path().join("sys-etc");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cfg).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&sys_etc).unwrap();
+    fs::set_permissions(&cfg, fs::Permissions::from_mode(0o555)).unwrap();
+    let _cfg_guard = RestoreDirMode(cfg.clone());
+
+    let out = Command::new(oap_bin())
+        .args(["paths", "--json"])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("XDG_DATA_HOME", &data)
+        .env("XDG_STATE_HOME", &state)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("XDG_CONFIG_DIRS", &sys_etc)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "oap paths --json failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty(), "expected clean stderr");
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["config_dir"], cfg.join("oap").to_str().unwrap());
+    assert_eq!(json["data_dir"], data.join("oap").to_str().unwrap());
+    assert_eq!(json["state_dir"], state.join("oap").to_str().unwrap());
+    assert_eq!(json["cache_dir"], cache.join("oap").to_str().unwrap());
+    assert_eq!(
+        json["db_path"],
+        data.join("oap/oap-v2.db").to_str().unwrap()
+    );
+    assert_eq!(
+        json["harnesses_config_path"],
+        cfg.join("oap/harnesses.json").to_str().unwrap()
+    );
+    assert_eq!(
+        json["device_policy_path"],
+        cfg.join("oap/device-policy.jsonc").to_str().unwrap()
+    );
+    let sys_dirs: Vec<&str> = json["system_config_dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(sys_dirs.contains(&"/etc/oap"));
+    assert!(sys_dirs.contains(&sys_etc.join("oap").to_str().unwrap()));
+
+    // Strictly read-only: zero files or subdirectories created.
+    for dir in [&cfg, &data, &state, &cache] {
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+    }
+
+    // Relative XDG_CONFIG_HOME falls back to HOME/.config/oap.
+    let rel_out = Command::new(oap_bin())
+        .args(["paths", "--json"])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", "relative/cfg")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .output()
+        .unwrap();
+    assert!(rel_out.status.success());
+    let rel_json: Value = serde_json::from_slice(&rel_out.stdout).unwrap();
+    assert_eq!(
+        rel_json["config_dir"],
+        home.join(".config/oap").to_str().unwrap()
+    );
+
+    // Human output lists all key labels.
+    let human = Command::new(oap_bin())
+        .args(["paths"])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .output()
+        .unwrap();
+    assert!(human.status.success());
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    for label in [
+        "config_dir:",
+        "data_dir:",
+        "state_dir:",
+        "cache_dir:",
+        "db_path:",
+        "harnesses_config_path:",
+        "device_policy_path:",
+        "system_config_dirs:",
+        "guidance_dirs.system:",
+        "guidance_dirs.user:",
+        "skill_dirs.system:",
+        "skill_dirs.user:",
+    ] {
+        assert!(human_stdout.contains(label), "missing label {label}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn inspect_json_includes_readonly_user_and_system_dirs_and_rejects_insecure_configs() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    struct RestoreModes(Vec<(std::path::PathBuf, u32)>);
+    impl Drop for RestoreModes {
+        fn drop(&mut self) {
+            for (path, mode) in self.0.drain(..).rev() {
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
+            }
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mut restore = RestoreModes(Vec::new());
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let init = Command::new("git")
+        .current_dir(&repo)
+        .args(["init", "-b", "main"])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    fs::write(repo.join("AGENTS.md"), "REPO_RULE").unwrap();
+
+    // (a) Read-only 0o555/0o444 user + system AGENTS.md and skills.
+    let home = tmp.path().join("home");
+    let cfg_root = tmp.path().join("cfg");
+    let sys_root = tmp.path().join("sys");
+    let user_oap = cfg_root.join("oap");
+    let sys_oap = sys_root.join("oap");
+    fs::create_dir_all(user_oap.join("skills/cli-user-skill")).unwrap();
+    fs::create_dir_all(sys_oap.join("skills/cli-sys-skill")).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(user_oap.join("AGENTS.md"), "CLI_USER_RO").unwrap();
+    fs::write(sys_oap.join("AGENTS.md"), "CLI_SYS_RO").unwrap();
+    fs::write(
+        user_oap.join("skills/cli-user-skill/SKILL.md"),
+        "---\nname: cli-user-skill\ndescription: ro user skill\n---\nbody\n",
+    )
+    .unwrap();
+    fs::write(
+        sys_oap.join("skills/cli-sys-skill/SKILL.md"),
+        "---\nname: cli-sys-skill\ndescription: ro sys skill\n---\nbody\n",
+    )
+    .unwrap();
+    for f in [
+        user_oap.join("AGENTS.md"),
+        sys_oap.join("AGENTS.md"),
+        user_oap.join("skills/cli-user-skill/SKILL.md"),
+        sys_oap.join("skills/cli-sys-skill/SKILL.md"),
+    ] {
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    for d in [
+        user_oap.join("skills/cli-user-skill"),
+        user_oap.join("skills"),
+        user_oap.clone(),
+        sys_oap.join("skills/cli-sys-skill"),
+        sys_oap.join("skills"),
+        sys_oap.clone(),
+    ] {
+        restore.0.push((d.clone(), 0o700));
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    let ok_out = Command::new(oap_bin())
+        .args(["inspect", "--json", repo.to_str().unwrap()])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &cfg_root)
+        .env("XDG_CONFIG_DIRS", &sys_root)
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "oap inspect failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    let entries = ok_json["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e["tier"] == "system"));
+    assert!(entries.iter().any(|e| e["tier"] == "global"));
+    assert!(entries.iter().any(|e| {
+        e["trigger"] == "skill"
+            && e["source"]
+                .as_str()
+                .is_some_and(|s| s.contains("cli-user-skill"))
+    }));
+    assert!(entries.iter().any(|e| {
+        e["trigger"] == "skill"
+            && e["source"]
+                .as_str()
+                .is_some_and(|s| s.contains("cli-sys-skill"))
+    }));
+
+    // (b) Group-writable (0o775) user config dir and symlinked system config dir fail closed.
+    let bad_cfg = tmp.path().join("bad-cfg");
+    let bad_oap = bad_cfg.join("oap");
+    fs::create_dir_all(&bad_oap).unwrap();
+    fs::write(bad_oap.join("AGENTS.md"), "POISON").unwrap();
+    fs::set_permissions(&bad_oap, fs::Permissions::from_mode(0o775)).unwrap();
+
+    let bad_sys_root = tmp.path().join("bad-sys-root");
+    fs::create_dir_all(&bad_sys_root).unwrap();
+    symlink(&sys_oap, bad_sys_root.join("oap")).unwrap();
+
+    let bad_out = Command::new(oap_bin())
+        .args(["inspect", "--json", repo.to_str().unwrap()])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &bad_cfg)
+        .env("XDG_CONFIG_DIRS", &bad_sys_root)
+        .output()
+        .unwrap();
+    assert!(bad_out.status.success());
+    let bad_json: Value = serde_json::from_slice(&bad_out.stdout).unwrap();
+    let skipped = bad_json["skipped"].as_array().unwrap();
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s["reason"] == "insecure_permissions")
+    );
+    assert!(skipped.iter().any(|s| s["reason"] == "symlink_rejected"));
+    let bad_entries = bad_json["entries"].as_array().unwrap();
+    assert!(!bad_entries.iter().any(|e| {
+        e["source"]
+            .as_str()
+            .is_some_and(|s| s.contains("bad-cfg/oap/AGENTS.md"))
+    }));
+}

@@ -7,6 +7,7 @@
 //! `.mcp.json` files and never mutates the frozen base system prompt once
 //! discovered.
 
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use thiserror::Error;
@@ -53,6 +54,12 @@ pub enum GuidanceError {
     /// A path resolved through a symlink or traversal outside its containment root.
     #[error("path escapes containment root")]
     PathEscape,
+    /// A user or system config directory or file is a symlink.
+    #[error("config path must not be a symlink")]
+    SymlinkRejected,
+    /// A user or system config directory or file is group- or world-writable.
+    #[error("config path has group- or world-writable permissions")]
+    InsecurePermissions,
     /// A guidance or skill file exceeded [`MAX_GUIDANCE_FILE_BYTES`].
     #[error("guidance file size {bytes} exceeds maximum of {max} bytes")]
     FileTooLarge {
@@ -117,6 +124,204 @@ pub fn read_ignore_guidance_env() -> bool {
 /// Conservative projected token estimate from raw UTF-8 byte count (`ceil(bytes / 4)`).
 pub fn estimate_tokens(bytes: usize) -> usize {
     bytes.div_ceil(4)
+}
+
+#[cfg(unix)]
+pub(crate) fn is_group_or_world_writable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o022 != 0
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_group_or_world_writable(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Maps a [`GuidanceError`] to its typed [`SkipReason`] for inspection reports.
+pub(crate) fn skip_reason_from_error(err: &GuidanceError) -> SkipReason {
+    match err {
+        GuidanceError::PathEscape => SkipReason::SymlinkEscape,
+        GuidanceError::SymlinkRejected => SkipReason::SymlinkRejected,
+        GuidanceError::InsecurePermissions => SkipReason::InsecurePermissions,
+        GuidanceError::FileTooLarge { .. } => SkipReason::TooLarge,
+        GuidanceError::InvalidUtf8 => SkipReason::InvalidUtf8,
+        GuidanceError::InvalidFrontmatter { .. } => SkipReason::InvalidFrontmatter,
+        _ => SkipReason::IoError,
+    }
+}
+
+/// Validates a user or system config directory without modifying it.
+///
+/// Returns `Ok(None)` when absent, `Err(SymlinkRejected)` for symlinks (including dangling
+/// symlinks), `Err(InsecurePermissions)` when group- or world-writable on Unix, and
+/// `Ok(Some(canonical_path))` when valid.
+pub fn validate_config_dir(dir: &Path) -> Result<Option<PathBuf>, GuidanceError> {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(GuidanceError::Io { kind: err.kind() }),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(GuidanceError::SymlinkRejected);
+    }
+    if !meta.is_dir() {
+        return Err(GuidanceError::Io {
+            kind: std::io::ErrorKind::NotADirectory,
+        });
+    }
+    if is_group_or_world_writable(&meta) {
+        return Err(GuidanceError::InsecurePermissions);
+    }
+    Ok(Some(std::fs::canonicalize(dir)?))
+}
+
+/// Validates every path component of `sub_path` under `base_dir` against symlinks and
+/// group/world-writable modes (`mode & 0o022 != 0`).
+pub(crate) fn check_rules_subdir_strict(
+    base_dir: &Path,
+    sub_path: &str,
+) -> Result<Option<PathBuf>, GuidanceError> {
+    let mut current = base_dir.to_path_buf();
+    let mut last_canon = None;
+    for component in Path::new(sub_path).components() {
+        if let Component::Normal(seg) = component {
+            current.push(seg);
+            match validate_config_dir(&current)? {
+                Some(canon) => last_canon = Some(canon),
+                None => return Ok(None),
+            }
+        }
+    }
+    Ok(last_canon)
+}
+
+fn read_bounded_utf8(file: std::fs::File, max_bytes: u64) -> Result<String, GuidanceError> {
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    let read_len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+    if read_len > max_bytes {
+        return Err(GuidanceError::FileTooLarge {
+            bytes: read_len,
+            max: max_bytes,
+        });
+    }
+    String::from_utf8(buf).map_err(|_| GuidanceError::InvalidUtf8)
+}
+
+/// Reads a strict user or system config file rejecting symlinks, non-regular files,
+/// group/world-writable permissions (`mode & 0o022 != 0`), identity swaps, and oversized files.
+pub(crate) fn read_strict_config_file(
+    candidate: &Path,
+    max_bytes: u64,
+) -> Result<(PathBuf, String), GuidanceError> {
+    let lmeta = std::fs::symlink_metadata(candidate)?;
+    if lmeta.file_type().is_symlink() {
+        return Err(GuidanceError::SymlinkRejected);
+    }
+    if !lmeta.is_file() {
+        return Err(GuidanceError::Io {
+            kind: std::io::ErrorKind::InvalidInput,
+        });
+    }
+    if is_group_or_world_writable(&lmeta) {
+        return Err(GuidanceError::InsecurePermissions);
+    }
+    if lmeta.len() > max_bytes {
+        return Err(GuidanceError::FileTooLarge {
+            bytes: lmeta.len(),
+            max: max_bytes,
+        });
+    }
+    let file = std::fs::File::open(candidate)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(GuidanceError::Io {
+            kind: std::io::ErrorKind::InvalidInput,
+        });
+    }
+    if is_group_or_world_writable(&fmeta) {
+        return Err(GuidanceError::InsecurePermissions);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(GuidanceError::SymlinkRejected);
+        }
+    }
+    if fmeta.len() > max_bytes {
+        return Err(GuidanceError::FileTooLarge {
+            bytes: fmeta.len(),
+            max: max_bytes,
+        });
+    }
+    let content = read_bounded_utf8(file, max_bytes)?;
+    let canonical = std::fs::canonicalize(candidate)?;
+    Ok((canonical, content))
+}
+
+/// Reads a user-tier `SKILL.md` preserving individual dotfile symlinks while rejecting
+/// group/world-writable permissions (`mode & 0o022 != 0`) on the resolved skill directory and file.
+pub(crate) fn read_user_skill_file(
+    candidate: &Path,
+    max_bytes: u64,
+) -> Result<(PathBuf, String), GuidanceError> {
+    if let Some(parent) = candidate.parent()
+        && let Ok(pmeta) = std::fs::metadata(parent)
+        && pmeta.is_dir()
+        && is_group_or_world_writable(&pmeta)
+    {
+        return Err(GuidanceError::InsecurePermissions);
+    }
+    let canonical = std::fs::canonicalize(candidate)?;
+    if let Some(parent) = canonical.parent()
+        && let Ok(pmeta) = std::fs::metadata(parent)
+        && pmeta.is_dir()
+        && is_group_or_world_writable(&pmeta)
+    {
+        return Err(GuidanceError::InsecurePermissions);
+    }
+    let meta = std::fs::metadata(&canonical)?;
+    if !meta.is_file() {
+        return Err(GuidanceError::Io {
+            kind: std::io::ErrorKind::InvalidInput,
+        });
+    }
+    if is_group_or_world_writable(&meta) {
+        return Err(GuidanceError::InsecurePermissions);
+    }
+    if meta.len() > max_bytes {
+        return Err(GuidanceError::FileTooLarge {
+            bytes: meta.len(),
+            max: max_bytes,
+        });
+    }
+    let file = std::fs::File::open(&canonical)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(GuidanceError::Io {
+            kind: std::io::ErrorKind::InvalidInput,
+        });
+    }
+    if is_group_or_world_writable(&fmeta) {
+        return Err(GuidanceError::InsecurePermissions);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
+            return Err(GuidanceError::SymlinkRejected);
+        }
+    }
+    if fmeta.len() > max_bytes {
+        return Err(GuidanceError::FileTooLarge {
+            bytes: fmeta.len(),
+            max: max_bytes,
+        });
+    }
+    let content = read_bounded_utf8(file, max_bytes)?;
+    Ok((canonical, content))
 }
 
 /// Canonicalizes `candidate` and verifies it resides within `canonical_root`.

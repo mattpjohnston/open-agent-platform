@@ -41,6 +41,10 @@ pub enum SkipReason {
     Isolated,
     /// Rejected because canonical path escaped its containment root.
     SymlinkEscape,
+    /// Rejected because a user or system config directory or file is a symlink.
+    SymlinkRejected,
+    /// Rejected because a user or system config directory or file is group- or world-writable (`mode & 0o022 != 0`).
+    InsecurePermissions,
     /// Rejected because file exceeded configured size ceiling.
     TooLarge,
     /// Deduplicated because the same canonical file was already emitted.

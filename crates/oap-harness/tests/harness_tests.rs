@@ -5816,3 +5816,147 @@ done
         } if turn_id == &tf1
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn harnesses_json_tolerates_readonly_and_fails_closed_on_symlinks_modes_and_size() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use oap_domain::HarnessKind;
+    use oap_harness::{
+        CustomHarnessesLoadError, HarnessRegistry, MAX_CUSTOM_HARNESSES_BYTES, MockHarnessConfig,
+        load_custom_acp_configs_checked,
+    };
+
+    struct RestoreDirMode(std::path::PathBuf);
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let valid_json =
+        r#"[{"id":"custom-ro","display_name":"Custom RO","binary":"sh","args":[],"models":[]}]"#;
+
+    // 1. Absent config dir and absent harnesses.json return Ok(empty).
+    let tmp = tempfile::TempDir::new().unwrap();
+    let missing_dir_file = tmp.path().join("missing-dir").join("harnesses.json");
+    assert_eq!(
+        load_custom_acp_configs_checked(&missing_dir_file).unwrap(),
+        Vec::new()
+    );
+    let existing_dir = tmp.path().join("empty-oap");
+    std::fs::create_dir(&existing_dir).unwrap();
+    std::fs::set_permissions(&existing_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        load_custom_acp_configs_checked(&existing_dir.join("harnesses.json")).unwrap(),
+        Vec::new()
+    );
+
+    // 2. Read-only 0o555 dir + 0o444 file loads cleanly without modifying permissions.
+    let ro_dir = tmp.path().join("ro-oap");
+    std::fs::create_dir(&ro_dir).unwrap();
+    let ro_file = ro_dir.join("harnesses.json");
+    std::fs::write(&ro_file, valid_json).unwrap();
+    std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let _ro_guard = RestoreDirMode(ro_dir.clone());
+    let loaded = load_custom_acp_configs_checked(&ro_file).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].id, "custom-ro");
+    assert_eq!(
+        std::fs::metadata(&ro_dir).unwrap().permissions().mode() & 0o777,
+        0o555
+    );
+    assert_eq!(
+        std::fs::metadata(&ro_file).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+
+    // 3. Group-writable (0o775) and world-writable (0o777) config dirs fail closed.
+    for mode in [0o775, 0o777] {
+        let dir = tmp.path().join(format!("bad-dir-{mode:o}"));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("harnesses.json");
+        std::fs::write(&file, valid_json).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            load_custom_acp_configs_checked(&file),
+            Err(CustomHarnessesLoadError::ConfigDirInsecurePermissions)
+        );
+        let reg = HarnessRegistry::with_mock_and_harnesses_path(
+            MockHarnessConfig::default(),
+            Some(&file),
+        );
+        assert_eq!(
+            reg.custom_config_error(),
+            Some(&CustomHarnessesLoadError::ConfigDirInsecurePermissions)
+        );
+        assert!(reg.resolve(HarnessKind::Acp, Some("custom-ro")).is_err());
+    }
+
+    // 4. Group-writable (0o664) and world-writable (0o666) harnesses.json fail closed.
+    for mode in [0o664, 0o666] {
+        let dir = tmp.path().join(format!("bad-file-{mode:o}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.join("harnesses.json");
+        std::fs::write(&file, valid_json).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            load_custom_acp_configs_checked(&file),
+            Err(CustomHarnessesLoadError::FileInsecurePermissions)
+        );
+    }
+
+    // 5. Symlinked config directory fails closed even when target file is 0o600.
+    let target_dir = tmp.path().join("target-dir");
+    std::fs::create_dir(&target_dir).unwrap();
+    std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let target_file = target_dir.join("harnesses.json");
+    std::fs::write(&target_file, valid_json).unwrap();
+    std::fs::set_permissions(&target_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link_dir = tmp.path().join("link-dir");
+    symlink(&target_dir, &link_dir).unwrap();
+    assert_eq!(
+        load_custom_acp_configs_checked(&link_dir.join("harnesses.json")),
+        Err(CustomHarnessesLoadError::ConfigDirSymlink)
+    );
+
+    // 6. Symlinked harnesses.json fails closed.
+    let safe_dir = tmp.path().join("safe-dir");
+    std::fs::create_dir(&safe_dir).unwrap();
+    std::fs::set_permissions(&safe_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let link_file = safe_dir.join("harnesses.json");
+    symlink(&target_file, &link_file).unwrap();
+    assert_eq!(
+        load_custom_acp_configs_checked(&link_file),
+        Err(CustomHarnessesLoadError::FileSymlink)
+    );
+
+    // 7. Directory at harnesses.json fails closed.
+    let dir_as_file_parent = tmp.path().join("dir-as-file-parent");
+    std::fs::create_dir_all(dir_as_file_parent.join("harnesses.json")).unwrap();
+    std::fs::set_permissions(&dir_as_file_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        load_custom_acp_configs_checked(&dir_as_file_parent.join("harnesses.json")),
+        Err(CustomHarnessesLoadError::NotRegularFile)
+    );
+
+    // 8. Oversized harnesses.json (> 1 MiB) fails closed.
+    let big_dir = tmp.path().join("big-dir");
+    std::fs::create_dir(&big_dir).unwrap();
+    std::fs::set_permissions(&big_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let big_file = big_dir.join("harnesses.json");
+    let oversized_len = usize::try_from(MAX_CUSTOM_HARNESSES_BYTES).unwrap() + 1;
+    std::fs::write(&big_file, vec![b' '; oversized_len]).unwrap();
+    std::fs::set_permissions(&big_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        load_custom_acp_configs_checked(&big_file),
+        Err(CustomHarnessesLoadError::FileTooLarge {
+            bytes: MAX_CUSTOM_HARNESSES_BYTES + 1,
+            max: MAX_CUSTOM_HARNESSES_BYTES,
+        })
+    );
+}

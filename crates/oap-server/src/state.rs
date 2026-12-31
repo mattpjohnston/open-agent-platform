@@ -162,9 +162,16 @@ impl AppState {
         };
         let event_log_id = store.event_log_id().clone();
 
-        let harnesses = Arc::new(config.harness_registry.clone().unwrap_or_else(|| {
-            HarnessRegistry::with_mock_config(config.mock_harness_config.clone())
-        }));
+        let harnesses =
+            Arc::new(config.harness_registry.clone().unwrap_or_else(
+                || match config.paths.as_ref() {
+                    Some(paths) => HarnessRegistry::with_mock_and_harnesses_path(
+                        config.mock_harness_config.clone(),
+                        paths.harnesses_config_path.as_deref(),
+                    ),
+                    None => HarnessRegistry::with_mock_config(config.mock_harness_config.clone()),
+                },
+            ));
         let hub = Arc::new(BroadcastHub::new(config.per_client_queue_capacity));
         let (ws_shutdown_tx, _) = watch::channel(false);
         let session_cookie_key = generate_session_cookie_key()

@@ -48,7 +48,8 @@ pub use pi::{
     resolve_exact_pi_workspace_session_path_with_home,
 };
 pub use registry::{
-    CustomAcpConfig, HarnessRegistry, default_custom_harnesses_path,
+    CustomAcpConfig, CustomHarnessesLoadError, HarnessRegistry, MAX_CUSTOM_HARNESSES_BYTES,
+    default_custom_harnesses_path, load_custom_acp_configs_checked,
     load_custom_acp_configs_from_path,
 };
 pub use traits::{

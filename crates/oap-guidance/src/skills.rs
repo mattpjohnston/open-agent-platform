@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::frontmatter::parse_frontmatter;
 use crate::inspect::{RepoMcpPolicyStatus, SkipReason, SkippedGuidanceEntry};
 use crate::{
-    GuidanceError, MAX_GUIDANCE_FILE_BYTES, display_path, estimate_tokens, path_to_slash_string,
-    read_contained_file, read_ignore_guidance_env,
+    GuidanceError, MAX_GUIDANCE_FILE_BYTES, display_path, estimate_tokens,
+    is_group_or_world_writable, path_to_slash_string, read_contained_file,
+    read_ignore_guidance_env, read_strict_config_file, read_user_skill_file,
+    skip_reason_from_error, validate_config_dir,
 };
 
 const MAX_SKILL_NAME_LEN: usize = 64;
@@ -81,6 +83,9 @@ pub struct SkillDiscoveryConfig {
     pub builtins: Vec<BuiltinSkill>,
     /// Explicit root directories mapped to specific tiers (supports multi-root per tier).
     pub tier_dirs: BTreeMap<SkillTier, Vec<PathBuf>>,
+    /// Config root directories whose `skills/` subdirectory is validated after validating the
+    /// parent config root itself (for example `/etc/oap` -> `/etc/oap/skills`).
+    pub config_root_skills: BTreeMap<SkillTier, Vec<PathBuf>>,
     /// Eval isolation flag corresponding to `OAP_IGNORE_GUIDANCE_FILES`.
     pub ignore_guidance_files: bool,
     /// Optional repo root used to format relative display paths.
@@ -94,6 +99,7 @@ impl Default for SkillDiscoveryConfig {
         Self {
             builtins: Vec::new(),
             tier_dirs: BTreeMap::new(),
+            config_root_skills: BTreeMap::new(),
             ignore_guidance_files: read_ignore_guidance_env(),
             repo_root: None,
             max_file_bytes: MAX_GUIDANCE_FILE_BYTES,
@@ -124,6 +130,15 @@ impl SkillDiscoveryConfig {
     /// Registers an additional root directory for `tier`.
     pub fn add_tier_dir(&mut self, tier: SkillTier, dir: impl Into<PathBuf>) {
         self.tier_dirs.entry(tier).or_default().push(dir.into());
+    }
+
+    /// Registers a config root whose `skills/` subdirectory is scanned under `tier` only after
+    /// validating the parent config root itself against symlinks and group/world-writable modes.
+    pub fn add_config_root_skills(&mut self, tier: SkillTier, config_root: impl Into<PathBuf>) {
+        self.config_root_skills
+            .entry(tier)
+            .or_default()
+            .push(config_root.into());
     }
 
     /// Registers an in-memory built-in skill.
@@ -192,11 +207,19 @@ pub struct ExpandedDraft {
 }
 
 #[derive(Debug, Clone)]
+enum SkillAccessPolicy {
+    /// Confined within a repository or local root (`Repo` / `Local`).
+    Contained(PathBuf),
+    /// Host/system config skills rejecting symlinks and `mode & 0o022 != 0` (`Builtin`).
+    StrictConfig,
+    /// User skills preserving individual dotfile symlinks while enforcing `mode & 0o022 == 0`.
+    UserConfig,
+}
+
+#[derive(Debug, Clone)]
 enum SkillBacking {
     File {
-        /// `Some(canonical_root)` for Repo/Local tiers; `None` for User-owned skill dirs
-        /// where symlinks into dotfile/shared repos are expected.
-        canonical_root: Option<PathBuf>,
+        policy: SkillAccessPolicy,
         candidate_path: PathBuf,
         max_bytes: u64,
     },
@@ -258,6 +281,14 @@ impl SkillIndex {
                         });
                     }
                 }
+                if let Some(roots) = config.config_root_skills.get(&tier) {
+                    for root in roots {
+                        index.skipped.push(SkippedGuidanceEntry {
+                            source: path_to_slash_string(&root.join("skills")),
+                            reason: SkipReason::Isolated,
+                        });
+                    }
+                }
                 continue;
             }
 
@@ -289,40 +320,25 @@ impl SkillIndex {
                 }
             }
 
-            let Some(dirs) = config.tier_dirs.get(&tier) else {
-                continue;
-            };
-            for dir in dirs {
-                if !dir.exists() {
-                    continue;
-                }
-                let Ok(canonical_dir) = std::fs::canonicalize(dir) else {
-                    continue;
-                };
-                let containment_root = match resolve_skill_containment(
+            if let Some(roots) = config.config_root_skills.get(&tier) {
+                index.discover_config_root_skills(
+                    roots,
                     tier,
-                    dir,
-                    &canonical_dir,
-                    config.repo_root.as_deref(),
-                    canonical_repo_root.as_deref(),
-                ) {
-                    SkillContainment::Confined(root) => Some(root),
-                    SkillContainment::Unconfined => None,
-                    SkillContainment::Escaped => {
-                        index.skipped.push(SkippedGuidanceEntry {
-                            source: display_path(canonical_repo_root.as_deref(), dir),
-                            reason: SkipReason::SymlinkEscape,
-                        });
-                        continue;
-                    }
-                };
-                index.scan_tier_dir(
-                    &canonical_dir,
-                    tier,
-                    containment_root,
                     canonical_repo_root.as_deref(),
                     config.max_file_bytes,
                 );
+            }
+
+            if let Some(dirs) = config.tier_dirs.get(&tier) {
+                for dir in dirs {
+                    index.discover_tier_dir(
+                        dir,
+                        tier,
+                        config.repo_root.as_deref(),
+                        canonical_repo_root.as_deref(),
+                        config.max_file_bytes,
+                    );
+                }
             }
         }
 
@@ -393,12 +409,11 @@ impl SkillIndex {
         let body = match &rec.backing {
             SkillBacking::Builtin { body } => body.clone(),
             SkillBacking::File {
-                canonical_root,
+                policy,
                 candidate_path,
                 max_bytes,
             } => {
-                let (_, raw) =
-                    read_skill_file(canonical_root.as_deref(), candidate_path, *max_bytes)?;
+                let (_, raw) = read_skill_file(policy, candidate_path, *max_bytes)?;
                 let (_, body_raw) = parse_frontmatter(&raw)?;
                 body_raw.trim().to_string()
             }
@@ -470,11 +485,165 @@ impl SkillIndex {
         }
     }
 
+    fn discover_config_root_skills(
+        &mut self,
+        roots: &[PathBuf],
+        tier: SkillTier,
+        canonical_repo_root: Option<&Path>,
+        max_file_bytes: u64,
+    ) {
+        for config_root in roots {
+            let skills_dir = config_root.join("skills");
+            match validate_config_dir(config_root) {
+                Ok(Some(_)) => {}
+                Ok(None) => continue,
+                Err(err) => {
+                    self.skipped.push(SkippedGuidanceEntry {
+                        source: path_to_slash_string(&skills_dir),
+                        reason: skip_reason_from_error(&err),
+                    });
+                    continue;
+                }
+            }
+            let canonical_dir = match validate_config_dir(&skills_dir) {
+                Ok(Some(canon)) => canon,
+                Ok(None) => continue,
+                Err(err) => {
+                    self.skipped.push(SkippedGuidanceEntry {
+                        source: path_to_slash_string(&skills_dir),
+                        reason: skip_reason_from_error(&err),
+                    });
+                    continue;
+                }
+            };
+            let policy = match tier {
+                SkillTier::Builtin => SkillAccessPolicy::StrictConfig,
+                SkillTier::User => SkillAccessPolicy::UserConfig,
+                SkillTier::Repo | SkillTier::Local => {
+                    SkillAccessPolicy::Contained(canonical_dir.clone())
+                }
+            };
+            self.scan_tier_dir(
+                &canonical_dir,
+                tier,
+                &policy,
+                canonical_repo_root,
+                max_file_bytes,
+            );
+        }
+    }
+
+    fn discover_tier_dir(
+        &mut self,
+        dir: &Path,
+        tier: SkillTier,
+        repo_root: Option<&Path>,
+        canonical_repo_root: Option<&Path>,
+        max_file_bytes: u64,
+    ) {
+        if matches!(tier, SkillTier::User | SkillTier::Builtin) {
+            let canonical_dir = match validate_config_dir(dir) {
+                Ok(Some(canon)) => canon,
+                Ok(None) => return,
+                Err(err) => {
+                    self.skipped.push(SkippedGuidanceEntry {
+                        source: path_to_slash_string(dir),
+                        reason: skip_reason_from_error(&err),
+                    });
+                    return;
+                }
+            };
+            let policy = if tier == SkillTier::Builtin {
+                SkillAccessPolicy::StrictConfig
+            } else {
+                SkillAccessPolicy::UserConfig
+            };
+            self.scan_tier_dir(
+                &canonical_dir,
+                tier,
+                &policy,
+                canonical_repo_root,
+                max_file_bytes,
+            );
+            return;
+        }
+
+        if !dir.exists() {
+            return;
+        }
+        let Ok(canonical_dir) = std::fs::canonicalize(dir) else {
+            return;
+        };
+        let containment_root = match resolve_skill_containment(
+            tier,
+            dir,
+            &canonical_dir,
+            repo_root,
+            canonical_repo_root,
+        ) {
+            SkillContainment::Confined(root) => root,
+            SkillContainment::Unconfined => return,
+            SkillContainment::Escaped => {
+                self.skipped.push(SkippedGuidanceEntry {
+                    source: display_path(canonical_repo_root, dir),
+                    reason: SkipReason::SymlinkEscape,
+                });
+                return;
+            }
+        };
+        let policy = SkillAccessPolicy::Contained(containment_root.to_path_buf());
+        self.scan_tier_dir(
+            &canonical_dir,
+            tier,
+            &policy,
+            canonical_repo_root,
+            max_file_bytes,
+        );
+    }
+
+    fn check_skill_child_dir(
+        &mut self,
+        child: &Path,
+        policy: &SkillAccessPolicy,
+        canonical_repo_root: Option<&Path>,
+    ) -> bool {
+        match policy {
+            SkillAccessPolicy::StrictConfig => match validate_config_dir(child) {
+                Ok(Some(_)) => true,
+                Ok(None)
+                | Err(GuidanceError::Io {
+                    kind: std::io::ErrorKind::NotADirectory,
+                }) => false,
+                Err(err) => {
+                    self.skipped.push(SkippedGuidanceEntry {
+                        source: display_path(canonical_repo_root, child),
+                        reason: skip_reason_from_error(&err),
+                    });
+                    false
+                }
+            },
+            SkillAccessPolicy::UserConfig => {
+                if let Ok(meta) = std::fs::metadata(child)
+                    && meta.is_dir()
+                    && is_group_or_world_writable(&meta)
+                {
+                    self.skipped.push(SkippedGuidanceEntry {
+                        source: display_path(canonical_repo_root, child),
+                        reason: SkipReason::InsecurePermissions,
+                    });
+                    return false;
+                }
+                true
+            }
+            SkillAccessPolicy::Contained(_) => true,
+        }
+    }
+
     fn scan_tier_dir(
         &mut self,
         canonical_tier_dir: &Path,
         tier: SkillTier,
-        containment_root: Option<&Path>,
+        policy: &SkillAccessPolicy,
         canonical_repo_root: Option<&Path>,
         max_file_bytes: u64,
     ) {
@@ -492,28 +661,25 @@ impl SkillIndex {
         child_dirs.sort();
 
         for child in child_dirs {
+            if !self.check_skill_child_dir(&child, policy, canonical_repo_root) {
+                continue;
+            }
             let skill_file = child.join("SKILL.md");
             if skill_file.symlink_metadata().is_err() {
                 continue;
             }
             let display = display_path(canonical_repo_root, &skill_file);
-            let (_canonical_path, raw) =
-                match read_skill_file(containment_root, &skill_file, max_file_bytes) {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        let reason = match err {
-                            GuidanceError::PathEscape => SkipReason::SymlinkEscape,
-                            GuidanceError::FileTooLarge { .. } => SkipReason::TooLarge,
-                            GuidanceError::InvalidUtf8 => SkipReason::InvalidUtf8,
-                            _ => SkipReason::IoError,
-                        };
-                        self.skipped.push(SkippedGuidanceEntry {
-                            source: display,
-                            reason,
-                        });
-                        continue;
-                    }
-                };
+            let (_canonical_path, raw) = match read_skill_file(policy, &skill_file, max_file_bytes)
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.skipped.push(SkippedGuidanceEntry {
+                        source: display,
+                        reason: skip_reason_from_error(&err),
+                    });
+                    continue;
+                }
+            };
             let Ok((fm, body_raw)) = parse_frontmatter(&raw) else {
                 self.skipped.push(SkippedGuidanceEntry {
                     source: display,
@@ -566,7 +732,7 @@ impl SkillIndex {
             self.insert_record(SkillRecord {
                 summary,
                 backing: SkillBacking::File {
-                    canonical_root: containment_root.map(Path::to_path_buf),
+                    policy: policy.clone(),
                     candidate_path: skill_file,
                     max_bytes: max_file_bytes,
                 },
@@ -614,27 +780,24 @@ fn resolve_skill_containment<'a>(
 }
 
 fn read_skill_file(
-    containment_root: Option<&Path>,
+    policy: &SkillAccessPolicy,
     candidate: &Path,
     max_bytes: u64,
 ) -> Result<(PathBuf, String), GuidanceError> {
-    if let Some(root) = containment_root {
-        return read_contained_file(root, candidate, max_bytes);
+    match policy {
+        SkillAccessPolicy::Contained(root) => read_contained_file(root, candidate, max_bytes),
+        SkillAccessPolicy::StrictConfig => {
+            if let Some(parent) = candidate.parent()
+                && validate_config_dir(parent)?.is_none()
+            {
+                return Err(GuidanceError::Io {
+                    kind: std::io::ErrorKind::NotFound,
+                });
+            }
+            read_strict_config_file(candidate, max_bytes)
+        }
+        SkillAccessPolicy::UserConfig => read_user_skill_file(candidate, max_bytes),
     }
-    let canonical = std::fs::canonicalize(candidate)?;
-    let meta = std::fs::metadata(&canonical)?;
-    if !meta.is_file() {
-        return Err(GuidanceError::PathEscape);
-    }
-    if meta.len() > max_bytes {
-        return Err(GuidanceError::FileTooLarge {
-            bytes: meta.len(),
-            max: max_bytes,
-        });
-    }
-    let bytes = std::fs::read(&canonical)?;
-    let content = String::from_utf8(bytes).map_err(|_| GuidanceError::InvalidUtf8)?;
-    Ok((canonical, content))
 }
 
 /// Extracts candidate `:skill-name` inline mentions outside fenced code blocks

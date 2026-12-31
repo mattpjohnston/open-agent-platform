@@ -4,6 +4,7 @@ pub mod config;
 pub mod export;
 pub mod http_routes;
 pub mod hub;
+pub mod paths;
 pub mod rpc;
 pub mod security;
 pub mod state;
@@ -25,9 +26,10 @@ pub use export::{ExportThreadError, export_thread_scrubbed};
 pub use http_routes::{HAS_EMBEDDED_WEB_DIST, build_router};
 pub use hub::{BroadcastHub, DEFAULT_PER_CLIENT_QUEUE_CAPACITY};
 pub use oap_harness::{
-    ForeignSessionFormat, HarnessProbe, HarnessRegistry, ImportedThread,
+    CustomHarnessesLoadError, ForeignSessionFormat, HarnessProbe, HarnessRegistry, ImportedThread,
     WorkspaceConfigFingerprint, detect_foreign_session_format, import_foreign_session,
-    scan_untrusted_workspace_configs, scan_workspace_config_fingerprint,
+    load_custom_acp_configs_checked, scan_untrusted_workspace_configs,
+    scan_workspace_config_fingerprint,
 };
 pub use oap_protocol::ThreadExportFormat;
 pub use oap_store::StartupReconciliation;
@@ -36,6 +38,7 @@ pub use oap_worktree::{
     RestackResult, ValidatedRestackPlan, WorktreeError, apply_prepared_restack,
     list_restack_commits, prepare_restack_plan, restack_commits, validate_restack_plan,
 };
+pub use paths::{OapPaths, ScopedPathDirs, build_workspace_guidance_configs};
 pub use rpc::{
     ImportSessionOutcome, ImportSessionRequest, MAX_SESSION_IMPORT_BYTES, build_scrubbed_snippet,
     find_repo_root, import_session_into_store,

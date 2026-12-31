@@ -49,8 +49,18 @@ impl Drop for TempDir {
 fn write_file(path: &Path, content: &str) -> TestResult {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o755));
+        }
     }
     fs::write(path, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
+    }
     Ok(())
 }
 
@@ -544,6 +554,14 @@ fn skills_contain_repo_and_local_symlinks_while_allowing_in_repo_and_user_links(
     fs::create_dir_all(outside.join("secret"))?;
     fs::create_dir_all(outside.join("user-skill"))?;
     fs::create_dir_all(&user_skills)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            outside.join("user-skill"),
+            fs::Permissions::from_mode(0o755),
+        )?;
+        fs::set_permissions(&user_skills, fs::Permissions::from_mode(0o755))?;
+    }
 
     write_file(
         &outside.join("secret/SKILL.md"),
@@ -620,5 +638,302 @@ fn frontmatter_accepts_nested_metadata_maps_and_wrapped_plain_descriptions() -> 
             .description
             .contains("Use when auditing accessibility or UX.")
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+struct RestoreModes(Vec<(PathBuf, u32)>);
+
+#[cfg(unix)]
+impl Drop for RestoreModes {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        for (path, mode) in self.0.drain(..).rev() {
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn config_dirs_tolerate_readonly_guidance_and_skills() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("config-perms-ro")?;
+    let mut restore = RestoreModes(Vec::new());
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo)?;
+    fs::set_permissions(&repo, fs::Permissions::from_mode(0o755))?;
+
+    let sys_ro = tmp.path().join("sys-ro");
+    let global_ro = tmp.path().join("global-ro");
+    let user_skills_ro = global_ro.join("skills");
+    let sys_skill_file = sys_ro.join("skills/sys-ok/SKILL.md");
+    let user_skill_file = user_skills_ro.join("user-ok/SKILL.md");
+    write_file(&sys_ro.join("AGENTS.md"), "SYS_RO_RULE")?;
+    write_file(&global_ro.join("AGENTS.md"), "GLOBAL_RO_RULE")?;
+    write_file(
+        &sys_skill_file,
+        "---\nname: sys-ok\ndescription: readonly system skill\n---\nsys body\n",
+    )?;
+    write_file(
+        &user_skill_file,
+        "---\nname: user-ok\ndescription: readonly user skill\n---\nuser body\n",
+    )?;
+    for f in [
+        sys_ro.join("AGENTS.md"),
+        global_ro.join("AGENTS.md"),
+        sys_skill_file,
+        user_skill_file,
+    ] {
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o444))?;
+    }
+    for d in [
+        sys_ro.join("skills/sys-ok"),
+        sys_ro.join("skills"),
+        sys_ro.clone(),
+        user_skills_ro.join("user-ok"),
+        user_skills_ro,
+        global_ro.clone(),
+    ] {
+        restore.0.push((d.clone(), 0o700));
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o555))?;
+    }
+
+    let g_cfg = DiscoveryConfig::with_repo_root(&repo, &repo)
+        .with_system_dir(&sys_ro)
+        .with_global_dir(&global_ro)
+        .with_ignore_guidance_files(false);
+    let bundle = GuidanceBundle::discover(&g_cfg)?;
+    assert!(bundle.base_system_prompt().contains("SYS_RO_RULE"));
+    assert!(bundle.base_system_prompt().contains("GLOBAL_RO_RULE"));
+    assert_eq!(
+        fs::metadata(&global_ro)?.permissions().mode() & 0o777,
+        0o555
+    );
+    assert_eq!(
+        fs::metadata(global_ro.join("AGENTS.md"))?
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444
+    );
+
+    let mut s_cfg =
+        SkillDiscoveryConfig::for_workspace(&repo, &repo).with_ignore_guidance_files(false);
+    s_cfg.add_config_root_skills(SkillTier::Builtin, &sys_ro);
+    s_cfg.add_config_root_skills(SkillTier::User, &global_ro);
+    let mut skills = SkillIndex::discover(&s_cfg)?;
+    assert_eq!(skills.load_skill("sys-ok")?.body, "sys body");
+    assert_eq!(skills.load_skill("user-ok")?.body, "user body");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn config_dirs_reject_symlinks_and_writable_modes() -> TestResult {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = TempDir::new("config-perms-bad")?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo)?;
+    fs::set_permissions(&repo, fs::Permissions::from_mode(0o755))?;
+
+    let bad_writable_dir = tmp.path().join("bad-writable-dir");
+    write_file(&bad_writable_dir.join("AGENTS.md"), "BAD_WRITABLE_DIR")?;
+    fs::set_permissions(&bad_writable_dir, fs::Permissions::from_mode(0o775))?;
+
+    let bad_file_dir = tmp.path().join("bad-file-dir");
+    write_file(&bad_file_dir.join("AGENTS.md"), "BAD_WRITABLE_FILE")?;
+    fs::set_permissions(
+        bad_file_dir.join("AGENTS.md"),
+        fs::Permissions::from_mode(0o664),
+    )?;
+    fs::set_permissions(&bad_file_dir, fs::Permissions::from_mode(0o755))?;
+
+    let outside_rules = tmp.path().join("outside-rules");
+    write_file(&outside_rules.join("rules/evil.md"), "EVIL_RULE")?;
+    symlink(&outside_rules, bad_file_dir.join(".claude"))?;
+
+    let bad_link_file_dir = tmp.path().join("bad-link-file-dir");
+    fs::create_dir(&bad_link_file_dir)?;
+    fs::set_permissions(&bad_link_file_dir, fs::Permissions::from_mode(0o755))?;
+    let real_secret = tmp.path().join("real-secret.md");
+    write_file(&real_secret, "LINKED_SECRET")?;
+    symlink(&real_secret, bad_link_file_dir.join("AGENTS.md"))?;
+
+    let dangling_dir = tmp.path().join("dangling-config-dir");
+    symlink(tmp.path().join("does-not-exist"), &dangling_dir)?;
+
+    let discovery_cfg = DiscoveryConfig::with_repo_root(&repo, &repo)
+        .with_system_dir(&bad_writable_dir)
+        .with_global_dir(&bad_file_dir)
+        .with_global_dir(&bad_link_file_dir)
+        .with_global_dir(&dangling_dir)
+        .with_ignore_guidance_files(false);
+    let bad_bundle = GuidanceBundle::discover(&discovery_cfg)?;
+    let prompt = bad_bundle.base_system_prompt();
+    assert!(!prompt.contains("BAD_WRITABLE_DIR"));
+    assert!(!prompt.contains("BAD_WRITABLE_FILE"));
+    assert!(!prompt.contains("EVIL_RULE"));
+    assert!(!prompt.contains("LINKED_SECRET"));
+    for (suffix, reason) in [
+        ("bad-writable-dir", SkipReason::InsecurePermissions),
+        ("bad-file-dir/AGENTS.md", SkipReason::InsecurePermissions),
+        ("bad-file-dir/.claude/rules", SkipReason::SymlinkRejected),
+        ("bad-link-file-dir/AGENTS.md", SkipReason::SymlinkRejected),
+        ("dangling-config-dir", SkipReason::SymlinkRejected),
+    ] {
+        assert!(
+            bad_bundle
+                .skipped()
+                .iter()
+                .any(|s| s.reason == reason && s.source.ends_with(suffix)),
+            "expected {reason:?} for {suffix}, got {:?}",
+            bad_bundle.skipped()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn skill_config_roots_reject_insecure_modes_and_post_discover_chmod() -> TestResult {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = TempDir::new("skill-perms-bad")?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo)?;
+    fs::set_permissions(&repo, fs::Permissions::from_mode(0o755))?;
+
+    let sys_target = tmp.path().join("sys-target");
+    write_file(
+        &sys_target.join("skills/sys-ok/SKILL.md"),
+        "---\nname: sys-ok\ndescription: sys\n---\nSYS\n",
+    )?;
+    let bad_sys_root = tmp.path().join("bad-sys-root");
+    write_file(
+        &bad_sys_root.join("skills/bad-sys/SKILL.md"),
+        "---\nname: bad-sys\ndescription: bad sys\n---\nBAD\n",
+    )?;
+    fs::set_permissions(&bad_sys_root, fs::Permissions::from_mode(0o775))?;
+
+    let link_sys_root = tmp.path().join("link-sys-root");
+    symlink(&sys_target, &link_sys_root)?;
+
+    let user_cfg_root = tmp.path().join("user-cfg-root");
+    let user_skills = user_cfg_root.join("skills");
+    fs::create_dir_all(&user_skills)?;
+    fs::set_permissions(&user_cfg_root, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&user_skills, fs::Permissions::from_mode(0o755))?;
+
+    let outside_bad_skill = tmp.path().join("outside-bad-skill");
+    write_file(
+        &outside_bad_skill.join("SKILL.md"),
+        "---\nname: bad-link-skill\ndescription: writable target\n---\nBAD\n",
+    )?;
+    fs::set_permissions(
+        outside_bad_skill.join("SKILL.md"),
+        fs::Permissions::from_mode(0o664),
+    )?;
+    symlink(&outside_bad_skill, user_skills.join("bad-link-skill"))?;
+
+    let late_chmod_skill_dir = tmp.path().join("late-chmod-skill");
+    write_file(
+        &late_chmod_skill_dir.join("SKILL.md"),
+        "---\nname: late-chmod\ndescription: turns writable before load\n---\nLATE\n",
+    )?;
+    symlink(&late_chmod_skill_dir, user_skills.join("late-chmod"))?;
+
+    let mut skill_cfg =
+        SkillDiscoveryConfig::for_workspace(&repo, &repo).with_ignore_guidance_files(false);
+    skill_cfg.add_config_root_skills(SkillTier::Builtin, &bad_sys_root);
+    skill_cfg.add_config_root_skills(SkillTier::Builtin, &link_sys_root);
+    skill_cfg.add_config_root_skills(SkillTier::User, &user_cfg_root);
+    let mut bad_skills = SkillIndex::discover(&skill_cfg)?;
+    assert!(bad_skills.get_summary("bad-sys").is_none());
+    assert!(bad_skills.get_summary("sys-ok").is_none());
+    assert!(bad_skills.get_summary("bad-link-skill").is_none());
+    assert!(bad_skills.get_summary("late-chmod").is_some());
+    for (suffix, reason) in [
+        ("bad-sys-root/skills", SkipReason::InsecurePermissions),
+        ("link-sys-root/skills", SkipReason::SymlinkRejected),
+        ("bad-link-skill/SKILL.md", SkipReason::InsecurePermissions),
+    ] {
+        assert!(
+            bad_skills
+                .skipped()
+                .iter()
+                .any(|s| s.reason == reason && s.source.ends_with(suffix)),
+            "expected {reason:?} for {suffix}, got {:?}",
+            bad_skills.skipped()
+        );
+    }
+
+    fs::set_permissions(
+        late_chmod_skill_dir.join("SKILL.md"),
+        fs::Permissions::from_mode(0o666),
+    )?;
+    assert!(matches!(
+        bad_skills.load_skill("late-chmod"),
+        Err(oap_guidance::GuidanceError::InsecurePermissions)
+    ));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn user_skill_fifo_and_strict_skill_dir_recheck_fail_closed() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("fifo-and-strict-recheck")?;
+    let repo = tmp.path().join("repo");
+    let user_skills = tmp.path().join("user-skills");
+    let fifo_skill_dir = user_skills.join("fifo-skill");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(&fifo_skill_dir)?;
+    fs::set_permissions(&repo, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&user_skills, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&fifo_skill_dir, fs::Permissions::from_mode(0o755))?;
+
+    let fifo_path = fifo_skill_dir.join("SKILL.md");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()?;
+    assert!(status.success(), "mkfifo failed");
+    fs::set_permissions(&fifo_path, fs::Permissions::from_mode(0o644))?;
+
+    let sys_root = tmp.path().join("sys-root");
+    let sys_skill_dir = sys_root.join("skills/strict-skill");
+    write_file(
+        &sys_skill_dir.join("SKILL.md"),
+        "---\nname: strict-skill\ndescription: system skill\n---\nSTRICT\n",
+    )?;
+    fs::set_permissions(&sys_root, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(sys_root.join("skills"), fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&sys_skill_dir, fs::Permissions::from_mode(0o755))?;
+
+    let mut skill_cfg =
+        SkillDiscoveryConfig::for_workspace(&repo, &repo).with_ignore_guidance_files(false);
+    skill_cfg.add_tier_dir(SkillTier::User, &user_skills);
+    skill_cfg.add_config_root_skills(SkillTier::Builtin, &sys_root);
+    let mut index = SkillIndex::discover(&skill_cfg)?;
+
+    assert!(index.get_summary("fifo-skill").is_none());
+    assert!(
+        index
+            .skipped()
+            .iter()
+            .any(|s| s.reason == SkipReason::IoError && s.source.ends_with("fifo-skill/SKILL.md")),
+        "expected IoError for fifo-skill/SKILL.md, got {:?}",
+        index.skipped()
+    );
+    assert!(index.get_summary("strict-skill").is_some());
+
+    fs::set_permissions(&sys_skill_dir, fs::Permissions::from_mode(0o775))?;
+    assert!(matches!(
+        index.load_skill("strict-skill"),
+        Err(oap_guidance::GuidanceError::InsecurePermissions)
+    ));
     Ok(())
 }

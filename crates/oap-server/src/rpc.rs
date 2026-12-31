@@ -14,8 +14,8 @@ use oap_domain::{
     WorkspaceKind,
 };
 use oap_guidance::{
-    DiscoveryConfig, GuidanceBundle, GuidanceSessionTracker, SkillDiscoveryConfig, SkillIndex,
-    build_inspection, check_repo_mcp_json_policy,
+    GuidanceBundle, GuidanceSessionTracker, SkillIndex, build_inspection,
+    check_repo_mcp_json_policy,
 };
 use oap_harness::{
     EditableHandoffDraft, ForeignSessionFormat, HandoffRequest, ImportedMessage,
@@ -65,6 +65,7 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 
 use crate::export::{ExportThreadError, export_thread_scrubbed};
+use crate::paths::{OapPaths, build_workspace_guidance_configs};
 use crate::security::{ScanOutcome, SecretBackstop};
 use crate::state::{
     AppState, CommandDispatchError, generate_prefixed_id, hash_rpc_payload, sha256_hex,
@@ -3783,9 +3784,11 @@ async fn handle_guidance_inspect(
     let (repo_root, target_path) = resolve_guidance_target(state, &req)?;
     let root_for_task = repo_root.clone();
     let target_for_task = target_path.clone();
+    let paths = state.config.paths.clone().unwrap_or_else(OapPaths::resolve);
 
     let mut inspection = tokio::task::spawn_blocking(move || -> Result<Value, RpcCallError> {
-        let discovery_cfg = DiscoveryConfig::with_repo_root(&root_for_task, &target_for_task);
+        let (discovery_cfg, skill_cfg) =
+            build_workspace_guidance_configs(&paths, &root_for_task, &target_for_task);
         let bundle = GuidanceBundle::discover(&discovery_cfg).map_err(|err| {
             RpcCallError::new(
                 RpcErrorCode::InternalError,
@@ -3793,7 +3796,6 @@ async fn handle_guidance_inspect(
             )
         })?;
         let tracker = GuidanceSessionTracker::new(bundle);
-        let skill_cfg = SkillDiscoveryConfig::for_workspace(&root_for_task, &target_for_task);
         let skills = SkillIndex::discover(&skill_cfg).map_err(|err| {
             RpcCallError::new(
                 RpcErrorCode::InternalError,

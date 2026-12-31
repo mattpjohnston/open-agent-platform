@@ -8,6 +8,7 @@ use oap_harness::{HarnessRegistry, MockHarnessConfig};
 
 use crate::ServerError;
 use crate::hub::DEFAULT_PER_CLIENT_QUEUE_CAPACITY;
+use crate::paths::OapPaths;
 
 /// Default dedicated loopback TCP port for `oap-server` (`127.0.0.1:47319`).
 pub const DEFAULT_LISTEN_PORT: u16 = 47319;
@@ -36,6 +37,8 @@ pub struct ServerConfig {
     pub mock_harness_config: MockHarnessConfig,
     /// Optional custom harness registry override (defaults to standard registry).
     pub harness_registry: Option<HarnessRegistry>,
+    /// Optional explicit OS/XDG path overrides for custom harnesses and `guidance.inspect`.
+    pub paths: Option<OapPaths>,
     /// Whether host-owned `git.commit` appends `OAP-Session-ID: <thread_id>` trailers.
     /// When `false`, manual `OAP-Session-ID:` trailers are actively rejected.
     pub session_trailer_enabled: bool,
@@ -54,6 +57,7 @@ impl Default for ServerConfig {
             per_client_queue_capacity: DEFAULT_PER_CLIENT_QUEUE_CAPACITY,
             mock_harness_config: MockHarnessConfig::default(),
             harness_registry: None,
+            paths: None,
             session_trailer_enabled: true,
         }
     }
