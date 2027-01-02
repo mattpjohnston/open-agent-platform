@@ -512,6 +512,84 @@ impl AppState {
         self.decide_and_commit_with_outbox_ack(cmd, payload_sha256, None, encode_wire_response)
     }
 
+    /// Resolves implicit `HarnessKind::Acp` requests (`harness_id: None`) to the concrete default
+    /// ACP adapter ID inside the single store lock before `Orchestrator::decide` runs, ensuring
+    /// variant-specific capability guards (such as `FreeHand`'s lack of steering) apply atomically
+    /// and the resolved adapter identity is persisted on the project/thread/turn.
+    fn resolve_implicit_acp_identities(
+        &self,
+        snapshot: &mut oap_domain::DomainSnapshot,
+        cmd: &mut DomainCommand,
+    ) {
+        let is_blank = |id: &Option<String>| id.as_deref().map(str::trim).is_none_or(str::is_empty);
+        match cmd {
+            DomainCommand::RegisterProject {
+                default_harness,
+                harness_id,
+                ..
+            } => {
+                if is_blank(harness_id) && *default_harness == Some(oap_domain::HarnessKind::Acp) {
+                    *harness_id = self.harnesses.resolve_default_acp_id();
+                }
+            }
+            DomainCommand::CreateThread {
+                workspace_id,
+                harness,
+                harness_id,
+                ..
+            } => {
+                let inherits_implicit_acp = harness.is_none()
+                    && snapshot
+                        .workspaces
+                        .get(workspace_id)
+                        .and_then(|ws| snapshot.projects.get(&ws.project_id))
+                        .is_some_and(|p| {
+                            p.default_harness == oap_domain::HarnessKind::Acp
+                                && p.harness_id.is_none()
+                        });
+                if is_blank(harness_id)
+                    && (*harness == Some(oap_domain::HarnessKind::Acp) || inherits_implicit_acp)
+                {
+                    *harness_id = self.harnesses.resolve_default_acp_id();
+                }
+            }
+            DomainCommand::SendPrompt {
+                thread_id,
+                harness,
+                harness_id,
+                ..
+            } => {
+                if let Some(thread) = snapshot.threads.get_mut(thread_id)
+                    && thread.harness == oap_domain::HarnessKind::Acp
+                    && thread.harness_id.is_none()
+                {
+                    thread.harness_id = self.harnesses.resolve_default_acp_id();
+                }
+                let existing_acp_id = snapshot
+                    .threads
+                    .get(thread_id)
+                    .filter(|t| t.harness == oap_domain::HarnessKind::Acp)
+                    .and_then(|t| t.harness_id.clone());
+                if is_blank(harness_id)
+                    && (*harness == Some(oap_domain::HarnessKind::Acp)
+                        || (harness.is_none() && existing_acp_id.is_some()))
+                {
+                    *harness_id =
+                        existing_acp_id.or_else(|| self.harnesses.resolve_default_acp_id());
+                }
+            }
+            DomainCommand::SteerThread { thread_id, .. } => {
+                if let Some(thread) = snapshot.threads.get_mut(thread_id)
+                    && thread.harness == oap_domain::HarnessKind::Acp
+                    && thread.harness_id.is_none()
+                {
+                    thread.harness_id = self.harnesses.resolve_default_acp_id();
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Same atomic receipt-first decision and SQLite commit as [`Self::decide_and_commit`],
     /// optionally acknowledging `complete_outbox_id` inside the exact same `BEGIN IMMEDIATE`
     /// transaction so outbox completion and domain events can never split across a crash.
@@ -573,6 +651,8 @@ impl AppState {
             }
 
             let mut snapshot = load_snapshot_for_command(&store, &cmd)?;
+            let mut cmd = cmd;
+            self.resolve_implicit_acp_identities(&mut snapshot, &mut cmd);
             let revert_blocked = match &cmd {
                 DomainCommand::CreateThread {
                     workspace_id,

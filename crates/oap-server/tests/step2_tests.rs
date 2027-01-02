@@ -59,6 +59,17 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
+fn git_hides_ident_size_change_in_porcelain_status(dir: &Path) -> bool {
+    let version = git(dir, &["--version"]);
+    let Some(token) = version.split_whitespace().nth(2) else {
+        return false;
+    };
+    let mut nums = token.split('.');
+    let major = nums.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let minor = nums.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    major > 2 || (major == 2 && minor >= 98)
+}
+
 fn init_git_repo() -> TempDir {
     let dir = TempDir::new().unwrap();
     git(dir.path(), &["init", "-b", "main"]);
@@ -1019,11 +1030,17 @@ async fn m6_workspace_create_rollback_retains_autostash_and_owner_exec_mode_drop
                     _ => unreachable!(),
                 }
                 if matches!(label, "symlink_ident" | "symlink_ident_reftable") {
-                    // Under `core.symlinks=false`, Git checks out the raw 9-byte `docs/$Id$` blob
-                    // without smudge expansion. Editing to a 24-byte `$Id: ... $` makes `git diff`
-                    // empty on all Git versions (2.54..=2.98) via `ident` clean filtering, while
-                    // `git status --porcelain` only hides the size change on Git >= 2.98.
-                    assert_eq!(git(wt_path, &["diff"]), "");
+                    if git_hides_ident_size_change_in_porcelain_status(wt_path) {
+                        assert_eq!(git(wt_path, &["status", "--porcelain"]), "");
+                    } else {
+                        // Compatibility exception (2027-01-02): under `core.symlinks=false`, Git
+                        // checks out the raw 9-byte `docs/$Id$` blob without smudge expansion.
+                        // Git 2.54..=2.56 (`ubuntu-26.04` CI) hides the 24-byte `$Id: ... $` edit
+                        // in `git diff` via `ident` clean filtering while `status --porcelain`
+                        // still reports `M link` due to the 9->24 byte `sd_size` change; Git 2.98+
+                        // hides it in `status --porcelain` as well (asserted above).
+                        assert_eq!(git(wt_path, &["diff"]), "");
+                    }
                 } else {
                     assert_eq!(git(wt_path, &["status", "--porcelain"]), "");
                 }
@@ -2992,6 +3009,197 @@ done
         }
     }
     assert_eq!(t2_status, Some(TurnCompletionStatus::Succeeded));
+
+    srv.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn implicit_acp_auto_selecting_freehand_pins_harness_id_and_blocks_steer_without_losing_queue()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = init_git_repo();
+    let bin_dir = TempDir::new().unwrap();
+    let script = bin_dir.path().join("freehand");
+    let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_fh_auto"}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      # Hold the first turn open until cancelled so steering/queueing are exercised mid-turn.
+      ;;
+    *'"method":"session/cancel"'*)
+      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n'
+      ;;
+  esac
+done
+"#;
+    fs::write(&script, body).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut registry = HarnessRegistry::with_mock_and_custom(MockHarnessConfig::default(), vec![])
+        .with_acp_search_path(bin_dir.path());
+    registry.register_named(
+        "freehand",
+        Arc::new(AcpHarness::with_binary(
+            AcpAgentVariant::FreeHand,
+            script.to_string_lossy(),
+        )),
+    );
+    assert_eq!(
+        registry.resolve_default_acp_id().as_deref(),
+        Some("freehand")
+    );
+
+    let srv = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws).await;
+
+    // Register project with implicit ACP (`harness_id: None`) -> pins `"freehand"`.
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_fh_auto_reg").unwrap(),
+                root_path: repo.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Acp),
+                harness_id: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reg.project.harness_id.as_deref(), Some("freehand"));
+
+    // Create thread with implicit ACP (`harness_id: None`) -> persists `"freehand"`.
+    let created: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_fh_auto_tc").unwrap(),
+                workspace_id: reg.default_workspace.id,
+                title: Some("Auto FreeHand".to_owned()),
+                harness: Some(HarnessKind::Acp),
+                harness_id: None,
+                model: None,
+                interaction_mode: None,
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: Some("hold turn open".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(created.thread.harness_id.as_deref(), Some("freehand"));
+    let thread_id = created.thread.id;
+
+    // Queueing a follow-up item succeeds.
+    let queued: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "q1",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_fh_auto_q1").unwrap(),
+                thread_id: thread_id.clone(),
+                prompt: "queued follow-up".to_owned(),
+                delivery_mode: Some(DeliveryMode::Queue),
+                review_comment_ids: None,
+                interaction_mode: None,
+                harness: None,
+                harness_id: None,
+                model: None,
+                clear_model: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let queued_item_id = queued.queue_item_id.expect("expected queued item ID");
+
+    // Mid-turn steer via `thread.send` fails closed with capability error.
+    let (err_send_code, err_send_msg) = rpc_call_error_detail(
+        &mut ws,
+        "st1",
+        RpcMethod::ThreadSend,
+        serde_json::to_value(ThreadSendParams {
+            command_id: CommandId::new("cmd_fh_auto_st1").unwrap(),
+            thread_id: thread_id.clone(),
+            prompt: "try steer".to_owned(),
+            delivery_mode: Some(DeliveryMode::Steer),
+            review_comment_ids: None,
+            interaction_mode: None,
+            harness: None,
+            harness_id: None,
+            model: None,
+            clear_model: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(err_send_code, RpcErrorCode::InvalidParams);
+    assert!(
+        err_send_msg.contains("does not support mid-turn steering"),
+        "unexpected steer send error: {err_send_msg}"
+    );
+
+    // Promoting the queued item via `thread.steer` fails closed WITHOUT dropping the queued item.
+    let (err_promote_code, err_promote_msg) = rpc_call_error_detail(
+        &mut ws,
+        "st2",
+        RpcMethod::ThreadSteer,
+        serde_json::to_value(oap_protocol::ThreadSteerParams {
+            command_id: CommandId::new("cmd_fh_auto_st2").unwrap(),
+            thread_id: thread_id.clone(),
+            prompt: "queued follow-up".to_owned(),
+            queue_item_id: Some(queued_item_id.clone()),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(err_promote_code, RpcErrorCode::InvalidParams);
+    assert!(
+        err_promote_msg.contains("does not support mid-turn steering"),
+        "unexpected steer promote error: {err_promote_msg}"
+    );
+
+    let snap = srv.state().store.lock().unwrap().load_snapshot().unwrap();
+    let persisted = snap
+        .threads
+        .iter()
+        .find(|t| t.id == thread_id)
+        .expect("persisted thread");
+    assert_eq!(persisted.harness_id.as_deref(), Some("freehand"));
+    assert_eq!(persisted.queue.len(), 1);
+    assert_eq!(persisted.queue[0].queue_item_id, queued_item_id);
 
     srv.shutdown().await;
 }

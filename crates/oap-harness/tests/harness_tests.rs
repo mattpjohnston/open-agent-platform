@@ -6114,6 +6114,7 @@ fn acp_permission_response_maps_server_offered_option_ids_by_kind() {
         }
         other => panic!("expected permission ServerRequest, got {other:?}"),
     };
+    let options = options.expect("expected explicit permission options");
     assert_eq!(
         options,
         vec![
@@ -6137,7 +6138,7 @@ fn acp_permission_response_maps_server_offered_option_ids_by_kind() {
             &id,
             ApprovalDecision::AllowOnce,
             None,
-            &options,
+            Some(&options),
         )
         .unwrap(),
     )
@@ -6150,7 +6151,7 @@ fn acp_permission_response_maps_server_offered_option_ids_by_kind() {
             &id,
             ApprovalDecision::AllowAlways,
             None,
-            &options,
+            Some(&options),
         )
         .unwrap(),
     )
@@ -6162,8 +6163,13 @@ fn acp_permission_response_maps_server_offered_option_ids_by_kind() {
     );
 
     let reject: Value = serde_json::from_str(
-        &encode_acp_permission_response_with_options(&id, ApprovalDecision::Reject, None, &options)
-            .unwrap(),
+        &encode_acp_permission_response_with_options(
+            &id,
+            ApprovalDecision::Reject,
+            None,
+            Some(&options),
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(reject["result"]["outcome"]["outcome"], "selected");
@@ -6180,7 +6186,7 @@ fn acp_permission_response_maps_server_offered_option_ids_by_kind() {
             &id,
             ApprovalDecision::AllowAlways,
             None,
-            &once_only,
+            Some(&once_only),
         )
         .unwrap(),
     )
@@ -6192,7 +6198,7 @@ fn acp_permission_response_maps_server_offered_option_ids_by_kind() {
             &id,
             ApprovalDecision::Reject,
             Some("not safe"),
-            &once_only,
+            Some(&once_only),
         )
         .unwrap(),
     )
@@ -6207,7 +6213,7 @@ fn acp_permission_response_maps_server_offered_option_ids_by_kind() {
             &id,
             ApprovalDecision::Reject,
             Some("use --dry-run instead"),
-            &options,
+            Some(&options),
         )
         .unwrap(),
     )
@@ -6239,7 +6245,7 @@ fn acp_permission_response_maps_server_offered_option_ids_by_kind() {
             &hostile_id,
             ApprovalDecision::AllowOnce,
             None,
-            &hostile_opts,
+            hostile_opts.as_deref(),
         )
         .unwrap(),
     )
@@ -6258,7 +6264,7 @@ fn acp_permission_response_maps_server_offered_option_ids_by_kind() {
             &hostile_id,
             ApprovalDecision::Reject,
             None,
-            &hostile_opts,
+            hostile_opts.as_deref(),
         )
         .unwrap(),
     )
@@ -6271,6 +6277,45 @@ fn acp_permission_response_maps_server_offered_option_ids_by_kind() {
         reject_not_permanent["result"]["outcome"]["reason"],
         "rejected_by_operator"
     );
+
+    // Explicit `options: []`, filtered malformed arrays, and non-array `options` must ALL fail
+    // closed for BOTH AllowOnce and AllowAlways rather than inventing fallback IDs.
+    for malformed_line in [
+        r#"{"jsonrpc":"2.0","id":80,"method":"session/request_permission","params":{"toolCall":{"title":"Empty","kind":"execute"},"options":[]}}"#,
+        r#"{"jsonrpc":"2.0","id":81,"method":"session/request_permission","params":{"toolCall":{"title":"MissingId","kind":"execute"},"options":[{"name":"Allow","kind":"allow_once"}]}}"#,
+        r#"{"jsonrpc":"2.0","id":82,"method":"session/request_permission","params":{"toolCall":{"title":"NonArray","kind":"execute"},"options":"invalid"}}"#,
+    ] {
+        let frame = parse_acp_json_line(&tid, malformed_line).unwrap().unwrap();
+        let (req_id, parsed_opts) = match frame {
+            AcpInboundFrame::ServerRequest {
+                id,
+                permission_options,
+                ..
+            } => (id, permission_options),
+            other => panic!("expected ServerRequest, got {other:?}"),
+        };
+        assert_eq!(parsed_opts, Some(Vec::new()));
+        for (decision, expected_reason) in [
+            (
+                ApprovalDecision::AllowOnce,
+                "no_compatible_allow_once_option",
+            ),
+            (ApprovalDecision::AllowAlways, "no_compatible_allow_option"),
+        ] {
+            let reply: Value = serde_json::from_str(
+                &encode_acp_permission_response_with_options(
+                    &req_id,
+                    decision,
+                    None,
+                    parsed_opts.as_deref(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(reply["result"]["outcome"]["outcome"], "cancelled");
+            assert_eq!(reply["result"]["outcome"]["reason"], expected_reason);
+        }
+    }
 
     // Opaque server optionIds must be echoed verbatim without trimming whitespace.
     let opaque_line = r#"{"jsonrpc":"2.0","id":79,"method":"session/request_permission","params":{"toolCall":{"title":"Edit","kind":"edit"},"options":[{"optionId":"  opaque-id  ","kind":"allow_once"}]}}"#;
@@ -6288,7 +6333,7 @@ fn acp_permission_response_maps_server_offered_option_ids_by_kind() {
             &opaque_id,
             ApprovalDecision::AllowOnce,
             None,
-            &opaque_opts,
+            opaque_opts.as_deref(),
         )
         .unwrap(),
     )

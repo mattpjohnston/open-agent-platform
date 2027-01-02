@@ -122,7 +122,11 @@ pub enum AcpInboundFrame {
         /// Mapped approval event when `method == "session/request_permission"`.
         event: Option<HarnessEvent>,
         /// Server-offered permission options parsed from `params.options`.
-        permission_options: Vec<AcpPermissionOption>,
+        ///
+        /// `None` means the server omitted `params.options` altogether; `Some(vec)` means
+        /// `params.options` was explicitly present (even if empty or malformed), so allow
+        /// decisions must never invent fallback option IDs.
+        permission_options: Option<Vec<AcpPermissionOption>>,
     },
     /// Server notification such as `session/update`.
     Notification {
@@ -331,13 +335,14 @@ pub fn encode_acp_prompt_with_model(
 }
 
 /// Encodes a JSON-RPC 2.0 response to a server-initiated `session/request_permission` request
-/// using default ACP option IDs (`allow_once` / `allow_always`).
+/// using legacy default ACP option IDs (`allow_once` / `allow_always`) when the server omitted
+/// `params.options`.
 pub fn encode_acp_permission_response(
     request_id: &Value,
     decision: ApprovalDecision,
     feedback: Option<&str>,
 ) -> Result<String, HarnessError> {
-    encode_acp_permission_response_with_options(request_id, decision, feedback, &[])
+    encode_acp_permission_response_with_options(request_id, decision, feedback, None)
 }
 
 fn find_option_id_by_kind<'a>(
@@ -356,48 +361,54 @@ fn find_option_id_by_kind<'a>(
 /// mapping `decision` to the server-offered `optionId` matching its ACP semantic `kind`.
 ///
 /// Safety invariants:
-/// - When `options` is non-empty, never invent fallback IDs (`allow_once` / `allow_always`); if no
-///   compatible semantic `kind` exists, fail closed with `outcome: "cancelled"`.
+/// - When `options` is `Some(supplied)` (the server included `params.options`, even if empty or
+///   malformed), never invent fallback IDs (`allow_once` / `allow_always`); if no compatible
+///   semantic `kind` exists, fail closed with `outcome: "cancelled"`.
+/// - Only when `options` is `None` (the server omitted `params.options` altogether) do allow
+///   decisions fall back to legacy `"allow_once"` / `"allow_always"` IDs.
 /// - Never map one-shot `Reject` onto persistent `reject_always`, and never drop non-empty
 ///   operator `feedback` by encoding a reason-less `selected` outcome.
 pub fn encode_acp_permission_response_with_options(
     request_id: &Value,
     decision: ApprovalDecision,
     feedback: Option<&str>,
-    options: &[AcpPermissionOption],
+    options: Option<&[AcpPermissionOption]>,
 ) -> Result<String, HarnessError> {
     let clean_feedback = feedback.map(str::trim).filter(|s| !s.is_empty());
     let outcome = match decision {
-        ApprovalDecision::AllowOnce => {
-            if options.is_empty() {
-                json!({ "outcome": "selected", "optionId": "allow_once" })
-            } else if let Some(option_id) = find_option_id_by_kind(options, "allow_once") {
-                json!({ "outcome": "selected", "optionId": option_id })
-            } else {
-                json!({
-                    "outcome": "cancelled",
-                    "reason": "no_compatible_allow_once_option"
-                })
+        ApprovalDecision::AllowOnce => match options {
+            None => json!({ "outcome": "selected", "optionId": "allow_once" }),
+            Some(supplied) => {
+                if let Some(option_id) = find_option_id_by_kind(supplied, "allow_once") {
+                    json!({ "outcome": "selected", "optionId": option_id })
+                } else {
+                    json!({
+                        "outcome": "cancelled",
+                        "reason": "no_compatible_allow_once_option"
+                    })
+                }
             }
-        }
-        ApprovalDecision::AllowAlways => {
-            if options.is_empty() {
-                json!({ "outcome": "selected", "optionId": "allow_always" })
-            } else if let Some(option_id) = find_option_id_by_kind(options, "allow_always")
-                .or_else(|| find_option_id_by_kind(options, "allow_once"))
-            {
-                // Narrowing to `allow_once` when `allow_always` is absent never escalates scope.
-                json!({ "outcome": "selected", "optionId": option_id })
-            } else {
-                json!({
-                    "outcome": "cancelled",
-                    "reason": "no_compatible_allow_option"
-                })
+        },
+        ApprovalDecision::AllowAlways => match options {
+            None => json!({ "outcome": "selected", "optionId": "allow_always" }),
+            Some(supplied) => {
+                if let Some(option_id) = find_option_id_by_kind(supplied, "allow_always")
+                    .or_else(|| find_option_id_by_kind(supplied, "allow_once"))
+                {
+                    // Narrowing to `allow_once` when `allow_always` is absent never escalates scope.
+                    json!({ "outcome": "selected", "optionId": option_id })
+                } else {
+                    json!({
+                        "outcome": "cancelled",
+                        "reason": "no_compatible_allow_option"
+                    })
+                }
             }
-        }
+        },
         ApprovalDecision::Reject => {
             if clean_feedback.is_none()
-                && let Some(option_id) = find_option_id_by_kind(options, "reject_once")
+                && let Some(supplied) = options
+                && let Some(option_id) = find_option_id_by_kind(supplied, "reject_once")
             {
                 json!({ "outcome": "selected", "optionId": option_id })
             } else {
@@ -416,28 +427,33 @@ pub fn encode_acp_permission_response_with_options(
     .map_err(|_| HarnessError::Protocol("failed to encode ACP permission response"))
 }
 
-fn parse_acp_permission_options(params: &Value) -> Vec<AcpPermissionOption> {
-    let Some(raw_options) = params.get("options").and_then(Value::as_array) else {
-        return Vec::new();
+fn parse_acp_permission_options(params: &Value) -> Option<Vec<AcpPermissionOption>> {
+    let raw_value = params.get("options")?;
+    let Some(raw_options) = raw_value.as_array() else {
+        // Explicit non-array `options` field is malformed: preserve `Some([])` so allow
+        // decisions fail closed instead of inventing fallback option IDs.
+        return Some(Vec::new());
     };
-    raw_options
-        .iter()
-        .filter_map(|item| {
-            // Preserve opaque server-assigned `optionId` verbatim without trimming.
-            let raw_option_id = item.get("optionId").and_then(Value::as_str)?;
-            if raw_option_id.trim().is_empty() {
-                return None;
-            }
-            let option_id = raw_option_id.to_owned();
-            let kind = item
-                .get("kind")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            Some(AcpPermissionOption { option_id, kind })
-        })
-        .collect()
+    Some(
+        raw_options
+            .iter()
+            .filter_map(|item| {
+                // Preserve opaque server-assigned `optionId` verbatim without trimming.
+                let raw_option_id = item.get("optionId").and_then(Value::as_str)?;
+                if raw_option_id.trim().is_empty() {
+                    return None;
+                }
+                let option_id = raw_option_id.to_owned();
+                let kind = item
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                Some(AcpPermissionOption { option_id, kind })
+            })
+            .collect(),
+    )
 }
 
 /// Parses one LF-delimited JSON-RPC 2.0 line emitted by an ACP server.
@@ -477,7 +493,7 @@ pub fn parse_acp_json_line_with_session(
                     parse_acp_permission_options(&params),
                 )
             } else {
-                (None, Vec::new())
+                (None, None)
             };
             Ok(Some(AcpInboundFrame::ServerRequest {
                 id: req_id,
@@ -958,7 +974,7 @@ struct AcpTurnState {
 #[derive(Debug, Clone)]
 struct PendingAcpPermission {
     request_id: Value,
-    options: Vec<AcpPermissionOption>,
+    options: Option<Vec<AcpPermissionOption>>,
 }
 
 struct AcpSession {
@@ -1459,7 +1475,7 @@ fn handle_acp_prompt_response(
 fn handle_acp_server_request(
     id: Value,
     event: Option<HarnessEvent>,
-    permission_options: Vec<AcpPermissionOption>,
+    permission_options: Option<Vec<AcpPermissionOption>>,
     pending_requests: &Arc<StdMutex<HashMap<ApprovalId, PendingAcpPermission>>>,
     events_tx: &broadcast::Sender<HarnessEvent>,
 ) {
@@ -1860,7 +1876,7 @@ impl HarnessSession for AcpSession {
             &pending.request_id,
             decision,
             feedback.as_deref(),
-            &pending.options,
+            pending.options.as_deref(),
         )?;
         self.write_line(&line).await
     }
