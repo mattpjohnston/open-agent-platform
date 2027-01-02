@@ -13,15 +13,17 @@ use oap_domain::{
     TurnCompletionStatus, TurnId,
 };
 use oap_harness::{
-    AcpAgentVariant, AcpAssistantTextTracker, AcpCapabilitiesSummary, AcpInboundFrame,
-    ClaudeArgsConfig, ClaudeHarness, ClaudePermissionMode, CodexInboundFrame, Harness,
-    HarnessError, HarnessEvent, HarnessSessionConfig, LfLineReader, MockHarness, MockHarnessConfig,
-    TurnRequest, codex_app_server_args, encode_acp_initialize, encode_acp_permission_response,
-    encode_acp_prompt, encode_acp_session_open, encode_claude_user_turn,
-    encode_codex_approval_response, encode_codex_initialize, encode_pi_abort, encode_pi_follow_up,
-    encode_pi_prompt, encode_pi_steer, format_detached_pipe_holder_diagnostic, parse_acp_json_line,
-    parse_claude_ndjson_line, parse_codex_line, parse_pi_line, pi_rpc_args,
-    plan_to_build_reset_instruction, scan_untrusted_workspace_configs, split_lf_lines,
+    AcpAgentVariant, AcpAssistantTextTracker, AcpCapabilitiesSummary, AcpHarness, AcpInboundFrame,
+    AcpPermissionOption, ClaudeArgsConfig, ClaudeHarness, ClaudePermissionMode, CodexInboundFrame,
+    Harness, HarnessCapabilities, HarnessError, HarnessEvent, HarnessRegistry,
+    HarnessSessionConfig, LfLineReader, MockHarness, MockHarnessConfig, TurnRequest,
+    codex_app_server_args, encode_acp_initialize, encode_acp_permission_response,
+    encode_acp_permission_response_with_options, encode_acp_prompt, encode_acp_session_open,
+    encode_claude_user_turn, encode_codex_approval_response, encode_codex_initialize,
+    encode_pi_abort, encode_pi_follow_up, encode_pi_prompt, encode_pi_steer,
+    format_detached_pipe_holder_diagnostic, parse_acp_json_line, parse_claude_ndjson_line,
+    parse_codex_line, parse_pi_line, pi_rpc_args, plan_to_build_reset_instruction,
+    scan_untrusted_workspace_configs, split_lf_lines,
 };
 use serde_json::Value;
 use tokio::io::BufReader;
@@ -6093,4 +6095,385 @@ fn harnesses_json_tolerates_readonly_and_fails_closed_on_symlinks_modes_and_size
             max: MAX_CUSTOM_HARNESSES_BYTES,
         })
     );
+}
+
+#[test]
+fn acp_permission_response_maps_server_offered_option_ids_by_kind() {
+    let tid = turn_id("trn_perm_opts");
+    let perm_line = r#"{"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{"toolCall":{"title":"Run cargo test","kind":"execute"},"options":[{"optionId":"permit-once","name":"Allow once","kind":"allow_once"},{"optionId":"permit-always","name":"Allow always","kind":"allow_always"},{"optionId":"deny-once","name":"Reject","kind":"reject_once"}]}}"#;
+    let frame = parse_acp_json_line(&tid, perm_line).unwrap().unwrap();
+    let (id, options) = match frame {
+        AcpInboundFrame::ServerRequest {
+            id,
+            event: Some(HarnessEvent::ApprovalRequested { kind, .. }),
+            permission_options,
+            ..
+        } => {
+            assert_eq!(kind, ApprovalKind::Command);
+            (id, permission_options)
+        }
+        other => panic!("expected permission ServerRequest, got {other:?}"),
+    };
+    let options = options.expect("expected explicit permission options");
+    assert_eq!(
+        options,
+        vec![
+            AcpPermissionOption {
+                option_id: "permit-once".to_owned(),
+                kind: Some("allow_once".to_owned()),
+            },
+            AcpPermissionOption {
+                option_id: "permit-always".to_owned(),
+                kind: Some("allow_always".to_owned()),
+            },
+            AcpPermissionOption {
+                option_id: "deny-once".to_owned(),
+                kind: Some("reject_once".to_owned()),
+            },
+        ]
+    );
+
+    let allow_once: Value = serde_json::from_str(
+        &encode_acp_permission_response_with_options(
+            &id,
+            ApprovalDecision::AllowOnce,
+            None,
+            Some(&options),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(allow_once["result"]["outcome"]["outcome"], "selected");
+    assert_eq!(allow_once["result"]["outcome"]["optionId"], "permit-once");
+
+    let allow_always: Value = serde_json::from_str(
+        &encode_acp_permission_response_with_options(
+            &id,
+            ApprovalDecision::AllowAlways,
+            None,
+            Some(&options),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(allow_always["result"]["outcome"]["outcome"], "selected");
+    assert_eq!(
+        allow_always["result"]["outcome"]["optionId"],
+        "permit-always"
+    );
+
+    let reject: Value = serde_json::from_str(
+        &encode_acp_permission_response_with_options(
+            &id,
+            ApprovalDecision::Reject,
+            None,
+            Some(&options),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reject["result"]["outcome"]["outcome"], "selected");
+    assert_eq!(reject["result"]["outcome"]["optionId"], "deny-once");
+
+    // When a server only offers `allow_once`, `AllowAlways` narrows safely rather than escalating,
+    // and `Reject` falls back to `cancelled` with the operator reason.
+    let once_only = vec![AcpPermissionOption {
+        option_id: "single-use".to_owned(),
+        kind: Some("allow_once".to_owned()),
+    }];
+    let narrowed: Value = serde_json::from_str(
+        &encode_acp_permission_response_with_options(
+            &id,
+            ApprovalDecision::AllowAlways,
+            None,
+            Some(&once_only),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(narrowed["result"]["outcome"]["optionId"], "single-use");
+
+    let cancelled: Value = serde_json::from_str(
+        &encode_acp_permission_response_with_options(
+            &id,
+            ApprovalDecision::Reject,
+            Some("not safe"),
+            Some(&once_only),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cancelled["result"]["outcome"]["outcome"], "cancelled");
+    assert_eq!(cancelled["result"]["outcome"]["reason"], "not safe");
+
+    // Reject with non-empty operator feedback must never discard feedback into a reason-less
+    // `selected` outcome even when `reject_once` is offered.
+    let reject_with_feedback: Value = serde_json::from_str(
+        &encode_acp_permission_response_with_options(
+            &id,
+            ApprovalDecision::Reject,
+            Some("use --dry-run instead"),
+            Some(&options),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        reject_with_feedback["result"]["outcome"]["outcome"],
+        "cancelled"
+    );
+    assert_eq!(
+        reject_with_feedback["result"]["outcome"]["reason"],
+        "use --dry-run instead"
+    );
+
+    // Never invent `"allow_once"` when the server supplied explicit options lacking `allow_once`
+    // (for example, an option whose literal optionId is `"allow_once"` but whose kind is
+    // `"allow_always"`), and never map one-shot Reject onto persistent `reject_always`.
+    let hostile_line = r#"{"jsonrpc":"2.0","id":78,"method":"session/request_permission","params":{"toolCall":{"title":"Run rm","kind":"execute"},"options":[{"optionId":"allow_once","kind":"allow_always"},{"optionId":"deny-forever","kind":"reject_always"}]}}"#;
+    let hostile_frame = parse_acp_json_line(&tid, hostile_line).unwrap().unwrap();
+    let (hostile_id, hostile_opts) = match hostile_frame {
+        AcpInboundFrame::ServerRequest {
+            id,
+            permission_options,
+            ..
+        } => (id, permission_options),
+        other => panic!("expected ServerRequest, got {other:?}"),
+    };
+    let allow_once_denied: Value = serde_json::from_str(
+        &encode_acp_permission_response_with_options(
+            &hostile_id,
+            ApprovalDecision::AllowOnce,
+            None,
+            hostile_opts.as_deref(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        allow_once_denied["result"]["outcome"]["outcome"],
+        "cancelled"
+    );
+    assert_eq!(
+        allow_once_denied["result"]["outcome"]["reason"],
+        "no_compatible_allow_once_option"
+    );
+
+    let reject_not_permanent: Value = serde_json::from_str(
+        &encode_acp_permission_response_with_options(
+            &hostile_id,
+            ApprovalDecision::Reject,
+            None,
+            hostile_opts.as_deref(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        reject_not_permanent["result"]["outcome"]["outcome"],
+        "cancelled"
+    );
+    assert_eq!(
+        reject_not_permanent["result"]["outcome"]["reason"],
+        "rejected_by_operator"
+    );
+
+    // Explicit `options: []`, filtered malformed arrays, and non-array `options` must ALL fail
+    // closed for BOTH AllowOnce and AllowAlways rather than inventing fallback IDs.
+    for malformed_line in [
+        r#"{"jsonrpc":"2.0","id":80,"method":"session/request_permission","params":{"toolCall":{"title":"Empty","kind":"execute"},"options":[]}}"#,
+        r#"{"jsonrpc":"2.0","id":81,"method":"session/request_permission","params":{"toolCall":{"title":"MissingId","kind":"execute"},"options":[{"name":"Allow","kind":"allow_once"}]}}"#,
+        r#"{"jsonrpc":"2.0","id":82,"method":"session/request_permission","params":{"toolCall":{"title":"NonArray","kind":"execute"},"options":"invalid"}}"#,
+    ] {
+        let frame = parse_acp_json_line(&tid, malformed_line).unwrap().unwrap();
+        let (req_id, parsed_opts) = match frame {
+            AcpInboundFrame::ServerRequest {
+                id,
+                permission_options,
+                ..
+            } => (id, permission_options),
+            other => panic!("expected ServerRequest, got {other:?}"),
+        };
+        assert_eq!(parsed_opts, Some(Vec::new()));
+        for (decision, expected_reason) in [
+            (
+                ApprovalDecision::AllowOnce,
+                "no_compatible_allow_once_option",
+            ),
+            (ApprovalDecision::AllowAlways, "no_compatible_allow_option"),
+        ] {
+            let reply: Value = serde_json::from_str(
+                &encode_acp_permission_response_with_options(
+                    &req_id,
+                    decision,
+                    None,
+                    parsed_opts.as_deref(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(reply["result"]["outcome"]["outcome"], "cancelled");
+            assert_eq!(reply["result"]["outcome"]["reason"], expected_reason);
+        }
+    }
+
+    // Opaque server optionIds must be echoed verbatim without trimming whitespace.
+    let opaque_line = r#"{"jsonrpc":"2.0","id":79,"method":"session/request_permission","params":{"toolCall":{"title":"Edit","kind":"edit"},"options":[{"optionId":"  opaque-id  ","kind":"allow_once"}]}}"#;
+    let opaque_frame = parse_acp_json_line(&tid, opaque_line).unwrap().unwrap();
+    let (opaque_id, opaque_opts) = match opaque_frame {
+        AcpInboundFrame::ServerRequest {
+            id,
+            permission_options,
+            ..
+        } => (id, permission_options),
+        other => panic!("expected ServerRequest, got {other:?}"),
+    };
+    let opaque_reply: Value = serde_json::from_str(
+        &encode_acp_permission_response_with_options(
+            &opaque_id,
+            ApprovalDecision::AllowOnce,
+            None,
+            opaque_opts.as_deref(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        opaque_reply["result"]["outcome"]["optionId"],
+        "  opaque-id  "
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_session_resolve_approval_echoes_server_offered_option_id() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let log_file = tmp.path().join("received.jsonl");
+    let script = tmp.path().join("mock-acp-perm.sh");
+    let body = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess_perm"}}}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","id":"srv_req_42","method":"session/request_permission","params":{{"toolCall":{{"title":"Edit lib.rs","kind":"edit"}},"options":[{{"optionId":"allow-once-custom","kind":"allow_once"}},{{"optionId":"allow-always-custom","kind":"allow_always"}}]}}}}\n'
+      ;;
+    *'"id":"srv_req_42"'*)
+      printf '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}\n'
+      ;;
+  esac
+done
+"#,
+        log = log_file.display()
+    );
+    std::fs::write(&script, body).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let harness = AcpHarness::with_binary(AcpAgentVariant::OpenCode, script.to_string_lossy());
+    let session = harness
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_acp_perm").unwrap(),
+            workspace_path: ws,
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut rx = session.events();
+    session
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_perm_live"),
+            prompt: "edit".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+
+    let approval_id = loop {
+        if let HarnessEvent::ApprovalRequested { approval_id, .. } =
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        {
+            break approval_id;
+        }
+    };
+    session
+        .resolve_approval(approval_id, ApprovalDecision::AllowOnce, None)
+        .await
+        .unwrap();
+
+    loop {
+        if let HarnessEvent::TurnCompleted { status, .. } =
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        {
+            assert_eq!(status, TurnCompletionStatus::Succeeded);
+            break;
+        }
+    }
+    session.close().await.unwrap();
+
+    let received = std::fs::read_to_string(&log_file).unwrap();
+    let reply_line = received
+        .lines()
+        .find(|line| line.contains("\"srv_req_42\""))
+        .expect("expected permission reply for srv_req_42");
+    let reply: Value = serde_json::from_str(reply_line).unwrap();
+    assert_eq!(reply["result"]["outcome"]["outcome"], "selected");
+    assert_eq!(reply["result"]["outcome"]["optionId"], "allow-once-custom");
+}
+
+#[test]
+fn freehand_acp_variant_and_registry_report_truthful_capabilities() {
+    let expected_freehand = HarnessCapabilities {
+        supports_steer: false,
+        supports_resume: true,
+        supports_fork: false,
+        supports_permission_mediation: false,
+        supports_plan_mode: false,
+    };
+    assert_eq!(AcpAgentVariant::FreeHand.capabilities(), expected_freehand);
+    assert_eq!(
+        AcpHarness::new(AcpAgentVariant::FreeHand).capabilities(),
+        expected_freehand
+    );
+
+    let registry = HarnessRegistry::with_mock_and_custom(MockHarnessConfig::default(), Vec::new());
+    let descriptors = registry.list_descriptors();
+    let freehand = descriptors
+        .iter()
+        .find(|d| d.id == "freehand")
+        .expect("freehand descriptor must be listed");
+    assert!(!freehand.capabilities.supports_steer);
+    assert!(freehand.capabilities.supports_resume);
+    assert!(!freehand.capabilities.supports_fork);
+    assert!(!freehand.capabilities.supports_permission_mediation);
+    assert!(!freehand.capabilities.supports_plan_mode);
+
+    let opencode = descriptors
+        .iter()
+        .find(|d| d.id == "opencode")
+        .expect("opencode descriptor must be listed");
+    assert!(opencode.capabilities.supports_steer);
+    assert!(opencode.capabilities.supports_resume);
+    assert!(opencode.capabilities.supports_fork);
+    assert!(opencode.capabilities.supports_permission_mediation);
 }

@@ -271,7 +271,9 @@ export function WorkspaceRail(props: WorkspaceRailProps) {
                   onClick={() => props.onSelectThread(item.thread.id)}
                 >
                   <span class="thread-row-title">{item.thread.title}</span>
-                  <span class={statusBadgeClass(item.rowStatus)}>{item.statusLabel}</span>
+                  <span class={statusBadgeClass(item.rowStatus, item.isSeenFailure)}>
+                    {item.statusLabel}
+                  </span>
                 </button>
               )}
             </For>
@@ -380,11 +382,12 @@ export function WorkspaceRail(props: WorkspaceRailProps) {
                                           </Show>
                                           <span class="thread-row-title">{item.thread.title}</span>
                                         </span>
-                                        <Show
-                                          when={item.rowStatus !== "ready" || item.isSeenFailure}
-                                        >
+                                        <Show when={item.rowStatus !== "ready"}>
                                           <span
-                                            class={statusBadgeClass(item.rowStatus)}
+                                            class={statusBadgeClass(
+                                              item.rowStatus,
+                                              item.isSeenFailure,
+                                            )}
                                             title={
                                               item.isSeenFailure
                                                 ? "Previous turn failed (seen)"

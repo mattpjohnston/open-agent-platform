@@ -715,8 +715,14 @@ pub(crate) async fn wait_exit_summary(
     }
 }
 
-fn find_in_path(binary: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
+pub(crate) fn find_in_path_env(
+    binary: &str,
+    path_override: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let path_var = match path_override {
+        Some(path) => path.to_os_string(),
+        None => std::env::var_os("PATH")?,
+    };
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(binary);
         if candidate.is_file() {
@@ -724,4 +730,8 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn find_in_path(binary: &str) -> Option<PathBuf> {
+    find_in_path_env(binary, None)
 }

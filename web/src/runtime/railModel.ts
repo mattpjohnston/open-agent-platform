@@ -67,7 +67,10 @@ const VISIBLE_SECTIONS: ReadonlyArray<{
   { section: "settled", label: "Settled" },
 ];
 
-export function statusBadgeClass(status: ThreadStatus): string {
+export function statusBadgeClass(status: ThreadStatus, isSeenFailure = false): string {
+  if (isSeenFailure) {
+    return "badge";
+  }
   if (
     status === "approval" ||
     status === "input" ||
@@ -163,9 +166,8 @@ export function buildRailModel(
       status: effectiveStatus,
       hasUnseenFailure: thread.has_unseen_failure,
     });
-    const isSeenFailure =
-      effectiveStatus === "failed" && !thread.has_unseen_failure && rowStatus === "ready";
-    const statusLabel = isSeenFailure ? "Failed" : formatThreadStatusLabel(rowStatus);
+    const isSeenFailure = effectiveStatus === "failed" && !thread.has_unseen_failure;
+    const statusLabel = formatThreadStatusLabel(rowStatus);
 
     const section = resolveThreadListSection({
       archived: thread.archived,
@@ -206,7 +208,9 @@ export function buildRailModel(
 
   const attentionThreads = sortedViews.filter(
     (v) =>
-      v.pendingApprovals > 0 || v.thread.has_pending_approval || isAttentionStatus(v.rowStatus),
+      v.pendingApprovals > 0 ||
+      v.thread.has_pending_approval ||
+      (isAttentionStatus(v.rowStatus) && !v.isSeenFailure),
   );
 
   const viewsByWorkspace = new Map<WorkspaceId, ThreadRowView[]>();

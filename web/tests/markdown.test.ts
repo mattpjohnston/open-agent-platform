@@ -88,7 +88,7 @@ describe("markdown safe static-HTML renderer (P1-23, CSP, Opus/Astra hardening)"
 
   it("renders local filesystem paths as data-copy-path buttons, never target=_blank links", () => {
     const md =
-      "See [ThreadView](/abs/path.ts:42) and bare /home/matt/repo/app.tsx:108 " +
+      "See [ThreadView](/abs/path.ts:42) and bare /workspace/repo/app.tsx:108 " +
       "or [ext](https://example.com).";
     const container = document.createElement("div");
     container.innerHTML = renderMarkdownToSafeHtml(md);
@@ -96,7 +96,7 @@ describe("markdown safe static-HTML renderer (P1-23, CSP, Opus/Astra hardening)"
     const pathBtns = container.querySelectorAll<HTMLButtonElement>("[data-copy-path]");
     expect(pathBtns).toHaveLength(2);
     expect(pathBtns[0]?.dataset.copyPath).toBe("/abs/path.ts:42");
-    expect(pathBtns[1]?.dataset.copyPath).toBe("/home/matt/repo/app.tsx:108");
+    expect(pathBtns[1]?.dataset.copyPath).toBe("/workspace/repo/app.tsx:108");
 
     const anchors = container.querySelectorAll("a");
     expect(anchors).toHaveLength(1);

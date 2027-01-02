@@ -297,8 +297,8 @@ Both `crates/oap-domain` and `web/src/runtime/store.ts` enforce identical determ
    9. `failed` (latest turn failed)
    10. `limited` (provider quota or rate limit reached)
    11. `ready` (idle)
-2. **Seen-failure settling:** If the raw execution status is `failed` and `has_unseen_failure === false` (the user visited the thread at or after `last_failure_at_ms`), the resolved row status settles to `ready`.
-3. **Visual receding (`shouldRecedeThreadListRow`):** A thread row recedes in contrast when it is NOT selected, NOT unread (`!has_unseen_completion && !has_unseen_failure`), NOT `woke`, and its resolved row status is one of `preparing`, `working`, `waiting`, `ready`, or `approval`. Pending approvals remain prominently surfaced in the top `Needs Attention` strip until resolved.
+2. **Seen-failure attention separation:** Visiting a failed thread sets `has_unseen_failure = false` (attention state) without overwriting `status: "failed"` (execution outcome). Seen failures leave the `Needs Attention` strip and switch from loud danger styling to a muted `Failed` badge while keeping `status === "failed"`.
+3. **Visual receding (`shouldRecedeThreadListRow`):** A thread row recedes in contrast when it is NOT selected, NOT unread (`!has_unseen_completion && !has_unseen_failure`), NOT `woke`, and its resolved row status is one of `preparing`, `working`, `waiting`, `ready`, seen `failed`, or `approval`. Unseen failures (`has_unseen_failure === true`) remain high contrast, and pending approvals remain prominently surfaced in the top `Needs Attention` strip until resolved.
 4. **Section precedence (`ThreadSection`):** `archived` → `snoozed` → `settled` → `pinned` → `working` (only when `workingShelfEnabled && group_id == null && status ∈ {preparing, working, waiting}`) → `active`.
 
 ---
@@ -885,7 +885,7 @@ Requests immediate cancellation of the active turn (`Esc Esc` in UI). Dispatched
   ```
 
 #### 12. `thread.set_triage` (Mutating)
-Updates thread triage, snooze, visit state, title, `interaction_mode` (`build`/`plan`), or `activity_verbosity`. Setting `snoozed: false` clears `snoozed_until_ms`. Setting `mark_visited: true` updates `last_visited_at_ms` to server time, clearing `has_unseen_completion` and `has_unseen_failure` (triggering seen-failure settling). Setting `interaction_mode: "plan"` fails closed with `invalid_params` if the thread's harness does not support plan mode.
+Updates thread triage, snooze, visit state, title, `interaction_mode` (`build`/`plan`), or `activity_verbosity`. Setting `snoozed: false` clears `snoozed_until_ms`. Setting `mark_visited: true` updates `last_visited_at_ms` to server time, clearing `has_unseen_completion` and `has_unseen_failure` without erasing a `failed` execution status. Setting `interaction_mode: "plan"` fails closed with `invalid_params` if the thread's harness does not support plan mode.
 - **Params:**
   ```ts
   export interface ThreadSetTriageParams {

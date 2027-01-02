@@ -103,13 +103,10 @@ export interface ThreadRowStatusInput {
 }
 
 /**
- * Seen-failure settling: once the user visits a failed thread (`!hasUnseenFailure`),
- * the row status settles visually to `ready` so stale failures do not shout indefinitely.
+ * Returns the honest execution row status without mutating a seen `failed` outcome into `ready`.
+ * Visual quieting for seen failures is handled separately via `shouldRecedeThreadListRow`.
  */
 export function resolveThreadListRowStatus(input: ThreadRowStatusInput): ThreadStatus {
-  if (input.status === "failed" && !input.hasUnseenFailure) {
-    return "ready";
-  }
   return input.status;
 }
 
@@ -122,9 +119,10 @@ export interface ThreadRecedeInput {
 }
 
 /**
- * Attention hygiene (`shouldRecedeThreadListRow`): busy or already-read rows intentionally
- * step back in visual contrast while selected, unread, woke, pending-approval, input, action,
- * request, unseen-failed, limited, and connection-degraded rows stay high contrast.
+ * Attention hygiene (`shouldRecedeThreadListRow`): busy, idle, or already-seen failed rows
+ * intentionally step back in visual contrast while selected, unread (including unseen failures),
+ * woke, pending-approval, input, action, request, limited, and connection-degraded rows stay
+ * high contrast.
  */
 export function shouldRecedeThreadListRow(input: ThreadRecedeInput): boolean {
   if (input.isSelected || input.hasUnseenCompletion || input.hasUnseenFailure || input.woke) {
@@ -134,7 +132,8 @@ export function shouldRecedeThreadListRow(input: ThreadRecedeInput): boolean {
     input.rowStatus === "preparing" ||
     input.rowStatus === "working" ||
     input.rowStatus === "waiting" ||
-    input.rowStatus === "ready"
+    input.rowStatus === "ready" ||
+    input.rowStatus === "failed"
   );
 }
 

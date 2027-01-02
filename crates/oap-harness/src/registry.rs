@@ -18,7 +18,7 @@ use crate::codex::CodexHarness;
 use crate::mock::{MockHarness, MockHarnessConfig};
 use crate::native::NativeHarness;
 use crate::pi::PiHarness;
-use crate::traits::{Harness, HarnessError, HarnessProbe, probe_binary};
+use crate::traits::{Harness, HarnessError, HarnessProbe, find_in_path_env, probe_binary};
 
 const RESERVED_BUILTIN_HARNESS_IDS: &[&str] = &[
     "mock", "claude", "codex", "pi", "native", "opencode", "agy", "copilot", "freehand",
@@ -315,6 +315,7 @@ pub struct HarnessRegistry {
     by_id: HashMap<String, Arc<dyn Harness>>,
     custom_configs: Vec<CustomAcpConfig>,
     custom_config_error: Option<CustomHarnessesLoadError>,
+    acp_search_path: Option<OsString>,
     has_native: bool,
 }
 
@@ -412,8 +413,17 @@ impl HarnessRegistry {
             by_id,
             custom_configs: accepted_custom,
             custom_config_error: None,
+            acp_search_path: None,
             has_native: false,
         }
+    }
+
+    /// Overrides the `PATH` searched when automatically resolving an implicit [`HarnessKind::Acp`]
+    /// binary (useful for deterministic isolated tests without mutating process `PATH`).
+    #[must_use]
+    pub fn with_acp_search_path(mut self, path: impl Into<OsString>) -> Self {
+        self.acp_search_path = Some(path.into());
+        self
     }
 
     /// Registers the quarantined Stage 2 [`NativeHarness`] (excluded from Stage 1 defaults).
@@ -465,6 +475,30 @@ impl HarnessRegistry {
         self.get(kind)
     }
 
+    /// Resolves the concrete ACP `harness_id` selected when [`HarnessKind::Acp`] is requested
+    /// without an explicit `harness_id` (`opencode`, `agy`, `copilot`, `freehand`, or a configured
+    /// custom ACP entry). Returns `None` if an explicit `HarnessKind::Acp` override adapter is
+    /// registered or no ACP CLI is available on `PATH`.
+    pub fn resolve_default_acp_id(&self) -> Option<String> {
+        if self.adapters.contains_key(&HarnessKind::Acp) {
+            return None;
+        }
+        let search = self.acp_search_path.as_deref();
+        for (id, _, variant) in BUILTIN_ACP_VARIANTS {
+            if find_in_path_env(variant.binary(), search).is_some() && self.by_id.contains_key(id) {
+                return Some(id.to_owned());
+            }
+        }
+        for cfg in &self.custom_configs {
+            if find_in_path_env(cfg.binary.trim(), search).is_some()
+                && self.by_id.contains_key(&cfg.id)
+            {
+                return Some(cfg.id.clone());
+            }
+        }
+        None
+    }
+
     /// Returns the registered adapter for `kind`.
     ///
     /// For [`HarnessKind::Acp`] without an explicit `harness_id`, resolves dynamically to the
@@ -475,21 +509,10 @@ impl HarnessRegistry {
             return Ok(Arc::clone(adapter));
         }
         if kind == HarnessKind::Acp {
-            for (id, _, variant) in BUILTIN_ACP_VARIANTS {
-                let probe = probe_binary(HarnessKind::Acp, variant.binary(), kind.capabilities());
-                if probe.available
-                    && let Some(adapter) = self.by_id.get(id)
-                {
-                    return Ok(Arc::clone(adapter));
-                }
-            }
-            for cfg in &self.custom_configs {
-                let probe = probe_binary(HarnessKind::Acp, cfg.binary.trim(), kind.capabilities());
-                if probe.available
-                    && let Some(adapter) = self.by_id.get(&cfg.id)
-                {
-                    return Ok(Arc::clone(adapter));
-                }
+            if let Some(id) = self.resolve_default_acp_id()
+                && let Some(adapter) = self.by_id.get(&id)
+            {
+                return Ok(Arc::clone(adapter));
             }
             return Err(HarnessError::Unavailable(
                 "no ACP agent CLI found on PATH; install an ACP CLI or specify harness_id",
@@ -531,7 +554,7 @@ impl HarnessRegistry {
                 display_name,
                 HarnessKind::Acp,
                 variant.binary(),
-                acp_caps,
+                variant.capabilities(),
             ));
         }
         for cfg in &self.custom_configs {

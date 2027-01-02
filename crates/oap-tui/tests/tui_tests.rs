@@ -20,8 +20,8 @@ use oap_domain::{
 use oap_protocol::{DiffGetResult, ThreadCreateResult};
 use oap_tui::{
     ActionOutcome, AppAction, AppState, BackendEvent, FocusPane, MainView, MockCall,
-    MockTuiBackend, Overlay, Palette, PanicHookGuard, ScrollMode, ShellOutput, TuiTheme,
-    encode_osc52_clipboard, execute_backend_action, generate_command_id, render,
+    MockTuiBackend, Overlay, Palette, PanicHookGuard, ScrollMode, ShellOutput, TriageBucket,
+    TuiTheme, encode_osc52_clipboard, execute_backend_action, generate_command_id, render,
     restore_terminal_to_writer, run_bounded_shell, truncate_to_width,
 };
 use ratatui::Terminal;
@@ -819,4 +819,40 @@ async fn diff_rejects_wrong_identity_scope_and_late_same_scope_response() {
     );
     let _ = state.handle_key(key(KeyCode::Char('s')));
     assert!(state.diff_state().is_none());
+}
+
+#[test]
+fn triage_buckets_separate_unseen_failure_attention_from_seen_failure_status() {
+    let mut unseen_fail = sample_thread("thr_unseen_fail", "Unseen failure", ThreadStatus::Failed);
+    unseen_fail.has_unseen_failure = true;
+
+    let mut seen_fail = sample_thread("thr_seen_fail", "Seen failure", ThreadStatus::Failed);
+    seen_fail.has_unseen_failure = false;
+
+    let mut state = AppState::new(TuiTheme::Dark);
+    let _ = state.apply_backend_event(BackendEvent::Snapshot {
+        event_log_id: EventLogId::new("log_fail_triage").unwrap(),
+        latest_seq: 1,
+        projects: vec![sample_project()],
+        workspaces: vec![sample_workspace()],
+        threads: vec![unseen_fail, seen_fail],
+        approvals: vec![],
+    });
+
+    let sections = state.triage_sections();
+    let attn_ids: Vec<&str> = sections
+        .iter()
+        .find(|(bucket, _)| *bucket == TriageBucket::NeedsAttention)
+        .map(|(_, threads)| threads.iter().map(|t| t.id.as_str()).collect())
+        .unwrap_or_default();
+    let recent_threads: Vec<&Thread> = sections
+        .iter()
+        .find(|(bucket, _)| *bucket == TriageBucket::Recent)
+        .map(|(_, threads)| threads.clone())
+        .unwrap_or_default();
+
+    assert_eq!(attn_ids, vec!["thr_unseen_fail"]);
+    assert_eq!(recent_threads.len(), 1);
+    assert_eq!(recent_threads[0].id.as_str(), "thr_seen_fail");
+    assert_eq!(recent_threads[0].status, ThreadStatus::Failed);
 }
