@@ -143,7 +143,7 @@ Owns every core value type, state machine, and decision rule with zero I/O:
 - Opens every database with:
   - `PRAGMA journal_mode = WAL;`
   - `PRAGMA foreign_keys = ON;`
-  - `PRAGMA synchronous = NORMAL;`
+  - `PRAGMA synchronous = FULL;` *(plus `PRAGMA fullfsync = ON;` on macOS for `F_FULLFSYNC` drive-cache flushes, requesting full storage sync on commit for externally consequential receipts and outbox intents; clean close runs a best-effort `PRAGMA wal_checkpoint(TRUNCATE)` without waiting for busy locks)*
   - `PRAGMA busy_timeout = 5000;`
 - **Atomic `EventSink` (`BEGIN IMMEDIATE`):** Each accepted `Orchestrator::decide` output commits in a **single** SQLite write transaction:
   1. Checks `command_receipts` by `command_id`: if present with matching `(method, payload_sha256)`, returns the cached receipt without inserting events or effects; if payload differs, returns `Conflict`.

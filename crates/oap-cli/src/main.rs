@@ -412,8 +412,10 @@ struct BinaryProbe {
 #[derive(Debug, Serialize)]
 struct SqliteReport {
     ok: bool,
+    read_only_probe: bool,
     journal_mode: String,
     foreign_keys: bool,
+    synchronous: Option<String>,
     event_log_id: Option<String>,
     latest_seq: Option<u64>,
     error: Option<String>,
@@ -705,19 +707,24 @@ fn run_pair(args: PairArgs) -> Result<(), String> {
 
 fn run_doctor(args: &DoctorArgs) -> Result<(), String> {
     let git = probe_git();
+    let attempted_read_only_probe = args.db.as_deref().is_some_and(Path::exists);
     let sqlite = match check_sqlite_health(args.db.as_deref()) {
         Ok(rep) => SqliteReport {
             ok: rep.ok,
+            read_only_probe: rep.read_only_probe,
             journal_mode: rep.journal_mode,
             foreign_keys: rep.foreign_keys,
+            synchronous: rep.synchronous,
             event_log_id: Some(rep.event_log_id),
             latest_seq: Some(rep.latest_seq),
             error: None,
         },
         Err(err) => SqliteReport {
             ok: false,
+            read_only_probe: attempted_read_only_probe,
             journal_mode: String::new(),
             foreign_keys: false,
+            synchronous: None,
             event_log_id: None,
             latest_seq: None,
             error: Some(err.to_string()),
@@ -826,12 +833,29 @@ fn print_doctor_human(report: &DoctorReport) {
         "  git:        {}",
         report.git.version.as_deref().unwrap_or("missing")
     );
-    println!(
-        "  sqlite:     {} (journal={}, foreign_keys={})",
-        if report.sqlite.ok { "ok" } else { "error" },
-        report.sqlite.journal_mode,
-        report.sqlite.foreign_keys
-    );
+    if let Some(err) = report.sqlite.error.as_deref() {
+        let mode = if report.sqlite.read_only_probe {
+            "read_only"
+        } else {
+            "initialized"
+        };
+        println!("  sqlite:     error (probe={mode}, {err})");
+    } else if report.sqlite.read_only_probe {
+        println!(
+            "  sqlite:     {} (probe=read_only, journal={}, connection_foreign_keys={})",
+            if report.sqlite.ok { "ok" } else { "error" },
+            report.sqlite.journal_mode,
+            report.sqlite.foreign_keys
+        );
+    } else {
+        println!(
+            "  sqlite:     {} (probe=initialized, journal={}, connection_foreign_keys={}, connection_synchronous={})",
+            if report.sqlite.ok { "ok" } else { "error" },
+            report.sqlite.journal_mode,
+            report.sqlite.foreign_keys,
+            report.sqlite.synchronous.as_deref().unwrap_or("unknown")
+        );
+    }
     if report.pq_pairing.enabled {
         let state = match report.pq_pairing.ok {
             Some(true) => "ok",

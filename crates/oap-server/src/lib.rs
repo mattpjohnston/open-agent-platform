@@ -199,12 +199,21 @@ impl OapServer {
 /// SQLite health diagnostic returned to `oap doctor`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqliteHealthReport {
-    /// Whether SQLite WAL, `foreign_keys`, and FTS5 are operational.
+    /// Whether the SQLite probe succeeded: verifies `journal_mode == "wal"` on a
+    /// `read_only_probe` of an existing database, or `foreign_keys` and `synchronous == "full"`
+    /// on an initialized writable/in-memory probe connection.
     pub ok: bool,
+    /// Whether `check_sqlite_health` opened an existing database via a non-locking read-only
+    /// probe connection (connection-local writer pragmas cannot be inferred in this mode).
+    pub read_only_probe: bool,
     /// Active journal mode reported by SQLite.
     pub journal_mode: String,
-    /// Whether `PRAGMA foreign_keys = ON` is enforced on this connection.
+    /// Whether `PRAGMA foreign_keys = ON` is active on this probe connection.
     pub foreign_keys: bool,
+    /// Connection-local `PRAGMA synchronous` durability mode verified on an initialized probe
+    /// connection (`None` when `read_only_probe` is `true`, because `synchronous` is per-connection
+    /// and does not reflect a live server writer's setting).
+    pub synchronous: Option<String>,
     /// Active event log epoch identifier.
     pub event_log_id: String,
     /// Latest committed event sequence number.
@@ -237,15 +246,20 @@ pub fn check_sqlite_health(db_path: Option<&Path>) -> Result<SqliteHealthReport,
     let pragmas = store.pragmas()?;
     let latest_seq = store.latest_seq()?;
     let _ = store.search_threads("health_probe", 1)?;
-    let ok = if read_only {
-        pragmas.journal_mode == "wal"
+    let (ok, synchronous) = if read_only {
+        (pragmas.journal_mode == "wal", None)
     } else {
-        pragmas.foreign_keys
+        (
+            pragmas.foreign_keys && pragmas.synchronous == "full",
+            Some(pragmas.synchronous),
+        )
     };
     Ok(SqliteHealthReport {
         ok,
+        read_only_probe: read_only,
         journal_mode: pragmas.journal_mode,
         foreign_keys: pragmas.foreign_keys,
+        synchronous,
         event_log_id: store.event_log_id().as_str().to_owned(),
         latest_seq,
     })

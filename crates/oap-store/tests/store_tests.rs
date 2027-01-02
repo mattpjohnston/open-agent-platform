@@ -66,6 +66,8 @@ fn file_backed_sqlite_enforces_wal_foreign_keys_busy_timeout_and_persists_log_ep
         let pragmas = store.pragmas().unwrap();
         assert_eq!(pragmas.journal_mode, "wal");
         assert!(pragmas.foreign_keys);
+        assert_eq!(pragmas.synchronous, "full");
+        assert_eq!(pragmas.fullfsync, cfg!(target_os = "macos"));
         assert_eq!(pragmas.busy_timeout_ms, 5000);
 
         let reg = DomainCommand::RegisterProject {
@@ -2371,4 +2373,134 @@ fn clear_native_session_id_and_atomic_trust_grant_rollback() -> Result<(), Store
         Some(("cafebabe".to_owned(), 41))
     );
     Ok(())
+}
+
+#[test]
+fn clean_close_checkpoints_wal_to_main_db_and_handles_active_read_only_snapshot() {
+    let mem = SqliteEventStore::open_in_memory().unwrap();
+    let mem_pragmas = mem.pragmas().unwrap();
+    assert_eq!(mem_pragmas.synchronous, "full");
+    assert_eq!(mem_pragmas.fullfsync, cfg!(target_os = "macos"));
+
+    // 1. Uncontested clean close flushes WAL into the main DB file and truncates `-wal` to 0 bytes
+    //    even while a second idle connection stays open (which prevents SQLite's last-connection
+    //    auto-checkpoint, proving `Drop`'s explicit `wal_checkpoint(TRUNCATE)` actually ran).
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("durable.db");
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = std::path::PathBuf::from(wal_os);
+
+    let idle_conn = {
+        let mut store = SqliteEventStore::open_exclusive(&db_path).unwrap();
+        let pragmas = store.pragmas().unwrap();
+        assert_eq!(pragmas.journal_mode, "wal");
+        assert!(pragmas.foreign_keys);
+        assert_eq!(pragmas.synchronous, "full");
+        assert_eq!(pragmas.fullfsync, cfg!(target_os = "macos"));
+
+        // Keep an initialized idle reader attached across writer drop without holding an active
+        // read transaction mark.
+        let idle_conn = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        let initial_projects: i64 = idle_conn
+            .query_row("SELECT COUNT(*) FROM projects", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(initial_projects, 0);
+
+        execute_cmd(
+            &mut store,
+            DomainCommand::RegisterProject {
+                command_id: cid("cmd_wal_flush_1"),
+                project_id: pid("proj_wal"),
+                default_workspace_id: wid("ws_wal"),
+                root_path: "/repos/wal-flush".to_owned(),
+                name: Some("WalFlush".to_owned()),
+                default_trust_mode: None,
+                default_harness: None,
+                harness_id: None,
+            },
+            b"wal-flush-1",
+            1_000,
+        );
+        let wal_len_while_open = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+        assert!(
+            wal_len_while_open > 0,
+            "expected non-empty WAL before clean close"
+        );
+        idle_conn
+    };
+
+    let wal_len_after_close = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+    assert_eq!(
+        wal_len_after_close, 0,
+        "explicit Drop wal_checkpoint(TRUNCATE) must truncate the WAL even while an idle reader stays open"
+    );
+
+    // Copying ONLY the main `.db` file (without `-wal` or `-shm`) while `idle_conn` is still open
+    // preserves every committed row.
+    let isolated_dir = TempDir::new().unwrap();
+    let isolated_db = isolated_dir.path().join("isolated.db");
+    std::fs::copy(&db_path, &isolated_db).unwrap();
+    let isolated_ro = SqliteEventStore::open_read_only(&isolated_db).unwrap();
+    assert_eq!(isolated_ro.latest_seq().unwrap(), 2);
+    assert_eq!(isolated_ro.load_snapshot().unwrap().projects.len(), 1);
+    drop(isolated_ro);
+    drop(idle_conn);
+
+    // 2. Clean close while a read-only connection holds an active snapshot succeeds without waiting
+    //    on the 5s `busy_timeout`, preserving consistency for both the active reader and subsequent
+    //    opens.
+    let db_path2 = tmp.path().join("contested_close.db");
+    let (reader, drop_elapsed) = {
+        let mut store = SqliteEventStore::open_exclusive(&db_path2).unwrap();
+        execute_cmd(
+            &mut store,
+            DomainCommand::RegisterProject {
+                command_id: cid("cmd_wal_contested_1"),
+                project_id: pid("proj_contested"),
+                default_workspace_id: wid("ws_contested"),
+                root_path: "/repos/wal-contested".to_owned(),
+                name: Some("Contested".to_owned()),
+                default_trust_mode: None,
+                default_harness: None,
+                harness_id: None,
+            },
+            b"wal-contested-1",
+            2_000,
+        );
+
+        let reader = rusqlite::Connection::open_with_flags(
+            &db_path2,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        reader.execute_batch("BEGIN;").unwrap();
+        let count_before_drop: i64 = reader
+            .query_row("SELECT COUNT(*) FROM projects", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count_before_drop, 1);
+
+        let drop_start = std::time::Instant::now();
+        drop(store);
+        (reader, drop_start.elapsed())
+    };
+
+    assert!(
+        drop_elapsed < std::time::Duration::from_secs(2),
+        "contested Drop must not wait on the 5000ms busy_timeout (elapsed: {drop_elapsed:?})"
+    );
+    let count_after_drop: i64 = reader
+        .query_row("SELECT COUNT(*) FROM projects", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count_after_drop, 1);
+    reader.execute_batch("COMMIT;").unwrap();
+    drop(reader);
+
+    let reopened = SqliteEventStore::open_exclusive(&db_path2).unwrap();
+    assert_eq!(reopened.pragmas().unwrap().synchronous, "full");
+    assert_eq!(reopened.load_snapshot().unwrap().projects.len(), 1);
 }
