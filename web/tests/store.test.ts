@@ -142,16 +142,18 @@ describe("ThreadListStatus 13-state precedence, settling, receding & section pla
     expect(resolveThreadListStatus({})).toBe("ready");
   });
 
-  it("settles seen failures to ready while preserving unseen failures", () => {
+  it("preserves honest failed row status for both unseen and seen failures", () => {
     expect(resolveThreadListRowStatus({ status: "failed", hasUnseenFailure: true })).toBe("failed");
-    expect(resolveThreadListRowStatus({ status: "failed", hasUnseenFailure: false })).toBe("ready");
+    expect(resolveThreadListRowStatus({ status: "failed", hasUnseenFailure: false })).toBe(
+      "failed",
+    );
     expect(resolveThreadListRowStatus({ status: "approval", hasUnseenFailure: false })).toBe(
       "approval",
     );
   });
 
   it("applies shouldRecedeThreadListRow accurately across attention and busy states", () => {
-    for (const status of ["preparing", "working", "waiting", "ready"] as const) {
+    for (const status of ["preparing", "working", "waiting", "ready", "failed"] as const) {
       expect(
         shouldRecedeThreadListRow({
           rowStatus: status,
@@ -184,6 +186,15 @@ describe("ThreadListStatus 13-state precedence, settling, receding & section pla
     ).toBe(false);
     expect(
       shouldRecedeThreadListRow({
+        rowStatus: "failed",
+        isSelected: false,
+        hasUnseenCompletion: false,
+        hasUnseenFailure: true,
+        woke: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldRecedeThreadListRow({
         rowStatus: "working",
         isSelected: false,
         hasUnseenCompletion: false,
@@ -192,13 +203,12 @@ describe("ThreadListStatus 13-state precedence, settling, receding & section pla
       }),
     ).toBe(false);
 
-    // Interactive approval/input/action/request/failed/limited/connection states stay high contrast (P1-08).
+    // Interactive approval/input/action/request/limited/connection states stay high contrast (P1-08).
     for (const status of [
       "approval",
       "input",
       "action",
       "request",
-      "failed",
       "limited",
       "connecting",
       "reconnecting",

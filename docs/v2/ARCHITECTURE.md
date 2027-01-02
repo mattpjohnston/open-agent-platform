@@ -113,7 +113,7 @@ Owns every core value type, state machine, and decision rule with zero I/O:
   - `TrustMode`: `NativeLocal` | `VaultSandbox`
   - `WorkspaceKind`: `LocalDir` | `GitWorktree` | `ContainerSandbox` | `CloudOrb`
   - `ThreadStatus` (13 states in strict precedence): `Approval` > `Input` > `Action` > `Request` > `Connecting` > `Reconnecting` > `Offline` > `Waiting` > `Preparing` > `Working` > `Failed` > `Limited` > `Ready`
-    - Includes pure `resolve_row_status(...)` implementing **seen-failure settling** (`Failed` with `!has_unseen_failure` settles visually to `Ready`) and `should_recede_row(...)` implementing **visual receding** for busy (`Preparing`/`Working`/`Waiting`) and already-read (`Ready`/`Approval` with `!is_unread && !is_woke`) rows.
+    - Includes pure `resolve_row_status(...)` (preserving honest `Failed` status when seen rather than mutating it to `Ready`) and `should_recede_row(...)` implementing **visual receding** for busy (`Preparing`/`Working`/`Waiting`), `Ready`, seen `Failed`, and `Approval` rows when `!is_selected && !is_unread && !is_woke`.
   - `ThreadSection`: `Pinned` | `Active` | `Working` | `Snoozed` | `Settled` | `Archived` (precedence: `Archived` → `Snoozed` → `Settled` → `Pinned` → `Working` [when working shelf enabled and ungrouped] → `Active`).
   - `ActivityVerbosity`: `All` | `HideSuccessful` | `HideAll` | `Zen`
   - `DeliveryMode`: `Steer` | `Queue`
@@ -251,7 +251,7 @@ Single binary exposing human-friendly and `--json` scriptable subcommands (see *
 - **Styling:** Modern native CSS (`@layer`, `light-dark()`, `oklch()`, container queries); self-hosted Paper Mono (`/fonts/paper.woff2`) for timestamps, IDs, commands, logs, and diffs, paired with Instrument Sans (`/fonts/sans.woff2`) for prose; zero external CDNs, zero inline scripts/styles, zero runtime CSS-in-JS.
 - **Structure (modular; no monolith `App.tsx`):**
   - `web/src/generated/`. `ts-rs` exported protocol types (`protocol.ts`).
-  - `web/src/runtime/`. `connection.ts` (`connected` handshake gate, `10 ms` coalesced micro-batching via Solid 2.0 single-microtask batching / `flush()`, `45 s` stall watchdog, `20 s` `visibilitychange`/`online` foreground resync, `(seq, event_log_id)` dual cursor, zero mutation auto-replay), `store.ts` (fine-grained Solid store + O(1) ID `Map` indexes + 13-state `ThreadStatus` precedence + seen-failure settling + `shouldRecedeThreadListRow` + `approval.resolved` cross-client dismissal), `drafts.ts` (per-thread `localStorage` drafts with 3-way cross-tab merge and `composerDraftClearedKeys` guard), `snoozeClock.ts` (exact-deadline coalesced wake timer).
+  - `web/src/runtime/`. `connection.ts` (`connected` handshake gate, `10 ms` coalesced micro-batching via Solid 2.0 single-microtask batching / `flush()`, `45 s` stall watchdog, `20 s` `visibilitychange`/`online` foreground resync, `(seq, event_log_id)` dual cursor, zero mutation auto-replay), `store.ts` (fine-grained Solid store + O(1) ID `Map` indexes + 13-state `ThreadStatus` precedence + seen-failure attention separation + `shouldRecedeThreadListRow` + `approval.resolved` cross-client dismissal), `drafts.ts` (per-thread `localStorage` drafts with 3-way cross-tab merge and `composerDraftClearedKeys` guard), `snoozeClock.ts` (exact-deadline coalesced wake timer).
   - `web/src/components/`. Focused components (`WorkspaceRail`, `ThreadView`, `DiffPane`, `PtyDrawer`, `CommandPalette`).
 
 ### 2.11 `apps/desktop/`, unified thin Tauri 2 desktop and mobile shell contract

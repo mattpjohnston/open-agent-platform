@@ -200,6 +200,24 @@ impl HarnessKind {
             },
         }
     }
+
+    /// Returns the declarative orchestration capabilities for this harness backend, refined by
+    /// explicit `harness_id` when a specific ACP variant exposes narrower capabilities (such as
+    /// `"freehand"`).
+    pub fn capabilities_for(self, harness_id: Option<&str>) -> HarnessCapabilities {
+        if self == Self::Acp
+            && harness_id.is_some_and(|id| id.trim().eq_ignore_ascii_case("freehand"))
+        {
+            return HarnessCapabilities {
+                supports_steer: false,
+                supports_resume: true,
+                supports_fork: false,
+                supports_permission_mediation: false,
+                supports_plan_mode: false,
+            };
+        }
+        self.capabilities()
+    }
 }
 
 /// Execution priority class enforcing strict `Craft > Chore` precedence.
@@ -375,21 +393,21 @@ impl ThreadStatus {
         Self::Ready
     }
 
-    /// Applies seen-failure settling: a `Failed` thread whose failure has been seen
-    /// (`!has_unseen_failure`) settles visually to `Ready`.
-    pub const fn resolve_row_status(raw: Self, has_unseen_failure: bool) -> Self {
-        if matches!(raw, Self::Failed) && !has_unseen_failure {
-            Self::Ready
-        } else {
-            raw
-        }
+    /// Returns the execution row status without overwriting a `Failed` outcome when seen.
+    ///
+    /// Seen attention state (`!has_unseen_failure`) quiets visual emphasis via
+    /// [`Self::should_recede_row`] while preserving the honest `Failed` status.
+    pub const fn resolve_row_status(raw: Self, _has_unseen_failure: bool) -> Self {
+        raw
     }
 
     /// Returns `true` when a thread list row should recede in visual contrast.
     ///
-    /// A row recedes when it is neither selected, unread, nor woke, and its resolved status
-    /// is busy (`Preparing`, `Working`, `Waiting`), `Ready`, or `Approval` (pending approvals
-    /// remain surfaced in the top Needs Attention strip).
+    /// A row recedes when it is neither selected, unread (`has_unseen_completion ||
+    /// has_unseen_failure`), nor woke, and its resolved status is busy (`Preparing`, `Working`,
+    /// `Waiting`), `Ready`, seen `Failed`, or `Approval` (pending approvals remain surfaced in
+    /// the top Needs Attention strip). Unseen failures remain high contrast because `is_unread`
+    /// is `true`.
     pub const fn should_recede_row(
         resolved_status: Self,
         is_selected: bool,
@@ -401,7 +419,12 @@ impl ThreadStatus {
         }
         matches!(
             resolved_status,
-            Self::Preparing | Self::Working | Self::Waiting | Self::Ready | Self::Approval
+            Self::Preparing
+                | Self::Working
+                | Self::Waiting
+                | Self::Ready
+                | Self::Failed
+                | Self::Approval
         )
     }
 }

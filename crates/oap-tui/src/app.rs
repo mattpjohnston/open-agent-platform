@@ -2412,7 +2412,6 @@ fn classify_triage_bucket(
                 | ThreadStatus::Input
                 | ThreadStatus::Action
                 | ThreadStatus::Request
-                | ThreadStatus::Failed
         )
         || thread.has_unseen_failure
         || thread.woke

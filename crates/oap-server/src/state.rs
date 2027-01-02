@@ -512,6 +512,112 @@ impl AppState {
         self.decide_and_commit_with_outbox_ack(cmd, payload_sha256, None, encode_wire_response)
     }
 
+    /// Resolves implicit `HarnessKind::Acp` requests (`harness_id: None`) to the concrete default
+    /// ACP adapter ID inside the single store lock before `Orchestrator::decide` runs, ensuring
+    /// variant-specific capability guards (such as `FreeHand`'s lack of steering) apply atomically
+    /// and the resolved adapter identity is persisted on the project/thread/turn.
+    fn resolve_implicit_acp_identities(
+        &self,
+        snapshot: &mut oap_domain::DomainSnapshot,
+        cmd: &mut DomainCommand,
+    ) {
+        let is_blank = |id: &Option<String>| id.as_deref().map(str::trim).is_none_or(str::is_empty);
+        match cmd {
+            DomainCommand::RegisterProject {
+                default_harness,
+                harness_id,
+                ..
+            } => {
+                if is_blank(harness_id) && *default_harness == Some(oap_domain::HarnessKind::Acp) {
+                    *harness_id = self.harnesses.resolve_default_acp_id();
+                }
+            }
+            DomainCommand::CreateThread {
+                workspace_id,
+                harness,
+                harness_id,
+                ..
+            } => {
+                if is_blank(harness_id)
+                    && let Some(project) = snapshot
+                        .workspaces
+                        .get(workspace_id)
+                        .and_then(|ws| snapshot.projects.get(&ws.project_id))
+                {
+                    let inherited_id = if harness.is_some_and(|h| h != project.default_harness) {
+                        None
+                    } else {
+                        project.harness_id.as_deref()
+                    };
+                    let effective_harness = harness.unwrap_or(project.default_harness);
+                    if effective_harness == oap_domain::HarnessKind::Acp && inherited_id.is_none() {
+                        *harness_id = self.harnesses.resolve_default_acp_id();
+                    }
+                }
+            }
+            DomainCommand::SendPrompt {
+                thread_id,
+                delivery_mode,
+                harness,
+                harness_id,
+                ..
+            } => {
+                if let Some(thread) = snapshot.threads.get_mut(thread_id)
+                    && thread.harness == oap_domain::HarnessKind::Acp
+                    && thread.harness_id.is_none()
+                {
+                    thread.harness_id = self.harnesses.resolve_default_acp_id();
+                }
+                if is_blank(harness_id) && *harness == Some(oap_domain::HarnessKind::Acp) {
+                    let will_enqueue = *delivery_mode == oap_domain::DeliveryMode::Queue
+                        && (snapshot.pending_checkpoints.contains(thread_id)
+                            || snapshot.active_turn_for(thread_id).is_some());
+                    let prev_is_pinned_acp = snapshot.threads.get(thread_id).is_some_and(|t| {
+                        let (mut eff_kind, mut eff_id) = (t.harness, t.harness_id.clone());
+                        if will_enqueue {
+                            for q in t.queue.iter().filter(|q| {
+                                matches!(
+                                    q.state,
+                                    oap_domain::QueuedTurnState::Queued
+                                        | oap_domain::QueuedTurnState::Starting
+                                )
+                            }) {
+                                let next_kind = q
+                                    .harness_id
+                                    .as_deref()
+                                    .map(oap_domain::HarnessKind::from_harness_id)
+                                    .or(q.harness)
+                                    .unwrap_or(eff_kind);
+                                let next_id = if let Some(hid) = q.harness_id.clone() {
+                                    Some(hid)
+                                } else if q.harness.is_some_and(|h| h != eff_kind) {
+                                    next_kind.canonical_id().map(str::to_owned)
+                                } else {
+                                    eff_id
+                                };
+                                eff_kind = next_kind;
+                                eff_id = next_id;
+                            }
+                        }
+                        eff_kind == oap_domain::HarnessKind::Acp && eff_id.is_some()
+                    });
+                    if !prev_is_pinned_acp {
+                        *harness_id = self.harnesses.resolve_default_acp_id();
+                    }
+                }
+            }
+            DomainCommand::SteerThread { thread_id, .. } => {
+                if let Some(thread) = snapshot.threads.get_mut(thread_id)
+                    && thread.harness == oap_domain::HarnessKind::Acp
+                    && thread.harness_id.is_none()
+                {
+                    thread.harness_id = self.harnesses.resolve_default_acp_id();
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Same atomic receipt-first decision and SQLite commit as [`Self::decide_and_commit`],
     /// optionally acknowledging `complete_outbox_id` inside the exact same `BEGIN IMMEDIATE`
     /// transaction so outbox completion and domain events can never split across a crash.
@@ -573,6 +679,8 @@ impl AppState {
             }
 
             let mut snapshot = load_snapshot_for_command(&store, &cmd)?;
+            let mut cmd = cmd;
+            self.resolve_implicit_acp_identities(&mut snapshot, &mut cmd);
             let revert_blocked = match &cmd {
                 DomainCommand::CreateThread {
                     workspace_id,

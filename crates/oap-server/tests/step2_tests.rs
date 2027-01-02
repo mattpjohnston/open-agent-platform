@@ -59,6 +59,17 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
+fn git_hides_ident_size_change_in_porcelain_status(dir: &Path) -> bool {
+    let version = git(dir, &["--version"]);
+    let Some(token) = version.split_whitespace().nth(2) else {
+        return false;
+    };
+    let mut nums = token.split('.');
+    let major = nums.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let minor = nums.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    major > 2 || (major == 2 && minor >= 98)
+}
+
 fn init_git_repo() -> TempDir {
     let dir = TempDir::new().unwrap();
     git(dir.path(), &["init", "-b", "main"]);
@@ -983,7 +994,13 @@ async fn m6_workspace_create_rollback_retains_autostash_and_owner_exec_mode_drop
                         *resolution_for_hook.lock().unwrap() = Some(res_file);
                     }
                     "ident" => {
-                        fs::write(&readme, "key=$Id: precious manual notes $\n").unwrap();
+                        // Use a 40-byte payload matching the checked-out `$Id: <40-hex> $` byte
+                        // length so `git status --porcelain` stays empty across Git 2.54..=2.98.
+                        fs::write(
+                            &readme,
+                            "key=$Id: precious manual notes inside ident field $\n",
+                        )
+                        .unwrap();
                     }
                     "symlink_ident" | "symlink_ident_reftable" => {
                         fs::write(wt_path.join("link"), "docs/$Id: manual notes $").unwrap();
@@ -1012,7 +1029,21 @@ async fn m6_workspace_create_rollback_retains_autostash_and_owner_exec_mode_drop
                     }
                     _ => unreachable!(),
                 }
-                assert_eq!(git(wt_path, &["status", "--porcelain"]), "");
+                if matches!(label, "symlink_ident" | "symlink_ident_reftable") {
+                    if git_hides_ident_size_change_in_porcelain_status(wt_path) {
+                        assert_eq!(git(wt_path, &["status", "--porcelain"]), "");
+                    } else {
+                        // Compatibility exception (2027-01-02): under `core.symlinks=false`, Git
+                        // checks out the raw 9-byte `docs/$Id$` blob without smudge expansion.
+                        // Git 2.54..=2.56 (`ubuntu-26.04` CI) hides the 24-byte `$Id: ... $` edit
+                        // in `git diff` via `ident` clean filtering while `status --porcelain`
+                        // still reports `M link` due to the 9->24 byte `sd_size` change; Git 2.98+
+                        // hides it in `status --porcelain` as well (asserted above).
+                        assert_eq!(git(wt_path, &["diff"]), "");
+                    }
+                } else {
+                    assert_eq!(git(wt_path, &["status", "--porcelain"]), "");
+                }
             }));
 
         let branch_name = format!("feat/r5-{label}");
@@ -1067,7 +1098,7 @@ async fn m6_workspace_create_rollback_retains_autostash_and_owner_exec_mode_drop
             "ident" => {
                 assert_eq!(
                     fs::read_to_string(wt_path.join("README.md")).unwrap(),
-                    "key=$Id: precious manual notes $\n"
+                    "key=$Id: precious manual notes inside ident field $\n"
                 );
             }
             "symlink_ident" | "symlink_ident_reftable" => {
@@ -2980,4 +3011,489 @@ done
     assert_eq!(t2_status, Some(TurnCompletionStatus::Succeeded));
 
     srv.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn implicit_acp_auto_selecting_freehand_pins_harness_id_and_blocks_steer_without_losing_queue()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = init_git_repo();
+    let bin_dir = TempDir::new().unwrap();
+    let script = bin_dir.path().join("freehand");
+    let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_fh_auto"}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      # Hold the first turn open until cancelled so steering/queueing are exercised mid-turn.
+      ;;
+    *'"method":"session/cancel"'*)
+      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n'
+      ;;
+  esac
+done
+"#;
+    fs::write(&script, body).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut registry = HarnessRegistry::with_mock_and_custom(MockHarnessConfig::default(), vec![])
+        .with_acp_search_path(bin_dir.path());
+    registry.register_named(
+        "freehand",
+        Arc::new(AcpHarness::with_binary(
+            AcpAgentVariant::FreeHand,
+            script.to_string_lossy(),
+        )),
+    );
+    assert_eq!(
+        registry.resolve_default_acp_id().as_deref(),
+        Some("freehand")
+    );
+
+    let srv = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws).await;
+
+    // Register project with implicit ACP (`harness_id: None`) -> pins `"freehand"`.
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_fh_auto_reg").unwrap(),
+                root_path: repo.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Acp),
+                harness_id: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reg.project.harness_id.as_deref(), Some("freehand"));
+
+    // Create thread with implicit ACP (`harness_id: None`) -> persists `"freehand"`.
+    let created: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_fh_auto_tc").unwrap(),
+                workspace_id: reg.default_workspace.id,
+                title: Some("Auto FreeHand".to_owned()),
+                harness: Some(HarnessKind::Acp),
+                harness_id: None,
+                model: None,
+                interaction_mode: None,
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: Some("hold turn open".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(created.thread.harness_id.as_deref(), Some("freehand"));
+    let thread_id = created.thread.id;
+
+    // Queueing a follow-up item succeeds.
+    let queued: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "q1",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_fh_auto_q1").unwrap(),
+                thread_id: thread_id.clone(),
+                prompt: "queued follow-up".to_owned(),
+                delivery_mode: Some(DeliveryMode::Queue),
+                review_comment_ids: None,
+                interaction_mode: None,
+                harness: None,
+                harness_id: None,
+                model: None,
+                clear_model: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let queued_item_id = queued.queue_item_id.expect("expected queued item ID");
+
+    // Mid-turn steer via `thread.send` fails closed with capability error.
+    let (err_send_code, err_send_msg) = rpc_call_error_detail(
+        &mut ws,
+        "st1",
+        RpcMethod::ThreadSend,
+        serde_json::to_value(ThreadSendParams {
+            command_id: CommandId::new("cmd_fh_auto_st1").unwrap(),
+            thread_id: thread_id.clone(),
+            prompt: "try steer".to_owned(),
+            delivery_mode: Some(DeliveryMode::Steer),
+            review_comment_ids: None,
+            interaction_mode: None,
+            harness: None,
+            harness_id: None,
+            model: None,
+            clear_model: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(err_send_code, RpcErrorCode::InvalidParams);
+    assert!(
+        err_send_msg.contains("does not support mid-turn steering"),
+        "unexpected steer send error: {err_send_msg}"
+    );
+
+    // Promoting the queued item via `thread.steer` fails closed WITHOUT dropping the queued item.
+    let (err_promote_code, err_promote_msg) = rpc_call_error_detail(
+        &mut ws,
+        "st2",
+        RpcMethod::ThreadSteer,
+        serde_json::to_value(oap_protocol::ThreadSteerParams {
+            command_id: CommandId::new("cmd_fh_auto_st2").unwrap(),
+            thread_id: thread_id.clone(),
+            prompt: "queued follow-up".to_owned(),
+            queue_item_id: Some(queued_item_id.clone()),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(err_promote_code, RpcErrorCode::InvalidParams);
+    assert!(
+        err_promote_msg.contains("does not support mid-turn steering"),
+        "unexpected steer promote error: {err_promote_msg}"
+    );
+
+    let snap = srv.state().store.lock().unwrap().load_snapshot().unwrap();
+    let persisted = snap
+        .threads
+        .iter()
+        .find(|t| t.id == thread_id)
+        .expect("persisted thread");
+    assert_eq!(persisted.harness_id.as_deref(), Some("freehand"));
+    assert_eq!(persisted.queue.len(), 1);
+    assert_eq!(persisted.queue[0].queue_item_id, queued_item_id);
+    assert_eq!(persisted.queue[0].harness, None);
+    assert_eq!(persisted.queue[0].harness_id, None);
+
+    // Queue an explicit switch to Mock, then an unspecified follow-up: the follow-up must keep
+    // `harness_id: None` so it inherits Mock instead of reverting back to FreeHand.
+    let _switch_q: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "q2",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_fh_auto_q2").unwrap(),
+                thread_id: thread_id.clone(),
+                prompt: "switch to mock".to_owned(),
+                delivery_mode: Some(DeliveryMode::Queue),
+                review_comment_ids: None,
+                interaction_mode: None,
+                harness: Some(HarnessKind::Mock),
+                harness_id: None,
+                model: None,
+                clear_model: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let _follow_q: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "q3",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_fh_auto_q3").unwrap(),
+                thread_id: thread_id.clone(),
+                prompt: "stay on mock".to_owned(),
+                delivery_mode: Some(DeliveryMode::Queue),
+                review_comment_ids: None,
+                interaction_mode: None,
+                harness: None,
+                harness_id: None,
+                model: None,
+                clear_model: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let snap2 = srv.state().store.lock().unwrap().load_snapshot().unwrap();
+    let persisted2 = snap2
+        .threads
+        .iter()
+        .find(|t| t.id == thread_id)
+        .expect("persisted thread");
+    assert_eq!(persisted2.queue.len(), 3);
+    assert_eq!(persisted2.queue[1].harness, Some(HarnessKind::Mock));
+    assert_eq!(persisted2.queue[2].harness, None);
+    assert_eq!(persisted2.queue[2].harness_id, None);
+
+    srv.shutdown().await;
+
+    // Explicit project adapter (`freehand`) must NOT be overridden by registry default (`opencode`)
+    // when `thread.create` passes `harness: Some(Acp)` with `harness_id: None`.
+    let opencode_bin = bin_dir.path().join("opencode");
+    fs::write(&opencode_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&opencode_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let registry2 = HarnessRegistry::with_mock_and_custom(MockHarnessConfig::default(), vec![])
+        .with_acp_search_path(bin_dir.path());
+    assert_eq!(
+        registry2.resolve_default_acp_id().as_deref(),
+        Some("opencode")
+    );
+    let srv2 = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry2),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws2, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv2.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws2).await;
+
+    let reg2: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws2,
+            "reg2",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_fh_explicit_reg").unwrap(),
+                root_path: repo.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Acp),
+                harness_id: Some("freehand".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reg2.project.harness_id.as_deref(), Some("freehand"));
+
+    let inherited_thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws2,
+            "tc2",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_fh_inherit_tc").unwrap(),
+                workspace_id: reg2.default_workspace.id,
+                title: Some("Inherit FreeHand".to_owned()),
+                harness: Some(HarnessKind::Acp),
+                harness_id: None,
+                model: None,
+                interaction_mode: None,
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inherited_thr.thread.harness_id.as_deref(), Some("freehand"));
+
+    // Idle `thread.send` with `Some(Acp), None` on a FreeHand thread that has a queued Mock
+    // item left over after an interrupt starts immediately and MUST stay pinned to FreeHand
+    // rather than switching to registry default `opencode`.
+    let mut reg3 = HarnessRegistry::with_mock_and_custom(MockHarnessConfig::default(), vec![])
+        .with_acp_search_path(bin_dir.path());
+    reg3.register_named(
+        "freehand",
+        Arc::new(AcpHarness::with_binary(
+            AcpAgentVariant::FreeHand,
+            script.to_string_lossy(),
+        )),
+    );
+    let srv3 = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(reg3),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws3, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv3.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws3).await;
+    let reg3_proj: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws3,
+            "reg3",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_fh_idle_reg").unwrap(),
+                root_path: repo.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Acp),
+                harness_id: Some("freehand".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let thr3: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws3,
+            "tc3",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_fh_idle_tc").unwrap(),
+                workspace_id: reg3_proj.default_workspace.id,
+                title: Some("Idle FreeHand with queued Mock".to_owned()),
+                harness: Some(HarnessKind::Acp),
+                harness_id: Some("freehand".to_owned()),
+                model: None,
+                interaction_mode: None,
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: Some("first turn".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let _: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws3,
+            "q_mock",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_fh_idle_q").unwrap(),
+                thread_id: thr3.thread.id.clone(),
+                prompt: "queued mock".to_owned(),
+                delivery_mode: Some(DeliveryMode::Queue),
+                review_comment_ids: None,
+                interaction_mode: None,
+                harness: Some(HarnessKind::Mock),
+                harness_id: None,
+                model: None,
+                clear_model: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let _ = rpc_call(
+        &mut ws3,
+        "int3",
+        RpcMethod::ThreadInterrupt,
+        serde_json::to_value(ThreadInterruptParams {
+            command_id: CommandId::new("cmd_fh_idle_int").unwrap(),
+            thread_id: thr3.thread.id.clone(),
+            reason: Some("cancel".to_owned()),
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let idle_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < idle_deadline {
+        let snap = srv3
+            .state()
+            .store
+            .lock()
+            .unwrap()
+            .load_domain_snapshot()
+            .unwrap();
+        if snap.active_turn_for(&thr3.thread.id).is_none()
+            && !snap.pending_checkpoints.contains(&thr3.thread.id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let snap_idle = srv3.state().store.lock().unwrap().load_snapshot().unwrap();
+    let idle_thr = snap_idle
+        .threads
+        .iter()
+        .find(|t| t.id == thr3.thread.id)
+        .expect("idle thread");
+    assert_eq!(idle_thr.harness_id.as_deref(), Some("freehand"));
+    assert_eq!(idle_thr.queue.len(), 1);
+    assert_eq!(idle_thr.queue[0].harness, Some(HarnessKind::Mock));
+
+    let _: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws3,
+            "idle_acp_send",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_fh_idle_send").unwrap(),
+                thread_id: thr3.thread.id.clone(),
+                prompt: "immediate send".to_owned(),
+                delivery_mode: Some(DeliveryMode::Steer),
+                review_comment_ids: None,
+                interaction_mode: None,
+                harness: Some(HarnessKind::Acp),
+                harness_id: None,
+                model: None,
+                clear_model: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let snap3 = srv3.state().store.lock().unwrap().load_snapshot().unwrap();
+    let persisted3 = snap3
+        .threads
+        .iter()
+        .find(|t| t.id == thr3.thread.id)
+        .expect("persisted thread");
+    assert_eq!(persisted3.harness_id.as_deref(), Some("freehand"));
+
+    srv3.shutdown().await;
+    srv2.shutdown().await;
 }

@@ -72,6 +72,20 @@ impl AcpAgentVariant {
             Self::Copilot => vec!["--acp".to_owned()],
         }
     }
+
+    /// Static capability profile advertised by this ACP CLI variant before session handshake.
+    pub fn capabilities(self) -> HarnessCapabilities {
+        HarnessKind::Acp.capabilities_for(Some(self.binary()))
+    }
+}
+
+/// One server-offered option inside an ACP `session/request_permission` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpPermissionOption {
+    /// Server-assigned `optionId` echoed verbatim in `result.outcome.optionId`.
+    pub option_id: String,
+    /// Optional ACP semantic kind (`allow_once`, `allow_always`, `reject_once`, `reject_always`).
+    pub kind: Option<String>,
 }
 
 /// Negotiated capabilities parsed from an ACP `initialize` result.
@@ -107,6 +121,12 @@ pub enum AcpInboundFrame {
         method: String,
         /// Mapped approval event when `method == "session/request_permission"`.
         event: Option<HarnessEvent>,
+        /// Server-offered permission options parsed from `params.options`.
+        ///
+        /// `None` means the server omitted `params.options` altogether; `Some(vec)` means
+        /// `params.options` was explicitly present (even if empty or malformed), so allow
+        /// decisions must never invent fallback option IDs.
+        permission_options: Option<Vec<AcpPermissionOption>>,
     },
     /// Server notification such as `session/update`.
     Notification {
@@ -314,21 +334,90 @@ pub fn encode_acp_prompt_with_model(
     .map_err(|_| HarnessError::Protocol("failed to encode ACP session/prompt"))
 }
 
-/// Encodes a JSON-RPC 2.0 response to a server-initiated `session/request_permission` request.
+/// Encodes a JSON-RPC 2.0 response to a server-initiated `session/request_permission` request
+/// using legacy default ACP option IDs (`allow_once` / `allow_always`) when the server omitted
+/// `params.options`.
 pub fn encode_acp_permission_response(
     request_id: &Value,
     decision: ApprovalDecision,
     feedback: Option<&str>,
 ) -> Result<String, HarnessError> {
+    encode_acp_permission_response_with_options(request_id, decision, feedback, None)
+}
+
+fn find_option_id_by_kind<'a>(
+    options: &'a [AcpPermissionOption],
+    expected_kind: &str,
+) -> Option<&'a str> {
+    options.iter().find_map(|opt| {
+        opt.kind
+            .as_deref()
+            .filter(|k| k.eq_ignore_ascii_case(expected_kind))
+            .map(|_| opt.option_id.as_str())
+    })
+}
+
+/// Encodes a JSON-RPC 2.0 response to a server-initiated `session/request_permission` request,
+/// mapping `decision` to the server-offered `optionId` matching its ACP semantic `kind`.
+///
+/// Safety invariants:
+/// - When `options` is `Some(supplied)` (the server included `params.options`, even if empty or
+///   malformed), never invent fallback IDs (`allow_once` / `allow_always`); if no compatible
+///   semantic `kind` exists, fail closed with `outcome: "cancelled"`.
+/// - Only when `options` is `None` (the server omitted `params.options` altogether) do allow
+///   decisions fall back to legacy `"allow_once"` / `"allow_always"` IDs.
+/// - Never map one-shot `Reject` onto persistent `reject_always`, and never drop non-empty
+///   operator `feedback` by encoding a reason-less `selected` outcome.
+pub fn encode_acp_permission_response_with_options(
+    request_id: &Value,
+    decision: ApprovalDecision,
+    feedback: Option<&str>,
+    options: Option<&[AcpPermissionOption]>,
+) -> Result<String, HarnessError> {
+    let clean_feedback = feedback.map(str::trim).filter(|s| !s.is_empty());
     let outcome = match decision {
-        ApprovalDecision::AllowOnce => json!({ "outcome": "selected", "optionId": "allow_once" }),
-        ApprovalDecision::AllowAlways => {
-            json!({ "outcome": "selected", "optionId": "allow_always" })
+        ApprovalDecision::AllowOnce => match options {
+            None => json!({ "outcome": "selected", "optionId": "allow_once" }),
+            Some(supplied) => {
+                if let Some(option_id) = find_option_id_by_kind(supplied, "allow_once") {
+                    json!({ "outcome": "selected", "optionId": option_id })
+                } else {
+                    json!({
+                        "outcome": "cancelled",
+                        "reason": "no_compatible_allow_once_option"
+                    })
+                }
+            }
+        },
+        ApprovalDecision::AllowAlways => match options {
+            None => json!({ "outcome": "selected", "optionId": "allow_always" }),
+            Some(supplied) => {
+                if let Some(option_id) = find_option_id_by_kind(supplied, "allow_always")
+                    .or_else(|| find_option_id_by_kind(supplied, "allow_once"))
+                {
+                    // Narrowing to `allow_once` when `allow_always` is absent never escalates scope.
+                    json!({ "outcome": "selected", "optionId": option_id })
+                } else {
+                    json!({
+                        "outcome": "cancelled",
+                        "reason": "no_compatible_allow_option"
+                    })
+                }
+            }
+        },
+        ApprovalDecision::Reject => {
+            if clean_feedback.is_none()
+                && let Some(supplied) = options
+                && let Some(option_id) = find_option_id_by_kind(supplied, "reject_once")
+            {
+                json!({ "outcome": "selected", "optionId": option_id })
+            } else {
+                json!({
+                    "outcome": "cancelled",
+                    "reason": clean_feedback.unwrap_or("rejected_by_operator")
+                })
+            }
         }
-        ApprovalDecision::Reject => json!({
-            "outcome": "cancelled",
-            "reason": feedback.unwrap_or("rejected_by_operator")
-        }),
     };
     serde_json::to_string(&json!({
         "jsonrpc": "2.0",
@@ -336,6 +425,35 @@ pub fn encode_acp_permission_response(
         "result": { "outcome": outcome }
     }))
     .map_err(|_| HarnessError::Protocol("failed to encode ACP permission response"))
+}
+
+fn parse_acp_permission_options(params: &Value) -> Option<Vec<AcpPermissionOption>> {
+    let raw_value = params.get("options")?;
+    let Some(raw_options) = raw_value.as_array() else {
+        // Explicit non-array `options` field is malformed: preserve `Some([])` so allow
+        // decisions fail closed instead of inventing fallback option IDs.
+        return Some(Vec::new());
+    };
+    Some(
+        raw_options
+            .iter()
+            .filter_map(|item| {
+                // Preserve opaque server-assigned `optionId` verbatim without trimming.
+                let raw_option_id = item.get("optionId").and_then(Value::as_str)?;
+                if raw_option_id.trim().is_empty() {
+                    return None;
+                }
+                let option_id = raw_option_id.to_owned();
+                let kind = item
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                Some(AcpPermissionOption { option_id, kind })
+            })
+            .collect(),
+    )
 }
 
 /// Parses one LF-delimited JSON-RPC 2.0 line emitted by an ACP server.
@@ -369,15 +487,19 @@ pub fn parse_acp_json_line_with_session(
 
     match (id, method) {
         (Some(req_id), Some(method_name)) => {
-            let event = if method_name == "session/request_permission" {
-                map_acp_permission_request(turn_id, &req_id, &params, session_tag)
+            let (event, permission_options) = if method_name == "session/request_permission" {
+                (
+                    map_acp_permission_request(turn_id, &req_id, &params, session_tag),
+                    parse_acp_permission_options(&params),
+                )
             } else {
-                None
+                (None, None)
             };
             Ok(Some(AcpInboundFrame::ServerRequest {
                 id: req_id,
                 method: method_name,
                 event,
+                permission_options,
             }))
         }
         (Some(resp_id), None) => {
@@ -849,6 +971,12 @@ struct AcpTurnState {
     tools: ToolCalls,
 }
 
+#[derive(Debug, Clone)]
+struct PendingAcpPermission {
+    request_id: Value,
+    options: Option<Vec<AcpPermissionOption>>,
+}
+
 struct AcpSession {
     stdin: AsyncMutex<Option<ChildStdin>>,
     child: Arc<AsyncMutex<Child>>,
@@ -858,7 +986,7 @@ struct AcpSession {
     cancel_timeout: Duration,
     native_session_id: Arc<StdMutex<String>>,
     negotiated_caps: AcpCapabilitiesSummary,
-    pending_requests: Arc<StdMutex<HashMap<ApprovalId, Value>>>,
+    pending_requests: Arc<StdMutex<HashMap<ApprovalId, PendingAcpPermission>>>,
     interaction_mode: InteractionMode,
     session_model: Option<String>,
     events_tx: broadcast::Sender<HarnessEvent>,
@@ -882,13 +1010,7 @@ impl Harness for AcpHarness {
     }
 
     fn capabilities(&self) -> HarnessCapabilities {
-        HarnessCapabilities {
-            supports_steer: true,
-            supports_resume: true,
-            supports_fork: true,
-            supports_permission_mediation: true,
-            supports_plan_mode: false,
-        }
+        self.variant.capabilities()
     }
 
     async fn detect(&self) -> HarnessProbe {
@@ -1350,13 +1472,39 @@ fn handle_acp_prompt_response(
     cancel_settled.notify_waiters();
 }
 
+fn handle_acp_server_request(
+    id: Value,
+    event: Option<HarnessEvent>,
+    permission_options: Option<Vec<AcpPermissionOption>>,
+    pending_requests: &Arc<StdMutex<HashMap<ApprovalId, PendingAcpPermission>>>,
+    events_tx: &broadcast::Sender<HarnessEvent>,
+) {
+    let Some(ev) = event else {
+        return;
+    };
+    if let HarnessEvent::ApprovalRequested {
+        ref approval_id, ..
+    } = ev
+        && let Ok(mut map) = pending_requests.lock()
+    {
+        map.insert(
+            approval_id.clone(),
+            PendingAcpPermission {
+                request_id: id,
+                options: permission_options,
+            },
+        );
+    }
+    let _ = events_tx.send(ev);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_acp_reader(
     mut reader: LfLineReader<BufReader<tokio::process::ChildStdout>>,
     child: Arc<AsyncMutex<Child>>,
     turn_state: Arc<StdMutex<AcpTurnState>>,
     cancel_settled: Arc<Notify>,
-    pending_requests: Arc<StdMutex<HashMap<ApprovalId, Value>>>,
+    pending_requests: Arc<StdMutex<HashMap<ApprovalId, PendingAcpPermission>>>,
     session_tag: String,
     events_tx: broadcast::Sender<HarnessEvent>,
 ) {
@@ -1391,17 +1539,19 @@ fn spawn_acp_reader(
                         &events_tx,
                     );
                 }
-                AcpInboundFrame::ServerRequest { id, event, .. } => {
-                    if let Some(ev) = event {
-                        if let HarnessEvent::ApprovalRequested {
-                            ref approval_id, ..
-                        } = ev
-                            && let Ok(mut map) = pending_requests.lock()
-                        {
-                            map.insert(approval_id.clone(), id);
-                        }
-                        let _ = events_tx.send(ev);
-                    }
+                AcpInboundFrame::ServerRequest {
+                    id,
+                    event,
+                    permission_options,
+                    ..
+                } => {
+                    handle_acp_server_request(
+                        id,
+                        event,
+                        permission_options,
+                        &pending_requests,
+                        &events_tx,
+                    );
                 }
                 AcpInboundFrame::Notification { events, .. } => {
                     for mut ev in events {
@@ -1714,15 +1864,20 @@ impl HarnessSession for AcpSession {
         decision: ApprovalDecision,
         feedback: Option<String>,
     ) -> Result<(), HarnessError> {
-        let req_id = self
+        let pending = self
             .pending_requests
             .lock()
             .ok()
             .and_then(|mut map| map.remove(&approval_id));
-        let Some(id) = req_id else {
+        let Some(pending) = pending else {
             return Ok(());
         };
-        let line = encode_acp_permission_response(&id, decision, feedback.as_deref())?;
+        let line = encode_acp_permission_response_with_options(
+            &pending.request_id,
+            decision,
+            feedback.as_deref(),
+            pending.options.as_deref(),
+        )?;
         self.write_line(&line).await
     }
 

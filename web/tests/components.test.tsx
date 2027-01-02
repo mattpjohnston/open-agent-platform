@@ -237,11 +237,13 @@ describe("WorkspaceRail rendering, attention strip, receding & Mod+1..9 frozen j
     expect(screen.getByText("open-agent-platform")).toBeTruthy();
     expect(screen.getByText("feat/v2 (wt)")).toBeTruthy();
 
-    // Working row recedes; selected row does not; seen failure settles to Ready.
+    // Working row recedes; selected row does not; seen failure recedes while preserving honest Failed status.
     const workingRow = document.querySelector('[data-thread-id="thr_2"]');
     expect(workingRow?.classList.contains("row-receded")).toBe(true);
     const seenFailRow = document.querySelector('[data-thread-id="thr_3"]');
-    expect(seenFailRow?.getAttribute("data-status")).toBe("ready");
+    expect(seenFailRow?.getAttribute("data-status")).toBe("failed");
+    expect(seenFailRow?.classList.contains("row-receded")).toBe(true);
+    expect(seenFailRow?.querySelector(".badge")?.className).toBe("badge");
 
     // Hold Meta for 200ms -> frozen jump overlay appears for top visible threads.
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Meta", metaKey: true }));
