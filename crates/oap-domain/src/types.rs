@@ -200,6 +200,24 @@ impl HarnessKind {
             },
         }
     }
+
+    /// Returns the declarative orchestration capabilities for this harness backend, refined by
+    /// explicit `harness_id` when a specific ACP variant exposes narrower capabilities (such as
+    /// `"freehand"`).
+    pub fn capabilities_for(self, harness_id: Option<&str>) -> HarnessCapabilities {
+        if self == Self::Acp
+            && harness_id.is_some_and(|id| id.trim().eq_ignore_ascii_case("freehand"))
+        {
+            return HarnessCapabilities {
+                supports_steer: false,
+                supports_resume: true,
+                supports_fork: false,
+                supports_permission_mediation: false,
+                supports_plan_mode: false,
+            };
+        }
+        self.capabilities()
+    }
 }
 
 /// Execution priority class enforcing strict `Craft > Chore` precedence.

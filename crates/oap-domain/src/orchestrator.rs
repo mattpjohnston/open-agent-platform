@@ -1794,7 +1794,7 @@ impl Orchestrator {
             HarnessKind::from_harness_id,
         );
         let interaction_mode = args.interaction_mode.unwrap_or_default();
-        check_interaction_mode_support(harness, interaction_mode)?;
+        check_interaction_mode_support(harness, harness_id.as_deref(), interaction_mode)?;
         let activity_verbosity = args.activity_verbosity.unwrap_or_default();
         let initial_prompt = args
             .initial_prompt
@@ -2045,7 +2045,13 @@ impl Orchestrator {
             HarnessKind::from_harness_id,
         );
         let effective_interaction_mode = args.interaction_mode.unwrap_or(existing.interaction_mode);
-        check_interaction_mode_support(effective_harness, effective_interaction_mode)?;
+        let effective_harness_id =
+            resolve_effective_harness_id(existing, args.harness, normalized_harness_id.as_deref());
+        check_interaction_mode_support(
+            effective_harness,
+            effective_harness_id,
+            effective_interaction_mode,
+        )?;
 
         let normalized_model = args
             .model
@@ -2064,60 +2070,26 @@ impl Orchestrator {
                 .map(HarnessKind::from_harness_id)
         });
 
-        if state.pending_checkpoints.contains(&args.thread_id) {
-            return match args.delivery_mode {
-                DeliveryMode::Steer => Err(DomainError::CheckpointBarrierPending),
-                DeliveryMode::Queue => enqueue_prompt_on_thread(
-                    state,
-                    existing,
-                    EnqueuePromptArgs {
-                        command_id: args.command_id,
-                        queue_item_id: args.queue_item_id,
-                        prompt,
-                        delivery_mode: args.delivery_mode,
-                        effective_interaction_mode,
-                        harness: queued_harness,
-                        harness_id: normalized_harness_id,
-                        model: normalized_model,
-                        clear_model: args.clear_model,
-                    },
-                    now_ms,
-                ),
-            };
-        }
-
-        if let Some(active_turn) = state.active_turn_for(&args.thread_id) {
-            return match args.delivery_mode {
-                DeliveryMode::Steer => {
-                    if !active_turn.harness.capabilities().supports_steer {
-                        return Err(DomainError::UnsupportedCapability(
-                            "active harness does not support mid-turn steering; submit with delivery_mode 'queue' instead",
-                        ));
-                    }
-                    Ok(steer_active_send_decision(
-                        args.command_id,
-                        active_turn,
-                        prompt,
-                        now_ms,
-                    ))
-                }
-                DeliveryMode::Queue => enqueue_prompt_on_thread(
-                    state,
-                    existing,
-                    EnqueuePromptArgs {
-                        command_id: args.command_id,
-                        queue_item_id: args.queue_item_id,
-                        prompt,
-                        delivery_mode: args.delivery_mode,
-                        effective_interaction_mode,
-                        harness: queued_harness,
-                        harness_id: normalized_harness_id,
-                        model: normalized_model,
-                        clear_model: args.clear_model,
-                    },
-                    now_ms,
-                ),
-            };
+        if state.pending_checkpoints.contains(&args.thread_id)
+            || state.active_turn_for(&args.thread_id).is_some()
+        {
+            return decide_busy_send_prompt(
+                state,
+                existing,
+                BusySendPrompt {
+                    command_id: args.command_id,
+                    thread_id: args.thread_id,
+                    queue_item_id: args.queue_item_id,
+                    prompt,
+                    delivery_mode: args.delivery_mode,
+                    effective_interaction_mode,
+                    queued_harness,
+                    harness_id: normalized_harness_id,
+                    model: normalized_model,
+                    clear_model: args.clear_model,
+                },
+                now_ms,
+            );
         }
 
         check_priority_admission(state, state.priority_of(&args.thread_id))?;
@@ -2155,7 +2127,11 @@ impl Orchestrator {
         if prompt.is_empty() {
             return Err(DomainError::InvalidParams("steer prompt must not be empty"));
         }
-        if !existing.harness.capabilities().supports_steer {
+        if !existing
+            .harness
+            .capabilities_for(existing.harness_id.as_deref())
+            .supports_steer
+        {
             return Err(DomainError::UnsupportedCapability(
                 "harness does not support mid-turn steering; use 'thread.queue' or delivery_mode 'queue' instead",
             ));
@@ -2163,7 +2139,11 @@ impl Orchestrator {
         let Some(active_turn) = state.active_turn_for(&thread_id) else {
             return Err(DomainError::Conflict("thread has no active turn to steer"));
         };
-        if !active_turn.harness.capabilities().supports_steer {
+        if !active_turn
+            .harness
+            .capabilities_for(existing.harness_id.as_deref())
+            .supports_steer
+        {
             return Err(DomainError::UnsupportedCapability(
                 "active harness does not support mid-turn steering; use 'thread.queue' or delivery_mode 'queue' instead",
             ));
@@ -2236,7 +2216,11 @@ impl Orchestrator {
         }
 
         if op == QueueOp::Enqueue {
-            check_interaction_mode_support(existing.harness, existing.interaction_mode)?;
+            check_interaction_mode_support(
+                existing.harness,
+                existing.harness_id.as_deref(),
+                existing.interaction_mode,
+            )?;
         }
 
         let mut updated = existing.clone();
@@ -2362,7 +2346,7 @@ impl Orchestrator {
             updated.woke = false;
         }
         if let Some(mode) = args.interaction_mode {
-            check_interaction_mode_support(updated.harness, mode)?;
+            check_interaction_mode_support(updated.harness, updated.harness_id.as_deref(), mode)?;
             updated.interaction_mode = mode;
         }
         if let Some(verbosity) = args.activity_verbosity {
@@ -3187,7 +3171,9 @@ fn progress_queued_turn_after_checkpoint(
     let effective_mode = queued
         .interaction_mode
         .unwrap_or(updated_thread.interaction_mode);
-    let mode_supported = check_interaction_mode_support(item_harness, effective_mode).is_ok();
+    let mode_supported =
+        check_interaction_mode_support(item_harness, item_harness_id.as_deref(), effective_mode)
+            .is_ok();
 
     let can_start = mode_supported
         && !updated_thread.archived
@@ -3269,11 +3255,109 @@ fn progress_queued_turn_after_checkpoint(
     }
 }
 
+struct BusySendPrompt {
+    command_id: CommandId,
+    thread_id: ThreadId,
+    queue_item_id: String,
+    prompt: String,
+    delivery_mode: DeliveryMode,
+    effective_interaction_mode: InteractionMode,
+    queued_harness: Option<HarnessKind>,
+    harness_id: Option<String>,
+    model: Option<String>,
+    clear_model: bool,
+}
+
+fn resolve_effective_harness_id<'a>(
+    existing: &'a Thread,
+    requested_harness: Option<HarnessKind>,
+    normalized_harness_id: Option<&'a str>,
+) -> Option<&'a str> {
+    normalized_harness_id.or_else(|| {
+        requested_harness
+            .is_none_or(|h| h == existing.harness)
+            .then_some(existing.harness_id.as_deref())
+            .flatten()
+    })
+}
+
+fn decide_busy_send_prompt(
+    state: &DomainSnapshot,
+    existing: &Thread,
+    busy: BusySendPrompt,
+    now_ms: u64,
+) -> Result<Decision, DomainError> {
+    if state.pending_checkpoints.contains(&busy.thread_id) {
+        return match busy.delivery_mode {
+            DeliveryMode::Steer => Err(DomainError::CheckpointBarrierPending),
+            DeliveryMode::Queue => enqueue_prompt_on_thread(
+                state,
+                existing,
+                EnqueuePromptArgs {
+                    command_id: busy.command_id,
+                    queue_item_id: busy.queue_item_id,
+                    prompt: busy.prompt,
+                    delivery_mode: busy.delivery_mode,
+                    effective_interaction_mode: busy.effective_interaction_mode,
+                    harness: busy.queued_harness,
+                    harness_id: busy.harness_id,
+                    model: busy.model,
+                    clear_model: busy.clear_model,
+                },
+                now_ms,
+            ),
+        };
+    }
+
+    if let Some(active_turn) = state.active_turn_for(&busy.thread_id) {
+        return match busy.delivery_mode {
+            DeliveryMode::Steer => {
+                if !active_turn
+                    .harness
+                    .capabilities_for(existing.harness_id.as_deref())
+                    .supports_steer
+                {
+                    return Err(DomainError::UnsupportedCapability(
+                        "active harness does not support mid-turn steering; submit with delivery_mode 'queue' instead",
+                    ));
+                }
+                Ok(steer_active_send_decision(
+                    busy.command_id,
+                    active_turn,
+                    busy.prompt,
+                    now_ms,
+                ))
+            }
+            DeliveryMode::Queue => enqueue_prompt_on_thread(
+                state,
+                existing,
+                EnqueuePromptArgs {
+                    command_id: busy.command_id,
+                    queue_item_id: busy.queue_item_id,
+                    prompt: busy.prompt,
+                    delivery_mode: busy.delivery_mode,
+                    effective_interaction_mode: busy.effective_interaction_mode,
+                    harness: busy.queued_harness,
+                    harness_id: busy.harness_id,
+                    model: busy.model,
+                    clear_model: busy.clear_model,
+                },
+                now_ms,
+            ),
+        };
+    }
+
+    Err(DomainError::Conflict("thread is not busy"))
+}
+
 fn check_interaction_mode_support(
     harness: HarnessKind,
+    harness_id: Option<&str>,
     interaction_mode: InteractionMode,
 ) -> Result<(), DomainError> {
-    if interaction_mode == InteractionMode::Plan && !harness.capabilities().supports_plan_mode {
+    if interaction_mode == InteractionMode::Plan
+        && !harness.capabilities_for(harness_id).supports_plan_mode
+    {
         return Err(DomainError::UnsupportedCapability(
             "selected harness does not support plan interaction mode",
         ));

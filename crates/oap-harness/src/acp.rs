@@ -74,23 +74,8 @@ impl AcpAgentVariant {
     }
 
     /// Static capability profile advertised by this ACP CLI variant before session handshake.
-    pub const fn capabilities(self) -> HarnessCapabilities {
-        match self {
-            Self::FreeHand => HarnessCapabilities {
-                supports_steer: false,
-                supports_resume: true,
-                supports_fork: false,
-                supports_permission_mediation: false,
-                supports_plan_mode: false,
-            },
-            Self::Agy | Self::OpenCode | Self::Copilot => HarnessCapabilities {
-                supports_steer: true,
-                supports_resume: true,
-                supports_fork: true,
-                supports_permission_mediation: true,
-                supports_plan_mode: false,
-            },
-        }
+    pub fn capabilities(self) -> HarnessCapabilities {
+        HarnessKind::Acp.capabilities_for(Some(self.binary()))
     }
 }
 
@@ -369,34 +354,56 @@ fn find_option_id_by_kind<'a>(
 
 /// Encodes a JSON-RPC 2.0 response to a server-initiated `session/request_permission` request,
 /// mapping `decision` to the server-offered `optionId` matching its ACP semantic `kind`.
+///
+/// Safety invariants:
+/// - When `options` is non-empty, never invent fallback IDs (`allow_once` / `allow_always`); if no
+///   compatible semantic `kind` exists, fail closed with `outcome: "cancelled"`.
+/// - Never map one-shot `Reject` onto persistent `reject_always`, and never drop non-empty
+///   operator `feedback` by encoding a reason-less `selected` outcome.
 pub fn encode_acp_permission_response_with_options(
     request_id: &Value,
     decision: ApprovalDecision,
     feedback: Option<&str>,
     options: &[AcpPermissionOption],
 ) -> Result<String, HarnessError> {
+    let clean_feedback = feedback.map(str::trim).filter(|s| !s.is_empty());
     let outcome = match decision {
         ApprovalDecision::AllowOnce => {
-            let option_id = find_option_id_by_kind(options, "allow_once").unwrap_or("allow_once");
-            json!({ "outcome": "selected", "optionId": option_id })
+            if options.is_empty() {
+                json!({ "outcome": "selected", "optionId": "allow_once" })
+            } else if let Some(option_id) = find_option_id_by_kind(options, "allow_once") {
+                json!({ "outcome": "selected", "optionId": option_id })
+            } else {
+                json!({
+                    "outcome": "cancelled",
+                    "reason": "no_compatible_allow_once_option"
+                })
+            }
         }
         ApprovalDecision::AllowAlways => {
-            // Fall back to `allow_once` (narrower, never escalating) if the server only offered
-            // one-shot approval; otherwise default to `"allow_always"` when no options were sent.
-            let option_id = find_option_id_by_kind(options, "allow_always")
+            if options.is_empty() {
+                json!({ "outcome": "selected", "optionId": "allow_always" })
+            } else if let Some(option_id) = find_option_id_by_kind(options, "allow_always")
                 .or_else(|| find_option_id_by_kind(options, "allow_once"))
-                .unwrap_or("allow_always");
-            json!({ "outcome": "selected", "optionId": option_id })
+            {
+                // Narrowing to `allow_once` when `allow_always` is absent never escalates scope.
+                json!({ "outcome": "selected", "optionId": option_id })
+            } else {
+                json!({
+                    "outcome": "cancelled",
+                    "reason": "no_compatible_allow_option"
+                })
+            }
         }
         ApprovalDecision::Reject => {
-            if let Some(option_id) = find_option_id_by_kind(options, "reject_once")
-                .or_else(|| find_option_id_by_kind(options, "reject_always"))
+            if clean_feedback.is_none()
+                && let Some(option_id) = find_option_id_by_kind(options, "reject_once")
             {
                 json!({ "outcome": "selected", "optionId": option_id })
             } else {
                 json!({
                     "outcome": "cancelled",
-                    "reason": feedback.unwrap_or("rejected_by_operator")
+                    "reason": clean_feedback.unwrap_or("rejected_by_operator")
                 })
             }
         }
@@ -416,12 +423,12 @@ fn parse_acp_permission_options(params: &Value) -> Vec<AcpPermissionOption> {
     raw_options
         .iter()
         .filter_map(|item| {
-            let option_id = item
-                .get("optionId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?
-                .to_owned();
+            // Preserve opaque server-assigned `optionId` verbatim without trimming.
+            let raw_option_id = item.get("optionId").and_then(Value::as_str)?;
+            if raw_option_id.trim().is_empty() {
+                return None;
+            }
+            let option_id = raw_option_id.to_owned();
             let kind = item
                 .get("kind")
                 .and_then(Value::as_str)

@@ -3168,3 +3168,77 @@ fn send_prompt_clear_model_resets_model_and_native_session_for_immediate_and_que
         DomainEvent::TurnMessage { item_id, .. } if item_id.starts_with("sys_model_reset_")
     )));
 }
+
+#[test]
+fn freehand_acp_variant_rejects_mid_turn_steer_and_preserves_queued_items() {
+    let mut state = setup_base_snapshot();
+
+    let create = DomainCommand::CreateThread {
+        command_id: cid("cmd_fh_create"),
+        thread_id: tid("thr_fh"),
+        initial_turn_id: Some(turn_id("trn_fh_1")),
+        workspace_id: wid("ws_1"),
+        title: Some("FreeHand thread".to_owned()),
+        harness: Some(HarnessKind::Acp),
+        harness_id: Some("freehand".to_owned()),
+        model: None,
+        interaction_mode: None,
+        activity_verbosity: None,
+        parent_thread_id: None,
+        group_id: None,
+        initial_prompt: Some("Start FreeHand task".to_owned()),
+        priority_class: PriorityClass::Craft,
+    };
+    let dec = Orchestrator::decide(&state, create.clone(), 2_000).unwrap();
+    state.apply_decision(&create, &dec);
+
+    // Queueing while active succeeds.
+    let enqueue = DomainCommand::SendPrompt {
+        command_id: cid("cmd_fh_queue"),
+        thread_id: tid("thr_fh"),
+        turn_id: turn_id("trn_fh_q1"),
+        queue_item_id: "q_fh_1".to_owned(),
+        prompt: "follow-up".to_owned(),
+        delivery_mode: DeliveryMode::Queue,
+        interaction_mode: None,
+        harness: None,
+        harness_id: None,
+        model: None,
+        clear_model: false,
+    };
+    let dec = Orchestrator::decide(&state, enqueue.clone(), 2_100).unwrap();
+    state.apply_decision(&enqueue, &dec);
+    assert_eq!(state.threads.get(&tid("thr_fh")).unwrap().queue.len(), 1);
+
+    // SendPrompt with Steer fails closed before mutating state.
+    let steer_send = DomainCommand::SendPrompt {
+        command_id: cid("cmd_fh_steer_send"),
+        thread_id: tid("thr_fh"),
+        turn_id: turn_id("trn_fh_2"),
+        queue_item_id: "q_fh_2".to_owned(),
+        prompt: "steer now".to_owned(),
+        delivery_mode: DeliveryMode::Steer,
+        interaction_mode: None,
+        harness: None,
+        harness_id: None,
+        model: None,
+        clear_model: false,
+    };
+    assert!(matches!(
+        Orchestrator::decide(&state, steer_send, 2_200),
+        Err(DomainError::UnsupportedCapability(_))
+    ));
+
+    // SteerThread promoting a queued item fails closed BEFORE removing the queued item.
+    let steer_promote = DomainCommand::SteerThread {
+        command_id: cid("cmd_fh_steer_promote"),
+        thread_id: tid("thr_fh"),
+        prompt: "follow-up".to_owned(),
+        queue_item_id: Some("q_fh_1".to_owned()),
+    };
+    assert!(matches!(
+        Orchestrator::decide(&state, steer_promote, 2_300),
+        Err(DomainError::UnsupportedCapability(_))
+    ));
+    assert_eq!(state.threads.get(&tid("thr_fh")).unwrap().queue.len(), 1);
+}

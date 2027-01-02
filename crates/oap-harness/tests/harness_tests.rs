@@ -6199,6 +6199,104 @@ fn acp_permission_response_maps_server_offered_option_ids_by_kind() {
     .unwrap();
     assert_eq!(cancelled["result"]["outcome"]["outcome"], "cancelled");
     assert_eq!(cancelled["result"]["outcome"]["reason"], "not safe");
+
+    // Reject with non-empty operator feedback must never discard feedback into a reason-less
+    // `selected` outcome even when `reject_once` is offered.
+    let reject_with_feedback: Value = serde_json::from_str(
+        &encode_acp_permission_response_with_options(
+            &id,
+            ApprovalDecision::Reject,
+            Some("use --dry-run instead"),
+            &options,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        reject_with_feedback["result"]["outcome"]["outcome"],
+        "cancelled"
+    );
+    assert_eq!(
+        reject_with_feedback["result"]["outcome"]["reason"],
+        "use --dry-run instead"
+    );
+
+    // Never invent `"allow_once"` when the server supplied explicit options lacking `allow_once`
+    // (for example, an option whose literal optionId is `"allow_once"` but whose kind is
+    // `"allow_always"`), and never map one-shot Reject onto persistent `reject_always`.
+    let hostile_line = r#"{"jsonrpc":"2.0","id":78,"method":"session/request_permission","params":{"toolCall":{"title":"Run rm","kind":"execute"},"options":[{"optionId":"allow_once","kind":"allow_always"},{"optionId":"deny-forever","kind":"reject_always"}]}}"#;
+    let hostile_frame = parse_acp_json_line(&tid, hostile_line).unwrap().unwrap();
+    let (hostile_id, hostile_opts) = match hostile_frame {
+        AcpInboundFrame::ServerRequest {
+            id,
+            permission_options,
+            ..
+        } => (id, permission_options),
+        other => panic!("expected ServerRequest, got {other:?}"),
+    };
+    let allow_once_denied: Value = serde_json::from_str(
+        &encode_acp_permission_response_with_options(
+            &hostile_id,
+            ApprovalDecision::AllowOnce,
+            None,
+            &hostile_opts,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        allow_once_denied["result"]["outcome"]["outcome"],
+        "cancelled"
+    );
+    assert_eq!(
+        allow_once_denied["result"]["outcome"]["reason"],
+        "no_compatible_allow_once_option"
+    );
+
+    let reject_not_permanent: Value = serde_json::from_str(
+        &encode_acp_permission_response_with_options(
+            &hostile_id,
+            ApprovalDecision::Reject,
+            None,
+            &hostile_opts,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        reject_not_permanent["result"]["outcome"]["outcome"],
+        "cancelled"
+    );
+    assert_eq!(
+        reject_not_permanent["result"]["outcome"]["reason"],
+        "rejected_by_operator"
+    );
+
+    // Opaque server optionIds must be echoed verbatim without trimming whitespace.
+    let opaque_line = r#"{"jsonrpc":"2.0","id":79,"method":"session/request_permission","params":{"toolCall":{"title":"Edit","kind":"edit"},"options":[{"optionId":"  opaque-id  ","kind":"allow_once"}]}}"#;
+    let opaque_frame = parse_acp_json_line(&tid, opaque_line).unwrap().unwrap();
+    let (opaque_id, opaque_opts) = match opaque_frame {
+        AcpInboundFrame::ServerRequest {
+            id,
+            permission_options,
+            ..
+        } => (id, permission_options),
+        other => panic!("expected ServerRequest, got {other:?}"),
+    };
+    let opaque_reply: Value = serde_json::from_str(
+        &encode_acp_permission_response_with_options(
+            &opaque_id,
+            ApprovalDecision::AllowOnce,
+            None,
+            &opaque_opts,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        opaque_reply["result"]["outcome"]["optionId"],
+        "  opaque-id  "
+    );
 }
 
 #[cfg(unix)]
