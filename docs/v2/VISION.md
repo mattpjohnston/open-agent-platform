@@ -1,8 +1,8 @@
 # OAP v2 vision
 
-Open Agent Platform (`oap`) is a local-first Rust daemon and coding cockpit for running coding agents across projects, workspaces, threads, and terminals with host-owned diffs, checks, and receipts.
+Open Agent Platform (`oap`) is a local-first Rust daemon and Solid 2.0 coding cockpit for delegating consequential engineering work across projects, workspaces, threads, and devices — keeping host-owned diffs, independently verified checks, containment, ownership, and receipts under operator authority.
 
-Leave an agent working locally or on a remote worker, return from a terminal, desktop, tablet, phone, or foldable, inspect the exact state and verified diff, and keep explicit authority over credentials, approvals, and publication.
+Leave an agent working locally or on a remote host, return from desktop, web, or phone, see immediately **what changed since you last looked, what was verified, what remains uncertain, and what needs your authority**, and continue with any harness without losing work.
 
 Related documents are [ROADMAP.md](ROADMAP.md), [ARCHITECTURE.md](ARCHITECTURE.md), [PROTOCOL.md](PROTOCOL.md), [DESIGN.md](DESIGN.md), [SECURITY.md](SECURITY.md), and [FIRST-PRINCIPLES-ROADMAP-SPIKE.md](FIRST-PRINCIPLES-ROADMAP-SPIKE.md).
 
@@ -13,60 +13,60 @@ Use one exact, plain-English name per concept across CLI output, UI copy, wire s
 | Term | Exact meaning |
 | --- | --- |
 | `OAP` | The platform, daemon (`oap server`), CLI (`oap`), and embedded cockpit. Never an individual agent. |
-| `Project` | A registered repository or folder; in Stage 2 (`#162`), optionally backed by a proposed portable **Project Store** (`project.toml`, `notes.md`, `handoff.md`, `preferences.md`, `plans/`, `workflows/`, `artifacts/`, extending read-only-by-default `brief.md`/`progress.md`/`prompt.md` charters) and seeded from one-shot inspectable **Templates**. |
-| `Workspace` | A working directory or isolated Git worktree belonging to a `Project`. |
-| `Thread` | One persistent, event-sourced conversation and task stream inside a `Workspace`. |
-| `Coordinator` | (Stage 2, `#162`) A `Thread` granted dispatch and Project Store capabilities (1 per project by default, or N user-named coordinators). Never a monolithic `Swarm` or global `Operator Chief`. |
-| `Turn` | One agent execution step inside a `Thread`, producing events, optional approvals, and a hidden-ref checkpoint on Git workspaces (non-Git turns skip checkpoints). |
-| `Watcher` | (Stage 3, `#158`) A durable cron, Git, file, PR, or completion trigger waking a `Coordinator` or running an operator-hash-approved script, with configurable **Mute Until Changed** filtering and liveness deadlines. |
-| `Decision Card` | (Stage 2/3) An inline, evidence-first operator prompt (`oap ask`) bound to exact commit/evidence digests with post-confirm and pre-action revalidation plus idempotency keys. |
-| `Directive` | (Stage 2) A temporary operator rule with an expiry for a `Project` or this OAP installation. Never a sensor reading or agent-authored note. |
-| `Harness` | The pluggable adapter that runs a coding agent CLI or runtime (Stage 1: `claude`, `codex`, `pi`, `acp`, `mock`; planned Stage 1b/2: native `opencode serve`, conditional `grok` ACP, optional `amp`, and `native`). |
-
-## Minimal primitives and core purity
-
-Across Stages 1–3, OAP's target core exposes **7 general primitives** (`Project & Store`, `Thread`, `Coordinator`, `Watcher`, `Unified Attention Queue & Decision Cards`, `Diff Review / Artifacts / Live Port Bar`, and `Multi-Surface Cockpit`) plus **2 small general mechanism hooks** (Stage 2 `oap materialize` for scoped isolated snapshot exports and Stage 3 `oap claim` for durable fenced SQLite resource leases) over one SQLite WAL event store and a versioned `--json` CLI.
-
-**Core purity rule:** Deleting any workflow template leaves zero workflow- or factory-specific concepts in core. Multi-head org setups, arbitrary model-family review matrices, paired performance benchmarks, serialized landing queues, and skill evaluations live strictly as user-space templates, profiles, skills, and scripts calling `oap ... --json`. Imported, template-generated, or agent-modified scripts never gain implicit host execution authority; unattended Watcher scripts require explicit operator approval bound to the executable's SHA-256 content digest and pause fail-closed on any edit.
+| `Project` | A registered repository or folder, optionally linked to a read-only-by-default external charter directory (`brief.md`, `progress.md`, `prompt.md`, Stage 2 `#162`). |
+| `Workspace` | A working directory, isolated Git worktree, or confined sandbox belonging to a `Project`. |
+| `Thread` | One persistent, event-sourced conversation and task stream inside a `Workspace`. Workers, delegated coordinators, and temporary side threads are all ordinary `Thread`s differing only by permissions and parent links. |
+| `Turn` | One agent execution step inside a `Thread`, producing events, optional authority requests, and a hidden-ref checkpoint on Git workspaces (non-Git turns skip checkpoints). |
+| `Harness` | The pluggable adapter that runs a coding agent CLI or runtime (Stage 1: `claude`, `codex`, `pi`, `acp` including `opencode`/`agy`/`copilot`/`freehand`, and `mock`; Stage 1b adds conditional `grok` ACP; `native` remains an optional experimental side project). |
 
 ## Positioning
 
-Session multiplexers wrap single-player CLI chats; newer agent workbenches store durable, multi-device, addressable session state with structured review objects, background watchers, and inspectable artifacts.
+Frontier models are rapidly absorbing inner-loop harness scaffolding while verification, containment, ownership, crash recovery, and cross-harness continuity remain unsolved outside the model. OAP deliberately makes the model harness interchangeable and focuses on what compounds as models get smarter:
 
-OAP combines both strengths without runtime bloat, while adding an explicit **One Writable Owner** native CLI escape hatch inside `oap-pty` (Stage 1b, `#156`) whenever an operator needs vendor OAuth, `/trust`, `/mcp`, or raw CLI features.
-
+- **Verification-first engineering continuity.** Center review on **"what changed since I last looked?"** (`base_sha`, `last_reviewed_sha`, `candidate_sha`), deterministic test-integrity and check-coverage receipts, and typed cross-harness handoffs so work survives process crashes, device switches, and full harness replacement.
 - **Single static Rust binary and Solid 2.0 cockpit.** Avoid Electron bundles and heavy per-session JS runtimes.
-- **Stock CLI compatibility and open-weight models.** Stage 1 drives unmodified `claude`, `codex`, `pi`, and ACP agents (`opencode`, `agy`, `copilot`, and custom ACP binaries) with the operator's real local setup once trusted, with Stage 1b (`#156`) adding native `opencode serve`, conditional `grok` (`agent stdio`/`serve`), and optional `amp`. Open-weight models are first-class citizens, supported in Stage 1 through Pi, OpenCode, and custom ACP descriptors and promoted directly in pure-Rust `NativeHarness` in Stage 2.
-- **Durable execution and inspectable receipts.** Keep every workflow CLI-first (`--json`, bounded output, clear exit codes, optional MCP) and persist inspectable files, checkpoints, and receipts.
+- **Stock CLI compatibility and open-weight models.** Drive unmodified `claude`, `codex`, `pi`, and ACP harnesses (`opencode`, `agy`, `copilot`, `freehand`, conditional `grok`, and custom ACP descriptors) with the operator's real local setup once trusted, without injecting hidden workflow cages into frontier models. Pure-Rust `NativeHarness` stays strictly an optional experimental side project rather than a required Stage 2 dependency.
 - **Host-owned trust and zero markup.** Apache-2.0 core, zero default telemetry, host-owned credentials and diffs, zero self-hosted compute markup, and zero BYOK markup, alongside optional hosted/team/enterprise adoption tiers.
+
+## Research-backed sane defaults
+
+Grounded in late-2026 empirical studies on harness scaling, code review, multi-agent coordination, prefix caching, and agent security, OAP targets these defaults (user-overridable where safe):
+
+| Dimension | Default | Rationale |
+| --- | --- | --- |
+| **Writers & coordination** | **`0` Coordinators (`solo` single strong writer)** on shared-contract code; parallelize read-only investigation or strictly disjoint targets | Default subagent/coordinator hierarchies add 1.4×–5× cost and regress bounded coding; parallel conflicting writers suffer severe integration collapse while peer chat adds noise without fixing conflicts. |
+| **Independent review (`#157`)** | **`1` independent model family (`1+1`)**; max `2` only on P0 security/auth/billing | Moving from 1 to 2 distinct families eliminates same-family bias and lifts merge-readiness; correlated judge errors cap larger LLM juries near ~2 effective votes. |
+| **Review verification & framing** | **Two-stage `Find → Verify`** (causal/reproducing check before surfacing verified `P0`/`P1` inline; collapse `P2`; drop `P3`); **strip author narrative** (`--strip-narrative`); max **`3`** automated fix rounds | Single-pass review flatlines at ~16% precision; `Find→Verify` lifts precision above 75%. Reassuring author prose induces double-digit false approvals. Executable tests/linters outrank prose review-rule checklists. |
+| **Context & handoffs** | **Stable KV prefix** (no mid-session tool/system mutation, no default rolling pruning or automatic background compaction); prefer fresh-context reset via **typed `handoff.md`** + **code-precedence rule** | Rolling observation pruning multiplies uncached prefill under prefix caching; prose handoffs flip decisions; stale docs override working code unless code precedence is explicit; raw SQLite + FTS5 beats write-time memory distillation. |
+| **Containment & authority** | **Default-on local OS confinement** (`VaultSandbox` / Seatbelt / Landlock / microVM + host-bound egress proxy) ahead of remote pairing; **≤4% selective interruption budget**; **`publish_mode = local_branch_only`**; **auto-merge OFF**; **distinct human vs agent authorship** | Routine command approvals degrade to rubber-stamping; real safety lives in host OS containment, SHA-256 config/instruction digests, and explicit authority gates at irreversible or scope-changing boundaries. |
+| **Harness by model tier** | Minimal/native harnesses or `freehand acp` for frontier models; structured harnesses (`pi`, `opencode`) for smaller/open-weight models | Prescriptive scaffolds help weaker models but slow down and raise cost on frontier models. |
 
 ## Design principles
 
-1. **Dual-Mode trust boundary.** `NativeLocal` runs unmodified local CLIs with the operator's login once the operator grants trust for the exact SHA-256 config digest, without reading, hashing, storing, or proxying consumer OAuth tokens. `VaultSandbox` strips credentials, enforces `--network none` containment, and uses commercial API keys or self-hosted gateways through a host Unix domain socket proxy.
-2. **Independent verification.** Host code extracts diffs, runs checks, verifies byte-equal commit restacks, and records `command_receipts`, hidden-ref checkpoints, scrubbed transcripts, and audit logs. Model agreement never counts as proof.
-3. **CLI-first with optional MCP.** Every operation belongs on `oap` with `--json`, bounded output, and clear exit codes. MCP stays optional and host-mediated, never auto-trusted from repository `.mcp.json` files.
-4. **Honest controls and explicit uncertainty.** Separate recorded, delivered, acknowledged, and `"outcome uncertain"` states so crashes and disconnects never hide whether a side effect ran.
-5. **Respect user settings and files.** Never write to or `chmod` read-only user config directories (read-only regular config directories and files). Separate desired user choices from observed worker reports so stale reports never overwrite user settings.
+1. **Dual-Mode trust boundary with real local confinement.** `NativeLocal` runs unmodified local CLIs with the operator's login once the operator grants trust for the exact SHA-256 workspace digest (including executable configs, hooks, `AGENTS.md`, and `SKILL.md`), without extracting or proxying consumer OAuth tokens. `VaultSandbox` (pulled forward as default-on local OS confinement in Stage 2) isolates filesystem writes, strips host secrets, and routes egress through an allowlisted host-bound proxy.
+2. **Independent verification and truthful uncertainty.** Host code extracts diffs, runs checks, verifies byte-equal commit restacks, persists started-call truthfulness, and records `command_receipts`, hidden-ref checkpoints, scrubbed transcripts, and audit logs. Model agreement never counts as proof.
+3. **CLI-first with minimal optional MCP.** Every operation belongs on `oap` with `--json`, bounded output, and clear exit codes. Repo `.mcp.json` stays fail-closed and ignored by default; OAP does not build a sprawling per-tool MCP firewall or adopt A2A.
+4. **Separate immutable host history from disposable model context.** Host events, checkpoints, and receipts are append-only and authoritative; active model context is disposable and replaceable across harnesses.
+5. **Respect user settings and files.** Never write to or `chmod` read-only user config directories. Separate desired user choices from observed worker reports, and separate *Seen* attention state from execution outcomes (*Failed* / *Uncertain*).
 6. **Zero default telemetry.** Emit no analytics, crash reports, update pings, or external CDN requests. Self-host Paper Mono and Instrument Sans.
 
 ## Product family boundaries (strictly optional integrations)
 
-OAP is **100% standalone** with zero hard sibling CLI dependencies. External tools attach strictly as optional probes, consumers, or portable file-format peers behind narrow, versioned contracts. No shared database, compulsory account, or monolithic event bus.
+OAP is **100% standalone** with zero hard sibling CLI dependencies. External tools attach strictly as optional probes, read-only consumers, or portable file-format peers behind narrow contracts. No shared database, compulsory account, or monolithic event bus.
 
-- **Rex-native workspace (`rex-projects`, proposed in Stage 2 `#162`).** Targets a shared, opt-in portable on-disk `project.toml`, Project Store (`notes.md`, `handoff.md`, `preferences.md`, `plans/`, `workflows/`, `artifacts/`, extending read-only-by-default external `brief.md`/`progress.md`/`prompt.md` charters with explicit operator export authorization), and one-shot `templates/*.toml` contract so operators move Projects and Templates cleanly between Rex blocks and OAP without lock-in.
-- **Passdown (optional).** OAP owns live session-compaction and editable `/handoff` prompts. OAP optionally consumes Passdown read-only for durable, code-pinned repository lessons and maps.
-- **Pace (optional).** Stage 2 (`#150`) tracks native harness usage signals and integer `cost_usd_ticks` standalone. When `Pace` is installed and configured, OAP can read `pace status --format json` (`schema_version: 2`, `stdout` only) as an optional external allowance probe without requiring `Pace` for core dispatch.
-- **Cede (optional).** Stage 3 (`#158`) uses standalone OS/cgroup load and memory guards by default. On Linux hosts where `Cede` is installed and opted in, OAP can optionally wrap workloads through `cede run --wait 0`, disambiguating exit `75` via `cede inspect <id> --json`.
-- **Baro, Latis, and ProofRig (optional).** Optional external performance diagnostics, CBOM/SARIF verification, and held-out benchmark scenarios consumed through CLI contracts.
-- **Cloud workspaces and Gantry (open decision).** Stage 3 and Stage 4 cloud-agent and VM isolation architecture, including whether or how it integrates with Gantry, remains open and undecided. Do not commit to `oap.runner.v2` or build a second hypervisor yet.
+- **Rex-native workspace (`rex-projects`, `#162`).** Owns operating live native terminal agents in Rex 1.1 blocks (with an optional unified TUI block), sharing OAP's small human-readable external charter / typed `handoff.md` / evidence JSON contract without duplicating OAP's Rust daemon or forcing identical widgets.
+- **Passdown (optional).** OAP owns live `/handoff` snapshots and append-only session events. OAP optionally consumes Passdown read-only for durable, code-pinned repository lessons and maps.
+- **Pace (optional).** Stage 2 (`#150`) tracks native usage signals and integer `cost_usd_ticks` standalone. When `Pace` is installed and configured, OAP can read `pace status --format json` (`schema_version: 2`, `stdout` only) as an optional allowance probe without requiring `Pace` for core dispatch.
+- **Cede, Baro, Latis, and ProofRig (optional).** Strictly optional external host-admission, diagnostics, CBOM/SARIF verification, and held-out benchmark tools consumed through CLI contracts.
+- **Cloud workspaces and Gantry (open decision).** Stage 4 cloud-agent and VM isolation architecture, including whether or how it integrates with Gantry, remains open and undecided. Do not commit to `oap.runner.v2` or build a second hypervisor yet.
 
 ## Permanent refusals
 
 - **Unconfirmed agent-installed server-side JS plugins.** Prompt-injected agents must never edit and hot-load host code on the server.
 - **Long-lived `localStorage` bearer tokens and URL query credentials.** Browser auth uses `HttpOnly; SameSite=Strict` cookies on loopback/LAN and post-quantum device grants in Stage 3; `?token=` query strings stay unconditionally rejected.
-- **Permissive HTML widget CSPs.** Any optional Stage 3 HTML widgets must block `https:` script/style/connect egress and `'unsafe-eval'`.
+- **Agent-authored HTML widget runtimes and shared browser takeover inside the daemon.** Rejected permanently to keep the core attack surface lean.
 - **Heavy per-session JS runtimes and mandatory Navigation API gates.** No bundled Electron/Chromium desktop shell, no Node worker process per session, and no browser gate requiring the Navigation API.
-- **Residential-IP browser proxying and OS cookie or passkey reuse.** Browser takeover uses a fresh per-workspace profile with default-deny egress blocking LAN, metadata, and OAP origins.
 - **Blind cap-based worktree deletion ignoring `git status`.** Removal and rollback require ownership, identity, and nested-worktree proofs plus dirty/unmerged checks.
+- **Auto-merging pull requests and agent-forged human approvals.** Publication defaults to local branches, auto-merge is permanently refused, and every approval records distinct human vs agent authorship.
 - **Cloud-hosted agent loops over self-hosted workers.** Remote runners keep execution sovereignty on operator hardware.
 - **Self-hosted compute or BYOK taxes.** Core orchestration, CLI, cockpit, and single-org self-hosted server stay Apache-2.0 forever.
