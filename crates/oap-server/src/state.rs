@@ -538,19 +538,21 @@ impl AppState {
                 harness_id,
                 ..
             } => {
-                let inherits_implicit_acp = harness.is_none()
-                    && snapshot
+                if is_blank(harness_id)
+                    && let Some(project) = snapshot
                         .workspaces
                         .get(workspace_id)
                         .and_then(|ws| snapshot.projects.get(&ws.project_id))
-                        .is_some_and(|p| {
-                            p.default_harness == oap_domain::HarnessKind::Acp
-                                && p.harness_id.is_none()
-                        });
-                if is_blank(harness_id)
-                    && (*harness == Some(oap_domain::HarnessKind::Acp) || inherits_implicit_acp)
                 {
-                    *harness_id = self.harnesses.resolve_default_acp_id();
+                    let inherited_id = if harness.is_some_and(|h| h != project.default_harness) {
+                        None
+                    } else {
+                        project.harness_id.as_deref()
+                    };
+                    let effective_harness = harness.unwrap_or(project.default_harness);
+                    if effective_harness == oap_domain::HarnessKind::Acp && inherited_id.is_none() {
+                        *harness_id = self.harnesses.resolve_default_acp_id();
+                    }
                 }
             }
             DomainCommand::SendPrompt {
@@ -565,17 +567,31 @@ impl AppState {
                 {
                     thread.harness_id = self.harnesses.resolve_default_acp_id();
                 }
-                let existing_acp_id = snapshot
-                    .threads
-                    .get(thread_id)
-                    .filter(|t| t.harness == oap_domain::HarnessKind::Acp)
-                    .and_then(|t| t.harness_id.clone());
-                if is_blank(harness_id)
-                    && (*harness == Some(oap_domain::HarnessKind::Acp)
-                        || (harness.is_none() && existing_acp_id.is_some()))
-                {
-                    *harness_id =
-                        existing_acp_id.or_else(|| self.harnesses.resolve_default_acp_id());
+                if is_blank(harness_id) && *harness == Some(oap_domain::HarnessKind::Acp) {
+                    let prev_is_pinned_acp = snapshot.threads.get(thread_id).is_some_and(|t| {
+                        let (mut eff_kind, mut eff_id) = (t.harness, t.harness_id.clone());
+                        for q in &t.queue {
+                            let next_kind = q
+                                .harness_id
+                                .as_deref()
+                                .map(oap_domain::HarnessKind::from_harness_id)
+                                .or(q.harness)
+                                .unwrap_or(eff_kind);
+                            let next_id = if let Some(hid) = q.harness_id.clone() {
+                                Some(hid)
+                            } else if q.harness.is_some_and(|h| h != eff_kind) {
+                                next_kind.canonical_id().map(str::to_owned)
+                            } else {
+                                eff_id
+                            };
+                            eff_kind = next_kind;
+                            eff_id = next_id;
+                        }
+                        eff_kind == oap_domain::HarnessKind::Acp && eff_id.is_some()
+                    });
+                    if !prev_is_pinned_acp {
+                        *harness_id = self.harnesses.resolve_default_acp_id();
+                    }
                 }
             }
             DomainCommand::SteerThread { thread_id, .. } => {

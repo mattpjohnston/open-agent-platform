@@ -3200,6 +3200,140 @@ done
     assert_eq!(persisted.harness_id.as_deref(), Some("freehand"));
     assert_eq!(persisted.queue.len(), 1);
     assert_eq!(persisted.queue[0].queue_item_id, queued_item_id);
+    assert_eq!(persisted.queue[0].harness, None);
+    assert_eq!(persisted.queue[0].harness_id, None);
+
+    // Queue an explicit switch to Mock, then an unspecified follow-up: the follow-up must keep
+    // `harness_id: None` so it inherits Mock instead of reverting back to FreeHand.
+    let _switch_q: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "q2",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_fh_auto_q2").unwrap(),
+                thread_id: thread_id.clone(),
+                prompt: "switch to mock".to_owned(),
+                delivery_mode: Some(DeliveryMode::Queue),
+                review_comment_ids: None,
+                interaction_mode: None,
+                harness: Some(HarnessKind::Mock),
+                harness_id: None,
+                model: None,
+                clear_model: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let _follow_q: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "q3",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_fh_auto_q3").unwrap(),
+                thread_id: thread_id.clone(),
+                prompt: "stay on mock".to_owned(),
+                delivery_mode: Some(DeliveryMode::Queue),
+                review_comment_ids: None,
+                interaction_mode: None,
+                harness: None,
+                harness_id: None,
+                model: None,
+                clear_model: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let snap2 = srv.state().store.lock().unwrap().load_snapshot().unwrap();
+    let persisted2 = snap2
+        .threads
+        .iter()
+        .find(|t| t.id == thread_id)
+        .expect("persisted thread");
+    assert_eq!(persisted2.queue.len(), 3);
+    assert_eq!(persisted2.queue[1].harness, Some(HarnessKind::Mock));
+    assert_eq!(persisted2.queue[2].harness, None);
+    assert_eq!(persisted2.queue[2].harness_id, None);
 
     srv.shutdown().await;
+
+    // Explicit project adapter (`freehand`) must NOT be overridden by registry default (`opencode`)
+    // when `thread.create` passes `harness: Some(Acp)` with `harness_id: None`.
+    let opencode_bin = bin_dir.path().join("opencode");
+    fs::write(&opencode_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&opencode_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let registry2 = HarnessRegistry::with_mock_and_custom(MockHarnessConfig::default(), vec![])
+        .with_acp_search_path(bin_dir.path());
+    assert_eq!(
+        registry2.resolve_default_acp_id().as_deref(),
+        Some("opencode")
+    );
+    let srv2 = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry2),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws2, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv2.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws2).await;
+
+    let reg2: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws2,
+            "reg2",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_fh_explicit_reg").unwrap(),
+                root_path: repo.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Acp),
+                harness_id: Some("freehand".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reg2.project.harness_id.as_deref(), Some("freehand"));
+
+    let inherited_thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws2,
+            "tc2",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_fh_inherit_tc").unwrap(),
+                workspace_id: reg2.default_workspace.id,
+                title: Some("Inherit FreeHand".to_owned()),
+                harness: Some(HarnessKind::Acp),
+                harness_id: None,
+                model: None,
+                interaction_mode: None,
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inherited_thr.thread.harness_id.as_deref(), Some("freehand"));
+
+    srv2.shutdown().await;
 }
