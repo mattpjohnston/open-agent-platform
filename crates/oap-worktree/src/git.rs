@@ -5682,19 +5682,348 @@ pub fn commit_changes(
     Ok(res)
 }
 
-/// Opens a pull request via `gh pr create` if configured, or returns a clean typed error
-/// ([`WorktreeError::PrUnavailable`]) without ever faking success.
+/// Verified branch and commit state produced by [`preflight_and_push_pull_request`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedPrPush {
+    /// Verified feature branch name.
+    pub branch: String,
+    /// Resolved and validated target base branch name.
+    pub base_branch: String,
+    /// Verified pinned commit SHA (`HEAD` on `branch`).
+    pub pushed_sha: String,
+    /// Lowercase hex SHA-256 of the verified `origin` push target URL (never raw credentials).
+    pub remote_url_sha256: String,
+    /// Whether [`push_commit_sha`] pushed `pushed_sha` to `origin/<branch>`.
+    pub pushed: bool,
+}
+
+/// Parses a GitHub/GHE remote URL (`https://host/owner/repo[.git]`, `ssh://git@host[:port]/owner/repo[.git]`,
+/// or `git@host:owner/repo[.git]`) into a canonical `host/owner/repo` spec for `gh --repo`.
 ///
-/// Unconditionally verifies the local branch still points at [`OpenPrOptions::pinned_sha`]
-/// (failing closed with [`WorktreeError::BranchDrifted`] on drift) and pushes via
-/// [`push_commit_sha`] with the required [`OpenPrOptions::pinned_push_url`] when
-/// [`OpenPrOptions::push_first`] is `true`. Re-verifies the pinned branch and SHA immediately
-/// before invoking `gh pr create`.
-pub fn open_pull_request(
+/// Returns `None` for local filesystem remotes or unrecognized URL formats.
+pub fn parse_gh_repo_spec(remote_url: &str) -> Option<String> {
+    let trimmed = remote_url.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with("file://") {
+        return None;
+    }
+
+    let (host_port, path_raw) = if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("ssh://"))
+        .or_else(|| trimmed.strip_prefix("git://"))
+    {
+        let (authority, path) = rest.split_once('/')?;
+        let host_part = authority.rsplit('@').next().unwrap_or(authority);
+        (host_part, path)
+    } else if let Some((left, path)) = trimmed.split_once(':')
+        && !left.contains('/')
+        && !left.contains('\\')
+    {
+        let host_part = left.rsplit('@').next().unwrap_or(left);
+        (host_part, path)
+    } else {
+        return None;
+    };
+
+    let host = host_port.split(':').next()?.trim();
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return None;
+    }
+    let clean_path = path_raw.trim_matches('/');
+    let clean_path = clean_path.strip_suffix(".git").unwrap_or(clean_path);
+    let mut segments = clean_path.split('/');
+    let owner = segments.next()?;
+    let repo = segments.next()?;
+    if segments.next().is_some() || owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    let valid_seg = |s: &str| {
+        !s.starts_with('-')
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    };
+    if !valid_seg(owner) || !valid_seg(repo) {
+        return None;
+    }
+    Some(format!("{}/{}/{}", host.to_ascii_lowercase(), owner, repo))
+}
+
+fn pr_url_matches_repo_spec(pr_url: &str, repo_spec: &str) -> bool {
+    let without_scheme = pr_url
+        .strip_prefix("https://")
+        .or_else(|| pr_url.strip_prefix("http://"))
+        .unwrap_or("");
+    let prefix = format!("{repo_spec}/pull/");
+    without_scheme
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+}
+
+/// Checks whether `origin`'s remote push URL matches `expected_remote_url_sha256` (if provided) and
+/// whether `refs/heads/<branch>` on `origin` currently points to `pinned_sha` via `git ls-remote`.
+///
+/// Returns `Ok(true)` when the remote branch matches `pinned_sha`, `Ok(false)` when the remote
+/// ref is absent or points to a different commit, or `Err` on unsafe/drifted remote URL or Git failure.
+pub fn remote_branch_matches_pinned_sha(
+    workspace_dir: &Path,
+    branch: &str,
+    pinned_sha: &str,
+    expected_remote_url_sha256: Option<&str>,
+) -> Result<bool, WorktreeError> {
+    let repo_root = ensure_git_repo_root(workspace_dir)?;
+    validate_ref_name(branch)?;
+    validate_commit_sha(pinned_sha)?;
+    let live_remote = resolve_single_push_url(&repo_root, "origin")?.ok_or(
+        WorktreeError::PrUnavailable("git remote 'origin' is not configured"),
+    )?;
+    if let Some(expected_digest) = expected_remote_url_sha256
+        && sha256_hex(live_remote.effective_target.as_bytes()) != expected_digest
+    {
+        return Err(WorktreeError::UnsafeGitConfig(
+            "remote push URL changed after outgoing scan",
+        ));
+    }
+    check_remote_ref_matches_sha(
+        &repo_root,
+        &live_remote.effective_target,
+        branch,
+        pinned_sha,
+    )
+}
+
+fn check_remote_ref_matches_sha(
+    repo_root: &Path,
+    effective_target: &str,
+    branch: &str,
+    pinned_sha: &str,
+) -> Result<bool, WorktreeError> {
+    let full_ref = format!("refs/heads/{branch}");
+    let out = git_cmd(repo_root)?
+        .args(["ls-remote", "--heads", "--", effective_target, &full_ref])
+        .output()?;
+    if !out.status.success() {
+        return Err(WorktreeError::GitCommandFailed {
+            command: "ls-remote",
+            detail: "remote branch verification failed".to_owned(),
+        });
+    }
+    let stdout = std::str::from_utf8(&out.stdout)
+        .map_err(|_| WorktreeError::InvalidRef("ls-remote output is not valid UTF-8"))?;
+    for line in stdout.lines() {
+        let Some((oid, ref_name)) = line.split_once('\t') else {
+            continue;
+        };
+        if ref_name.trim() == full_ref {
+            return Ok(oid.trim().eq_ignore_ascii_case(pinned_sha));
+        }
+    }
+    Ok(false)
+}
+
+fn verify_remote_branch_matches_pinned_sha(
+    repo_root: &Path,
+    effective_target: &str,
+    branch: &str,
+    pinned_sha: &str,
+) -> Result<(), WorktreeError> {
+    if check_remote_ref_matches_sha(repo_root, effective_target, branch, pinned_sha)? {
+        Ok(())
+    } else {
+        Err(WorktreeError::BranchDrifted)
+    }
+}
+
+struct ReconciledPrRow<'a> {
+    pr_number: u32,
+    state_upper: String,
+    draft: bool,
+    head_oid: &'a str,
+    is_cross_repo: bool,
+    url: &'a str,
+}
+
+fn parse_reconciled_pr_row(line: &str) -> Result<ReconciledPrRow<'_>, WorktreeError> {
+    let mut parts = line.splitn(6, '\t');
+    let (
+        Some(num_str),
+        Some(state_str),
+        Some(draft_str),
+        Some(head_oid),
+        Some(cross_str),
+        Some(url),
+    ) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    )
+    else {
+        return Err(WorktreeError::PrUnavailable(
+            "ambiguous gh pr list output while reconciling pull request state",
+        ));
+    };
+    let pr_number = num_str.trim().parse::<u32>().map_err(|_| {
+        WorktreeError::PrUnavailable(
+            "ambiguous gh pr list number while reconciling pull request state",
+        )
+    })?;
+    let draft = draft_str.trim().parse::<bool>().map_err(|_| {
+        WorktreeError::PrUnavailable(
+            "ambiguous gh pr list draft flag while reconciling pull request state",
+        )
+    })?;
+    let is_cross_repo = cross_str.trim().parse::<bool>().map_err(|_| {
+        WorktreeError::PrUnavailable(
+            "ambiguous gh pr list cross-repository flag while reconciling pull request state",
+        )
+    })?;
+    let url_trimmed = url.trim();
+    if !(url_trimmed.starts_with("http://") || url_trimmed.starts_with("https://")) {
+        return Err(WorktreeError::PrUnavailable(
+            "ambiguous gh pr list URL while reconciling pull request state",
+        ));
+    }
+    let head_oid_trimmed = head_oid.trim();
+    validate_commit_sha(head_oid_trimmed).map_err(|_| {
+        WorktreeError::PrUnavailable(
+            "ambiguous gh pr list headRefOid while reconciling pull request state",
+        )
+    })?;
+    Ok(ReconciledPrRow {
+        pr_number,
+        state_upper: state_str.trim().to_ascii_uppercase(),
+        draft,
+        head_oid: head_oid_trimmed,
+        is_cross_repo,
+        url: url_trimmed,
+    })
+}
+
+fn reconcile_existing_pr_with_gh(
+    workspace_dir: &Path,
+    branch: &str,
+    base_branch: &str,
+    pinned_sha: &str,
+    gh_repo: Option<&str>,
+    gh_bin: Option<&Path>,
+) -> Result<Option<OpenPrResult>, WorktreeError> {
+    const MAX_RECONCILED_ROWS: usize = 100;
+    let limit_arg = (MAX_RECONCILED_ROWS + 1).to_string();
+    let mut cmd = gh_cmd(Some(workspace_dir), gh_bin);
+    if let Some(repo_spec) = gh_repo {
+        cmd.args(["--repo", repo_spec]);
+    }
+    let out = cmd
+        .args([
+            "pr",
+            "list",
+            "--head",
+            branch,
+            "--base",
+            base_branch,
+            "--state",
+            "all",
+            "--json",
+            "number,url,state,isDraft,headRefOid,isCrossRepository",
+            "--limit",
+            &limit_arg,
+            "--template",
+            "{{range .}}{{.number}}\t{{.state}}\t{{.isDraft}}\t{{.headRefOid}}\t{{.isCrossRepository}}\t{{.url}}\n{{end}}",
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(WorktreeError::PrUnavailable(
+            "gh pr list failed while reconciling pull request state",
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut parsed_rows = 0usize;
+    let mut open_match: Option<OpenPrResult> = None;
+    let mut terminal_match: Option<(u32, String, String)> = None;
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        parsed_rows += 1;
+        let row = parse_reconciled_pr_row(line)?;
+        if row.head_oid.len() != pinned_sha.len() {
+            return Err(WorktreeError::PrUnavailable(
+                "ambiguous gh pr list headRefOid length while reconciling pull request state",
+            ));
+        }
+        if row.is_cross_repo {
+            continue;
+        }
+        if let Some(repo_spec) = gh_repo
+            && !pr_url_matches_repo_spec(row.url, repo_spec)
+        {
+            return Err(WorktreeError::UnsafeGitConfig(
+                "gh pr list returned a same-repository pull request URL for a different repository",
+            ));
+        }
+        if !row.head_oid.eq_ignore_ascii_case(pinned_sha) {
+            continue;
+        }
+        if row.state_upper == "OPEN" {
+            if open_match.is_some() {
+                return Err(WorktreeError::PrUnavailable(
+                    "multiple matching open PRs returned while reconciling pull request state",
+                ));
+            }
+            open_match = Some(OpenPrResult {
+                branch: branch.to_owned(),
+                base_branch: base_branch.to_owned(),
+                pr_number: row.pr_number,
+                pr_url: row.url.to_owned(),
+                draft: row.draft,
+            });
+        } else if row.state_upper == "CLOSED" || row.state_upper == "MERGED" {
+            terminal_match = Some((row.pr_number, row.url.to_owned(), row.state_upper));
+        } else {
+            return Err(WorktreeError::PrUnavailable(
+                "unknown PR state in gh pr list output while reconciling pull request state",
+            ));
+        }
+    }
+    if parsed_rows > MAX_RECONCILED_ROWS {
+        return Err(WorktreeError::PrUnavailable(
+            "gh pr list output exceeded reconciliation limit; verify pull request state manually",
+        ));
+    }
+    if let Some(existing) = open_match {
+        return Ok(Some(existing));
+    }
+    if let Some((pr_number, pr_url, state)) = terminal_match {
+        return Err(WorktreeError::PrAlreadyFinalizedOnRemote {
+            pr_number,
+            pr_url,
+            state,
+        });
+    }
+    Ok(None)
+}
+
+/// Validates PR prerequisites (`title`, pinned branch/SHA, base branch, `origin` remote URL pin,
+/// and `gh` availability) WITHOUT executing `git push`.
+///
+/// Durable callers persist push intent after this preflight succeeds and BEFORE executing
+/// [`push_commit_sha`] so crashes mid-push remain recoverable.
+pub fn preflight_pull_request_with_gh(
     workspace_dir: &Path,
     opts: &OpenPrOptions,
-) -> Result<OpenPrResult, WorktreeError> {
-    ensure_git_repo(workspace_dir)?;
+    gh_bin: Option<&Path>,
+) -> Result<PreparedPrPush, WorktreeError> {
+    let repo_root = ensure_git_repo_root(workspace_dir)?;
     let title = opts.title.trim();
     if title.is_empty() {
         return Err(WorktreeError::InvalidPath("PR title must not be empty"));
@@ -5731,23 +6060,98 @@ pub fn open_pull_request(
         ));
     }
 
-    let remote_check = git_cmd(workspace_dir)?
-        .args(["remote", "get-url", "origin"])
-        .output()?;
-    if !remote_check.status.success() {
-        return Err(WorktreeError::PrUnavailable(
-            "git remote 'origin' is not configured",
+    let live_remote = resolve_single_push_url(&repo_root, "origin")?.ok_or(
+        WorktreeError::PrUnavailable("git remote 'origin' is not configured"),
+    )?;
+    if let Some(expected_url) = pinned_push_url
+        && live_remote.effective_target != expected_url
+    {
+        return Err(WorktreeError::UnsafeGitConfig(
+            "remote push URL changed after outgoing scan",
         ));
     }
+    let remote_url_sha256 = sha256_hex(live_remote.effective_target.as_bytes());
 
-    let gh_check = gh_cmd(None).arg("--version").output();
+    let gh_check = gh_cmd(None, gh_bin).arg("--version").output();
     if !matches!(gh_check, Ok(ref out) if out.status.success()) {
         return Err(WorktreeError::PrUnavailable("gh CLI is not installed"));
     }
 
-    if let Some(pinned_url) = pinned_push_url {
-        let _ = push_commit_sha(workspace_dir, "origin", &pinned, &branch, Some(pinned_url))?;
+    Ok(PreparedPrPush {
+        branch,
+        base_branch,
+        pushed_sha: pinned,
+        remote_url_sha256,
+        pushed: false,
+    })
+}
+
+/// Validates PR prerequisites (`title`, pinned branch/SHA, base branch, `origin` remote, and `gh`
+/// availability) and, when [`OpenPrOptions::push_first`] is `true`, pushes the exact pinned commit
+/// SHA to `origin/<branch>` via [`push_commit_sha`].
+pub fn preflight_and_push_pull_request(
+    workspace_dir: &Path,
+    opts: &OpenPrOptions,
+) -> Result<PreparedPrPush, WorktreeError> {
+    preflight_and_push_pull_request_with_gh(workspace_dir, opts, None)
+}
+
+/// Same as [`preflight_and_push_pull_request`] with an optional explicit `gh` executable path
+/// (intended for isolated tests without mutating process `PATH`).
+pub fn preflight_and_push_pull_request_with_gh(
+    workspace_dir: &Path,
+    opts: &OpenPrOptions,
+    gh_bin: Option<&Path>,
+) -> Result<PreparedPrPush, WorktreeError> {
+    let mut prepared = preflight_pull_request_with_gh(workspace_dir, opts, gh_bin)?;
+    if opts.push_first {
+        let pinned_url = opts
+            .pinned_push_url
+            .as_deref()
+            .ok_or(WorktreeError::InvalidRef(
+                "push URL must be pinned before pushing PR",
+            ))?;
+        let _ = push_commit_sha(
+            workspace_dir,
+            "origin",
+            &prepared.pushed_sha,
+            &prepared.branch,
+            Some(pinned_url),
+        )?;
+        prepared.pushed = true;
     }
+    Ok(prepared)
+}
+
+/// Re-verifies repository Git config safety, remote repository identity, local and remote branch
+/// tips against [`OpenPrOptions::pinned_sha`], and `gh` availability, then reconciles any
+/// pre-existing PR (when `reconcile_existing` is `true`) or creates the pull request via
+/// `gh pr create` without re-pushing.
+pub fn create_pull_request_on_remote(
+    workspace_dir: &Path,
+    opts: &OpenPrOptions,
+    base_branch: &str,
+) -> Result<OpenPrResult, WorktreeError> {
+    create_pull_request_on_remote_with_gh(workspace_dir, opts, base_branch, None, false, None)
+}
+
+/// Same as [`create_pull_request_on_remote`] with optional remote URL digest verification,
+/// pre-existing PR reconciliation (`gh pr list --state all`), and an explicit `gh` executable path
+/// for tests.
+pub fn create_pull_request_on_remote_with_gh(
+    workspace_dir: &Path,
+    opts: &OpenPrOptions,
+    base_branch: &str,
+    expected_remote_url_sha256: Option<&str>,
+    reconcile_existing: bool,
+    gh_bin: Option<&Path>,
+) -> Result<OpenPrResult, WorktreeError> {
+    let repo_root = ensure_git_repo_root(workspace_dir)?;
+    let title = opts.title.trim();
+    if title.is_empty() {
+        return Err(WorktreeError::InvalidPath("PR title must not be empty"));
+    }
+    validate_ref_name(base_branch)?;
 
     // Re-check local Git config, branch identity, and pinned HEAD immediately before spawning `gh`.
     reject_repo_local_exec_config(workspace_dir)?;
@@ -5755,9 +6159,63 @@ pub fn open_pull_request(
     if live_branch != opts.pinned_branch {
         return Err(WorktreeError::BranchDrifted);
     }
-    let _ = verify_pinned_branch_head(workspace_dir, &live_branch, &pinned)?;
+    if live_branch == base_branch {
+        return Err(WorktreeError::PrUnavailable(
+            "cannot open pull request from the base branch",
+        ));
+    }
+    let pinned = verify_pinned_branch_head(workspace_dir, &live_branch, &opts.pinned_sha)?;
 
-    let mut gh_command = gh_cmd(Some(workspace_dir));
+    let live_remote = resolve_single_push_url(&repo_root, "origin")?.ok_or(
+        WorktreeError::PrUnavailable("git remote 'origin' is not configured"),
+    )?;
+    if let Some(expected_digest) = expected_remote_url_sha256
+        && sha256_hex(live_remote.effective_target.as_bytes()) != expected_digest
+    {
+        return Err(WorktreeError::UnsafeGitConfig(
+            "remote push URL changed after outgoing scan",
+        ));
+    }
+    verify_remote_branch_matches_pinned_sha(
+        &repo_root,
+        &live_remote.effective_target,
+        &live_branch,
+        &pinned,
+    )?;
+
+    let gh_repo = parse_gh_repo_spec(&live_remote.effective_target);
+    // In production (`gh_bin.is_none()`), NEVER invoke `gh` without an explicitly pinned
+    // `--repo host/owner/repo` derived from the verified push remote, preventing a local pushurl
+    // paired with a different GitHub fetch remote or `gh repo set-default` from targeting the
+    // wrong repository.
+    if gh_bin.is_none() && gh_repo.is_none() {
+        return Err(WorktreeError::PrUnavailable(
+            "origin push remote is not a recognized GitHub repository URL",
+        ));
+    }
+
+    let gh_check = gh_cmd(None, gh_bin).arg("--version").output();
+    if !matches!(gh_check, Ok(ref out) if out.status.success()) {
+        return Err(WorktreeError::PrUnavailable("gh CLI is not installed"));
+    }
+
+    if reconcile_existing
+        && let Some(existing) = reconcile_existing_pr_with_gh(
+            workspace_dir,
+            &live_branch,
+            base_branch,
+            &pinned,
+            gh_repo.as_deref(),
+            gh_bin,
+        )?
+    {
+        return Ok(existing);
+    }
+
+    let mut gh_command = gh_cmd(Some(workspace_dir), gh_bin);
+    if let Some(ref repo_spec) = gh_repo {
+        gh_command.args(["--repo", repo_spec]);
+    }
     gh_command.args([
         "pr",
         "create",
@@ -5766,9 +6224,9 @@ pub fn open_pull_request(
         "--body",
         &opts.body,
         "--base",
-        &base_branch,
+        base_branch,
         "--head",
-        &branch,
+        &live_branch,
     ]);
     if opts.draft {
         gh_command.arg("--draft");
@@ -5780,14 +6238,63 @@ pub fn open_pull_request(
         ));
     }
     let (pr_number, pr_url) = parse_gh_pr_url(&out.stdout)?;
+    if let Some(ref repo_spec) = gh_repo
+        && !pr_url_matches_repo_spec(&pr_url, repo_spec)
+    {
+        return Err(WorktreeError::UnsafeGitConfig(
+            "gh pr create returned a pull request URL for a different repository",
+        ));
+    }
 
     Ok(OpenPrResult {
-        branch,
-        base_branch,
+        branch: live_branch,
+        base_branch: base_branch.to_owned(),
         pr_number,
         pr_url,
         draft: opts.draft,
     })
+}
+
+/// Opens a pull request via `gh pr create` if configured, or returns a clean typed error
+/// without ever faking success.
+///
+/// Unconditionally verifies the local and remote branch still point at [`OpenPrOptions::pinned_sha`]
+/// (failing closed with [`WorktreeError::BranchDrifted`] on drift) and pushes via
+/// [`push_commit_sha`] with the required [`OpenPrOptions::pinned_push_url`] when
+/// [`OpenPrOptions::push_first`] is `true`. If the remote push succeeds and subsequent PR
+/// creation fails, returns [`WorktreeError::PrCreationFailedAfterPush`] carrying the pushed
+/// branch and commit SHA so callers never lose visibility into the partial remote effect.
+pub fn open_pull_request(
+    workspace_dir: &Path,
+    opts: &OpenPrOptions,
+) -> Result<OpenPrResult, WorktreeError> {
+    open_pull_request_with_gh(workspace_dir, opts, None)
+}
+
+/// Same as [`open_pull_request`] with an optional explicit `gh` executable path (intended for
+/// isolated tests without mutating process `PATH`).
+pub fn open_pull_request_with_gh(
+    workspace_dir: &Path,
+    opts: &OpenPrOptions,
+    gh_bin: Option<&Path>,
+) -> Result<OpenPrResult, WorktreeError> {
+    let prepared = preflight_and_push_pull_request_with_gh(workspace_dir, opts, gh_bin)?;
+    match create_pull_request_on_remote_with_gh(
+        workspace_dir,
+        opts,
+        &prepared.base_branch,
+        Some(&prepared.remote_url_sha256),
+        false,
+        gh_bin,
+    ) {
+        Ok(res) => Ok(res),
+        Err(err) if prepared.pushed => Err(WorktreeError::PrCreationFailedAfterPush {
+            branch: prepared.branch,
+            pushed_sha: prepared.pushed_sha,
+            source: Box::new(err),
+        }),
+        Err(err) => Err(err),
+    }
 }
 
 fn parse_gh_pr_url(stdout: &[u8]) -> Result<(u32, String), WorktreeError> {
@@ -6834,12 +7341,16 @@ pub(crate) fn git_cmd(dir: &Path) -> Result<Command, WorktreeError> {
 
 /// Hardened `gh` CLI builder stripping `OAP_AUTH_TOKEN` and propagating Git's safe config
 /// overrides via `GIT_CONFIG_*` environment variables so nested `git` invocations stay locked down.
-fn gh_cmd(dir: Option<&Path>) -> Command {
-    let mut cmd = Command::new("gh");
+fn gh_cmd(dir: Option<&Path>, gh_bin: Option<&Path>) -> Command {
+    let mut cmd = match gh_bin {
+        Some(path) => Command::new(path),
+        None => Command::new("gh"),
+    };
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
     cmd.env_remove("OAP_AUTH_TOKEN")
+        .env_remove("GH_REPO")
         .env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_NO_REPLACE_OBJECTS", "1")

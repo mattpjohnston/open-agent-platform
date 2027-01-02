@@ -16,9 +16,10 @@ use oap_worktree::{
     CommitOptions, DiffOptions, GitProbe, GitWorktreeRuntime, LocalDirRuntime, OpenPrOptions,
     RollbackBranchState, TaintedCleanupStage, WorkspaceRuntime, WorkspaceSpec, WorktreeError,
     WorktreeHead, WorktreeIdentity, WorktreeInfo, add_worktree, capture_hidden_checkpoint,
-    checkpoint_ref_name, cleanup_tainted_worktree, commit_local_changes, current_branch,
-    current_head, delete_checkpoint_ref, extract_diff, is_git_repository, list_worktrees,
-    open_pull_request, preserve_reclaimed_commit, probe_git_repo, push_branch, push_commit_sha,
+    checkpoint_ref_name, cleanup_tainted_worktree, commit_local_changes,
+    create_pull_request_on_remote_with_gh, current_branch, current_head, delete_checkpoint_ref,
+    extract_diff, is_git_repository, list_worktrees, open_pull_request, open_pull_request_with_gh,
+    parse_gh_repo_spec, preserve_reclaimed_commit, probe_git_repo, push_branch, push_commit_sha,
     remove_worktree, remove_worktree_checked, restore_checkpoint_preserving_ignored,
     rollback_worktree, rollback_worktree_checked, scan_commit_ref_bytes, scan_outgoing_push_bytes,
     scan_workspace_candidate_bytes, validate_commit_sha, validate_relative_path,
@@ -9507,5 +9508,184 @@ fn non_forced_removal_refuses_unmerged_worktree_when_main_head_is_unborn() {
     assert_ne!(
         git(repo.path(), &["branch", "--list", "feat/child-commit"]),
         ""
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn open_pull_request_surfaces_pushed_branch_and_sha_when_gh_pr_create_fails_after_push() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = init_temp_repo();
+    let bare = TempDir::new().unwrap();
+    git(bare.path(), &["init", "--bare"]);
+    git(
+        repo.path(),
+        &["remote", "add", "origin", bare.path().to_str().unwrap()],
+    );
+    git(repo.path(), &["push", "-u", "origin", "main"]);
+    git(repo.path(), &["checkout", "-b", "feat/partial-pr"]);
+    fs::write(repo.path().join("feature.txt"), "hello\n").unwrap();
+    git(repo.path(), &["add", "feature.txt"]);
+    git(repo.path(), &["commit", "-m", "feat: partial pr"]);
+    let expected_sha = current_head(repo.path()).unwrap().unwrap();
+
+    let stub_dir = TempDir::new().unwrap();
+    let fake_gh = stub_dir.path().join("fake-gh");
+    fs::write(
+        &fake_gh,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'gh version 2.99.0'; exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_gh).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_gh, perms).unwrap();
+
+    let pinned_url = scan_outgoing_push_bytes(
+        repo.path(),
+        "origin",
+        &expected_sha,
+        "feat/partial-pr",
+        &mut |_, _| Ok(()),
+    )
+    .unwrap()
+    .expect("origin push URL should resolve");
+
+    let opts = OpenPrOptions {
+        title: "Partial push PR".to_owned(),
+        body: "Body".to_owned(),
+        base_branch: Some("main".to_owned()),
+        draft: false,
+        push_first: true,
+        pinned_sha: expected_sha.clone(),
+        pinned_branch: "feat/partial-pr".to_owned(),
+        pinned_push_url: Some(pinned_url),
+    };
+    let err = open_pull_request_with_gh(repo.path(), &opts, Some(&fake_gh)).unwrap_err();
+    assert_eq!(err.rpc_code(), RpcErrorCode::InternalError);
+    match err {
+        WorktreeError::PrCreationFailedAfterPush {
+            branch,
+            pushed_sha,
+            source,
+        } => {
+            assert_eq!(branch, "feat/partial-pr");
+            assert_eq!(pushed_sha, expected_sha);
+            assert!(matches!(*source, WorktreeError::PrUnavailable(_)));
+        }
+        other => panic!("expected PrCreationFailedAfterPush, got {other:?}"),
+    }
+    assert_eq!(
+        git(bare.path(), &["rev-parse", "refs/heads/feat/partial-pr"]),
+        expected_sha,
+        "remote branch must hold pushed_sha when PrCreationFailedAfterPush is returned"
+    );
+
+    // Without `push_first`, failure must stay `PrUnavailable` and never claim a push occurred.
+    let no_push_opts = OpenPrOptions {
+        push_first: false,
+        pinned_push_url: None,
+        ..opts
+    };
+    let no_push_err =
+        open_pull_request_with_gh(repo.path(), &no_push_opts, Some(&fake_gh)).unwrap_err();
+    assert!(
+        matches!(no_push_err, WorktreeError::PrUnavailable(_)),
+        "push_first=false must not report PrCreationFailedAfterPush: {no_push_err:?}"
+    );
+
+    // Canonical `gh --repo` spec parsing binds HTTPS/SSH repos and ignores local paths.
+    assert_eq!(
+        parse_gh_repo_spec("https://github.com/Example/Repo.git").as_deref(),
+        Some("github.com/Example/Repo")
+    );
+    assert_eq!(
+        parse_gh_repo_spec("git@github.com:Example/Repo.git").as_deref(),
+        Some("github.com/Example/Repo")
+    );
+    assert_eq!(
+        parse_gh_repo_spec("ssh://git@ghe.internal:2222/Org/Proj.git").as_deref(),
+        Some("ghe.internal/Org/Proj")
+    );
+    assert_eq!(parse_gh_repo_spec("/tmp/local-bare-repo"), None);
+    assert_eq!(parse_gh_repo_spec("file:///tmp/local-bare-repo"), None);
+
+    // Reconciliation safeguards (H2a & H2b):
+    // (a) A 101-row truncated `gh pr list` fails closed even if row 1 is a matching OPEN PR.
+    // (b) An abbreviated headRefOid fails closed instead of falling through to `gh pr create`.
+    let list_tsv = stub_dir.path().join("reconcile_list.tsv");
+    let create_marker = stub_dir.path().join("unexpected_create.flag");
+    let reconcile_gh = stub_dir.path().join("reconcile-gh");
+    fs::write(
+        &reconcile_gh,
+        format!(
+            "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then echo 'gh version 2.99.0'; exit 0; fi\n\
+if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"list\" ]; then cat \"{}\"; exit 0; fi\n\
+touch \"{}\"\n\
+echo 'https://github.com/example/repo/pull/999'\n\
+exit 0\n",
+            list_tsv.display(),
+            create_marker.display()
+        ),
+    )
+    .unwrap();
+    let mut rperms = fs::metadata(&reconcile_gh).unwrap().permissions();
+    rperms.set_mode(0o755);
+    fs::set_permissions(&reconcile_gh, rperms).unwrap();
+
+    // (a) 101 rows with matching OPEN row first must still fail closed on truncation.
+    let mut truncated_rows =
+        format!("1\tOPEN\tfalse\t{expected_sha}\tfalse\thttps://github.com/example/repo/pull/1\n");
+    let other_sha = "0".repeat(expected_sha.len());
+    for idx in 2..=101 {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            truncated_rows,
+            "{idx}\tCLOSED\tfalse\t{other_sha}\tfalse\thttps://github.com/example/repo/pull/{idx}"
+        );
+    }
+    fs::write(&list_tsv, truncated_rows).unwrap();
+    let trunc_err = create_pull_request_on_remote_with_gh(
+        repo.path(),
+        &no_push_opts,
+        "main",
+        None,
+        true,
+        Some(&reconcile_gh),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(trunc_err, WorktreeError::PrUnavailable(msg) if msg.contains("reconciliation limit")),
+        "truncated gh pr list must fail closed even when row 1 is OPEN: {trunc_err:?}"
+    );
+    assert!(
+        !create_marker.exists(),
+        "must not fall through to gh pr create"
+    );
+
+    // (b) Abbreviated 7-char headRefOid must fail closed instead of falling through to create.
+    let short_sha = &expected_sha[..7];
+    fs::write(
+        &list_tsv,
+        format!("5\tCLOSED\tfalse\t{short_sha}\tfalse\thttps://github.com/example/repo/pull/5\n"),
+    )
+    .unwrap();
+    let short_err = create_pull_request_on_remote_with_gh(
+        repo.path(),
+        &no_push_opts,
+        "main",
+        None,
+        true,
+        Some(&reconcile_gh),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(short_err, WorktreeError::PrUnavailable(msg) if msg.contains("headRefOid length")),
+        "abbreviated headRefOid must fail closed: {short_err:?}"
+    );
+    assert!(
+        !create_marker.exists(),
+        "abbreviated OID must not fall through to gh pr create"
     );
 }
