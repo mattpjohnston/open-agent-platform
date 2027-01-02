@@ -2504,3 +2504,306 @@ fn clean_close_checkpoints_wal_to_main_db_and_handles_active_read_only_snapshot(
     assert_eq!(reopened.pragmas().unwrap().synchronous, "full");
     assert_eq!(reopened.load_snapshot().unwrap().projects.len(), 1);
 }
+
+#[test]
+fn pty_sessions_atomic_receipt_crdt_close_resize_reconcile_and_bounded_list() {
+    use oap_domain::{PtyId, PtyPurpose};
+    use oap_store::{CommandReservationOutcome, PersistedPtySession};
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("pty_durable.db");
+    let ws1 = wid("ws_pty_store_1");
+    let ws2 = wid("ws_pty_store_2");
+
+    {
+        let mut store = SqliteEventStore::open_exclusive(&db_path).unwrap();
+        for (idx, (pid_s, wid_v, root)) in [
+            ("proj_pty_1", &ws1, "/repos/pty-1"),
+            ("proj_pty_2", &ws2, "/repos/pty-2"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            execute_cmd(
+                &mut store,
+                DomainCommand::RegisterProject {
+                    command_id: cid(&format!("cmd_reg_pty_{idx}")),
+                    project_id: pid(pid_s),
+                    default_workspace_id: wid_v.clone(),
+                    root_path: root.to_owned(),
+                    name: Some(format!("P{idx}")),
+                    default_trust_mode: None,
+                    default_harness: None,
+                    harness_id: None,
+                },
+                format!("reg-pty-{idx}").as_bytes(),
+                1_000 + idx as u64,
+            );
+        }
+
+        // 1. Atomic rollback: completing without an in_flight reservation must roll back `pty_sessions`.
+        let orphan_pty = PtyId::new("pty_no_res").unwrap();
+        let err = store
+            .complete_pty_open_reservation(
+                &cid("cmd_missing_res"),
+                r#"{"pty_id":"pty_no_res"}"#,
+                &PersistedPtySession {
+                    pty_id: orphan_pty.clone(),
+                    workspace_id: ws1.clone(),
+                    thread_id: None,
+                    purpose: PtyPurpose::Shell,
+                    cols: 80,
+                    rows: 24,
+                    closed: false,
+                    exit_code: None,
+                    created_at_ms: 2_000,
+                    updated_at_ms: 2_000,
+                    closed_at_ms: None,
+                },
+                2_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::ReservationNotFound));
+        assert!(store.get_pty_session(&orphan_pty).unwrap().is_none());
+
+        // 2. `mark_pty_session_closed` is strictly UPDATE-only: a close callback firing before
+        //    `complete_pty_open_reservation` commits must NEVER insert an orphan row.
+        let uncommitted_pty = PtyId::new("pty_uncommitted_close").unwrap();
+        assert!(
+            !store
+                .mark_pty_session_closed(&uncommitted_pty, Some((80, 24, 0)), Some(7), 3_000)
+                .unwrap()
+        );
+        assert!(store.get_pty_session(&uncommitted_pty).unwrap().is_none());
+
+        // 3. Atomic `complete_pty_close_reservation` commits closed+exit_code alongside the
+        //    receipt, and rolls back BOTH if the `in_flight` reservation is missing.
+        let explicit_pty = PtyId::new("pty_explicit_close").unwrap();
+        let explicit_open_cmd = cid("cmd_pty_explicit_open");
+        assert_eq!(
+            store
+                .reserve_command(&explicit_open_cmd, "pty.open", "hash_exp_open", 3_100)
+                .unwrap(),
+            CommandReservationOutcome::Reserved
+        );
+        store
+            .complete_pty_open_reservation(
+                &explicit_open_cmd,
+                r#"{"pty_id":"pty_explicit_close"}"#,
+                &PersistedPtySession {
+                    pty_id: explicit_pty.clone(),
+                    workspace_id: ws1.clone(),
+                    thread_id: None,
+                    purpose: PtyPurpose::Shell,
+                    cols: 80,
+                    rows: 24,
+                    closed: false,
+                    exit_code: None,
+                    created_at_ms: 3_100,
+                    updated_at_ms: 3_100,
+                    closed_at_ms: None,
+                },
+                3_100,
+            )
+            .unwrap();
+        let missing_close_err = store
+            .complete_pty_close_reservation(
+                &cid("cmd_missing_close"),
+                &explicit_pty,
+                Some((80, 24, 0)),
+                Some(9),
+                r#"{"pty_id":"pty_explicit_close","closed":true}"#,
+                3_200,
+            )
+            .unwrap_err();
+        assert!(matches!(missing_close_err, StoreError::ReservationNotFound));
+        assert!(
+            !store
+                .get_pty_session(&explicit_pty)
+                .unwrap()
+                .unwrap()
+                .closed,
+            "failed complete_pty_close_reservation must roll back pty_sessions update"
+        );
+
+        let explicit_close_cmd = cid("cmd_pty_explicit_close");
+        assert_eq!(
+            store
+                .reserve_command(&explicit_close_cmd, "pty.close", "hash_exp_close", 3_250)
+                .unwrap(),
+            CommandReservationOutcome::Reserved
+        );
+        store
+            .complete_pty_close_reservation(
+                &explicit_close_cmd,
+                &explicit_pty,
+                Some((80, 24, 0)),
+                Some(9),
+                r#"{"pty_id":"pty_explicit_close","closed":true}"#,
+                3_260,
+            )
+            .unwrap();
+        let closed_row = store.get_pty_session(&explicit_pty).unwrap().unwrap();
+        assert!(closed_row.closed);
+        assert_eq!(closed_row.exit_code, Some(9));
+        assert_eq!(closed_row.closed_at_ms, Some(3_260));
+
+        // Resizing an already-closed PTY must be ignored.
+        store
+            .update_pty_session_dimensions(&explicit_pty, 200, 60, 1, 3_300)
+            .unwrap();
+        let closed_after_resize = store.get_pty_session(&explicit_pty).unwrap().unwrap();
+        assert_eq!(
+            (closed_after_resize.cols, closed_after_resize.rows),
+            (80, 24)
+        );
+
+        // 4. Open PTY resized out of order (`resize_seq = 2` arrives before `resize_seq = 1`):
+        //    monotonic `resize_seq` gate must reject the stale resize!
+        let open_pty = PtyId::new("pty_still_open").unwrap();
+        let open_cmd = cid("cmd_pty_open");
+        assert_eq!(
+            store
+                .reserve_command(&open_cmd, "pty.open", "hash_open", 4_000)
+                .unwrap(),
+            CommandReservationOutcome::Reserved
+        );
+        store
+            .complete_pty_open_reservation(
+                &open_cmd,
+                r#"{"pty_id":"pty_still_open"}"#,
+                &PersistedPtySession {
+                    pty_id: open_pty.clone(),
+                    workspace_id: ws1.clone(),
+                    thread_id: None,
+                    purpose: PtyPurpose::Agent,
+                    cols: 80,
+                    rows: 24,
+                    closed: false,
+                    exit_code: None,
+                    created_at_ms: 4_000,
+                    updated_at_ms: 4_000,
+                    closed_at_ms: None,
+                },
+                4_000,
+            )
+            .unwrap();
+        store
+            .update_pty_session_dimensions(&open_pty, 132, 43, 2, 4_100)
+            .unwrap();
+        store
+            .update_pty_session_dimensions(&open_pty, 99, 25, 1, 4_150)
+            .unwrap();
+        let resized = store.get_pty_session(&open_pty).unwrap().unwrap();
+        assert_eq!(
+            (resized.cols, resized.rows),
+            (132, 43),
+            "stale out-of-order resize_seq must not overwrite newer dimensions"
+        );
+
+        // Stale close dimensions (resize_seq = 0) must NEVER clobber newer resized dims!
+        let stale_close_pty = PtyId::new("pty_stale_close_dims").unwrap();
+        let stale_close_open_cmd = cid("cmd_pty_stale_close_open");
+        assert_eq!(
+            store
+                .reserve_command(&stale_close_open_cmd, "pty.open", "hash_stale_c", 4_200)
+                .unwrap(),
+            CommandReservationOutcome::Reserved
+        );
+        store
+            .complete_pty_open_reservation(
+                &stale_close_open_cmd,
+                r#"{"pty_id":"pty_stale_close_dims"}"#,
+                &PersistedPtySession {
+                    pty_id: stale_close_pty.clone(),
+                    workspace_id: ws1.clone(),
+                    thread_id: None,
+                    purpose: PtyPurpose::Shell,
+                    cols: 80,
+                    rows: 24,
+                    closed: false,
+                    exit_code: None,
+                    created_at_ms: 4_200,
+                    updated_at_ms: 4_200,
+                    closed_at_ms: None,
+                },
+                4_200,
+            )
+            .unwrap();
+        store
+            .update_pty_session_dimensions(&stale_close_pty, 140, 45, 2, 4_210)
+            .unwrap();
+        assert!(
+            store
+                .mark_pty_session_closed(&stale_close_pty, Some((80, 24, 0)), Some(0), 4_220)
+                .unwrap()
+        );
+        let stale_closed = store.get_pty_session(&stale_close_pty).unwrap().unwrap();
+        assert!(stale_closed.closed);
+        assert_eq!(
+            (stale_closed.cols, stale_closed.rows),
+            (140, 45),
+            "stale close dims with lower resize_seq must never clobber resized dimensions"
+        );
+
+        // Add closed sessions on ws2 to verify workspace filtering and closed_limit bounding.
+        for i in 0..4u64 {
+            let pid_ws2 = PtyId::new(format!("pty_ws2_{i}")).unwrap();
+            let cmd_ws2 = cid(&format!("cmd_ws2_{i}"));
+            assert_eq!(
+                store
+                    .reserve_command(&cmd_ws2, "pty.open", &format!("hash_ws2_{i}"), 5_000 + i)
+                    .unwrap(),
+                CommandReservationOutcome::Reserved
+            );
+            store
+                .complete_pty_open_reservation(
+                    &cmd_ws2,
+                    &format!(r#"{{"pty_id":"pty_ws2_{i}"}}"#),
+                    &PersistedPtySession {
+                        pty_id: pid_ws2,
+                        workspace_id: ws2.clone(),
+                        thread_id: None,
+                        purpose: PtyPurpose::Shell,
+                        cols: 80,
+                        rows: 24,
+                        closed: true,
+                        exit_code: Some(i32::try_from(i).unwrap()),
+                        created_at_ms: 5_000 + i,
+                        updated_at_ms: 5_000 + i,
+                        closed_at_ms: Some(5_000 + i),
+                    },
+                    5_000 + i,
+                )
+                .unwrap();
+        }
+        let bounded_ws2 = store.list_pty_sessions(Some(&ws2), 2).unwrap();
+        assert_eq!(bounded_ws2.len(), 2);
+        assert_eq!(bounded_ws2[0].pty_id.as_str(), "pty_ws2_3");
+        assert_eq!(bounded_ws2[1].pty_id.as_str(), "pty_ws2_2");
+    }
+
+    // 5. Reopen and run startup reconciliation: orphaned open PTY becomes closed=true while
+    //    previously closed PTY keeps its original exit_code and closed_at_ms.
+    let mut reopened = SqliteEventStore::open_exclusive(&db_path).unwrap();
+    let rec = reopened.reconcile_startup(9_000).unwrap();
+    assert_eq!(rec.closed_orphaned_pty_sessions, 1);
+
+    let reconciled_open = reopened
+        .get_pty_session(&PtyId::new("pty_still_open").unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(reconciled_open.closed);
+    assert_eq!(reconciled_open.exit_code, None);
+    assert_eq!(reconciled_open.closed_at_ms, Some(9_000));
+    assert_eq!((reconciled_open.cols, reconciled_open.rows), (132, 43));
+    assert_eq!(reconciled_open.purpose, PtyPurpose::Agent);
+
+    let closed_after_boot = reopened
+        .get_pty_session(&PtyId::new("pty_explicit_close").unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(closed_after_boot.closed);
+    assert_eq!(closed_after_boot.exit_code, Some(9));
+    assert_eq!(closed_after_boot.closed_at_ms, Some(3_260));
+}

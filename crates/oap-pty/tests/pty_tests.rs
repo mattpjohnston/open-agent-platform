@@ -797,3 +797,129 @@ fn explicit_close_drains_output_written_before_the_shell_signal()
     assert_eq!(live, snapshot.scrollback);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn with_on_close_waits_for_slow_callback_before_close_and_abort_and_forget_prevents_resurrection()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
+
+    struct ReleaseGate {
+        released: Mutex<bool>,
+        cv: Condvar,
+    }
+    impl ReleaseGate {
+        fn new() -> Self {
+            Self {
+                released: Mutex::new(false),
+                cv: Condvar::new(),
+            }
+        }
+        fn wait(&self) {
+            let guard = self.released.lock().unwrap();
+            drop(self.cv.wait_while(guard, |done| !*done));
+        }
+        fn release(&self) {
+            if let Ok(mut done) = self.released.lock() {
+                *done = true;
+                self.cv.notify_all();
+            }
+        }
+    }
+    struct ReleaseOnDrop(Arc<ReleaseGate>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    let temp = TempDir::new()?;
+    let observed: Arc<Mutex<Vec<oap_pty::PtySessionSummary>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_cb = Arc::clone(&observed);
+    let block_in_callback = Arc::new(AtomicBool::new(true));
+    let block_in_callback_cb = Arc::clone(&block_in_callback);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let release_gate = Arc::new(ReleaseGate::new());
+    let release_gate_cb = Arc::clone(&release_gate);
+
+    let manager = Arc::new(PtyManager::with_on_close(Arc::new(move |summary| {
+        if block_in_callback_cb.swap(false, Ordering::SeqCst) {
+            let _ = entered_tx.send(());
+            release_gate_cb.wait();
+        }
+        observed_cb.lock().unwrap().push(summary.clone());
+    })));
+    // Declared AFTER `manager` (LIFO drop order) so the gate ALWAYS releases BEFORE `manager`
+    // drops and runs `close_all()`, even if an assertion panics mid-test.
+    let _release_guard = ReleaseOnDrop(Arc::clone(&release_gate));
+
+    // 1. Trigger a natural exit and verify `abort_and_forget` waits until the delayed `on_close`
+    //    finishes before scrubbing `closed_history` so the coalescer cannot resurrect a phantom.
+    let opened = manager.open(&PtyOpenRequest {
+        command_id: None,
+        workspace_id: WorkspaceId::new("ws_on_close")?,
+        thread_id: None,
+        cwd: temp.path().to_path_buf(),
+        cols: 80,
+        rows: 24,
+        shell: Some("/bin/sh".to_owned()),
+    })?;
+    manager.write(&opened.pty_id, b"exit 0\n")?;
+    entered_rx.recv_timeout(Duration::from_secs(3))?;
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let mgr_for_abort = Arc::clone(&manager);
+    let pty_id_for_abort = opened.pty_id.clone();
+    let abort_handle = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        mgr_for_abort.abort_and_forget(&pty_id_for_abort);
+        done_tx.send(()).unwrap();
+    });
+
+    started_rx.recv_timeout(Duration::from_secs(2))?;
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+        "abort_and_forget must block until in-flight on_close completes"
+    );
+    release_gate.release();
+    done_rx.recv_timeout(Duration::from_secs(2))?;
+    abort_handle.join().unwrap();
+
+    let captured = observed.lock().unwrap().clone();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].pty_id, opened.pty_id);
+    assert!(captured[0].closed);
+    assert_eq!(manager.list(None).len(), 0);
+    assert!(matches!(
+        manager.attach(&opened.pty_id),
+        Err(PtyError::NotFound)
+    ));
+
+    // 2. Staged (unpublished) sessions stay invisible to `list`, `attach`, and `close` until
+    //    `publish()` is called, and `abort_and_forget` on a live staged session suppresses both
+    //    `closed_history` and `on_close`.
+    let (staged, _rx) = manager.open_staged_and_subscribe(&PtyOpenRequest {
+        command_id: None,
+        workspace_id: WorkspaceId::new("ws_staged")?,
+        thread_id: None,
+        cwd: temp.path().to_path_buf(),
+        cols: 80,
+        rows: 24,
+        shell: Some("/bin/sh".to_owned()),
+    })?;
+    assert_eq!(manager.list(None).len(), 0);
+    assert!(matches!(
+        manager.attach(&staged.pty_id),
+        Err(PtyError::NotFound)
+    ));
+    assert!(matches!(
+        manager.close(None, &staged.pty_id),
+        Err(PtyError::NotFound)
+    ));
+    manager.abort_and_forget(&staged.pty_id);
+    assert_eq!(manager.list(None).len(), 0);
+    assert_eq!(observed.lock().unwrap().len(), 1);
+    Ok(())
+}

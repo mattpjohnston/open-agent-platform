@@ -42,10 +42,10 @@ use oap_protocol::{
     WorkspaceCreateResult, WorkspaceGrantTrustParams, WorkspaceGrantTrustResult,
     WorkspaceTrustStatusParams, WorkspaceTrustStatusResult,
 };
-use oap_pty::{PtyAttachInfo, PtyOpenRequest, PtyOutputEvent};
+use oap_pty::{PtyAttachInfo, PtyError, PtyOpenRequest, PtyOutputEvent};
 use oap_store::{
     CommandReceiptStatus, CommandReservationOutcome, CommitRequest, EventSink, FindSessionQuery,
-    ReadSessionRequest, SqliteEventStore, StoreError, ThreadEventCursor,
+    PersistedPtySession, ReadSessionRequest, SqliteEventStore, StoreError, ThreadEventCursor,
 };
 use oap_worktree::git::{
     prepare_checkpoint_restore, release_revert_tree, rollback_checkpoint_restore,
@@ -70,7 +70,8 @@ use crate::export::{ExportThreadError, export_thread_scrubbed};
 use crate::paths::{OapPaths, build_workspace_guidance_configs};
 use crate::security::{ScanOutcome, SecretBackstop};
 use crate::state::{
-    AppState, CommandDispatchError, generate_prefixed_id, hash_rpc_payload, sha256_hex,
+    AppState, CommandDispatchError, generate_prefixed_id, hash_canonical_rpc_payload_v2,
+    hash_rpc_payload, sha256_hex,
 };
 
 /// Value-free RPC failure returned as `ServerFrame::RpcError`.
@@ -1918,14 +1919,132 @@ pub(crate) struct PreparedPtyOpen {
     pub live_rx: broadcast::Receiver<PtyOutputEvent>,
 }
 
+/// Maximum number of historical closed PTY sessions merged from SQLite into `pty.list`.
+const MAX_PERSISTED_LIST_CLOSED_PTYS: usize = 128;
+
 /// Atomically opens a PTY session AND subscribes its live broadcast receiver BEFORE the stdout
-/// reader thread begins, ensuring zero initial shell bytes are lost in `ws.rs` while returning
-/// current `scrollback`, `closed`, and `exit_code` on idempotent replays or fast-exiting shells.
+/// reader thread begins, ensuring zero initial shell bytes are lost in `ws.rs` while persisting
+/// durable `command_receipts` and `pty_sessions` metadata across daemon restarts and cache eviction.
 pub(crate) fn prepare_pty_open(
     state: &Arc<AppState>,
     params: Value,
 ) -> Result<PreparedPtyOpen, RpcCallError> {
+    let payload_sha256 = hash_canonical_rpc_payload_v2(RpcMethod::PtyOpen.as_str(), &params);
     let req: PtyOpenParams = parse_params(params)?;
+    let _flight_guard = state
+        .try_acquire_pty_command_flight(&req.command_id)
+        .ok_or_else(|| {
+            RpcCallError::new(
+                RpcErrorCode::Conflict,
+                "pty.open command_id is already in flight",
+            )
+        })?;
+
+    match reserve_durable_command(state, &req.command_id, RpcMethod::PtyOpen, &payload_sha256)? {
+        CommandReservationOutcome::AlreadyCompleted { response_json } => {
+            return replay_completed_pty_open(state, &response_json);
+        }
+        CommandReservationOutcome::AlreadyFailed { error_json } => {
+            return Err(RpcCallError::from_stored_error(error_json));
+        }
+        CommandReservationOutcome::AlreadyInFlight { .. } => {
+            return Err(RpcCallError::new(
+                RpcErrorCode::Conflict,
+                "pty.open command_id is already in flight",
+            ));
+        }
+        CommandReservationOutcome::Reserved => {}
+    }
+
+    match execute_fresh_pty_open(state, &req) {
+        Ok(prepared) => Ok(prepared),
+        Err(err) => {
+            mark_reservation_failed(state, &req.command_id, &err);
+            Err(err)
+        }
+    }
+}
+
+fn replay_completed_pty_open(
+    state: &Arc<AppState>,
+    response_json: &str,
+) -> Result<PreparedPtyOpen, RpcCallError> {
+    let stored: PtyOpenResult = serde_json::from_str(response_json).map_err(|_| {
+        RpcCallError::new(
+            RpcErrorCode::InternalError,
+            "stored pty.open command receipt is corrupt",
+        )
+    })?;
+
+    match state.pty_manager.attach_and_snapshot(&stored.pty_id) {
+        Ok((snap, live_rx)) => {
+            let live_dims = state
+                .pty_manager
+                .list(Some(&stored.workspace_id))
+                .into_iter()
+                .find(|s| s.pty_id == stored.pty_id)
+                .map(|s| (s.cols, s.rows));
+            let (cols, rows) = live_dims.unwrap_or((stored.cols, stored.rows));
+            let wire = to_value(&PtyOpenResult {
+                pty_id: stored.pty_id.clone(),
+                workspace_id: stored.workspace_id,
+                thread_id: stored.thread_id,
+                purpose: stored.purpose,
+                cols,
+                rows,
+                scrollback_seq: snap.scrollback_seq,
+                scrollback: Some(snap.scrollback),
+                closed: Some(snap.closed),
+                exit_code: snap.exit_code,
+            })?;
+            Ok(PreparedPtyOpen {
+                wire,
+                pty_id: stored.pty_id,
+                scrollback_seq: snap.scrollback_seq,
+                closed: snap.closed,
+                live_rx,
+            })
+        }
+        Err(PtyError::NotFound) => {
+            let persisted = {
+                let store = state.store.lock().map_err(|_| {
+                    RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned")
+                })?;
+                store.get_pty_session(&stored.pty_id).map_err(|err| {
+                    RpcCallError::new(RpcErrorCode::InternalError, err.to_string())
+                })?
+            };
+            let cols = persisted.as_ref().map_or(stored.cols, |p| p.cols);
+            let rows = persisted.as_ref().map_or(stored.rows, |p| p.rows);
+            let exit_code = persisted.and_then(|p| p.exit_code).or(stored.exit_code);
+            let wire = to_value(&PtyOpenResult {
+                pty_id: stored.pty_id.clone(),
+                workspace_id: stored.workspace_id,
+                thread_id: stored.thread_id,
+                purpose: stored.purpose,
+                cols,
+                rows,
+                scrollback_seq: 0,
+                scrollback: Some(String::new()),
+                closed: Some(true),
+                exit_code,
+            })?;
+            Ok(PreparedPtyOpen {
+                wire,
+                pty_id: stored.pty_id,
+                scrollback_seq: 0,
+                closed: true,
+                live_rx: state.pty_manager.subscribe(),
+            })
+        }
+        Err(err) => Err(RpcCallError::new(err.rpc_code(), err.to_string())),
+    }
+}
+
+fn execute_fresh_pty_open(
+    state: &Arc<AppState>,
+    req: &PtyOpenParams,
+) -> Result<PreparedPtyOpen, RpcCallError> {
     let cwd = lookup_workspace_path(state, &req.workspace_id)?;
 
     let explicit_cmd = if let Some(ref attach_tid) = req.attach_thread_id {
@@ -1948,28 +2067,130 @@ pub(crate) fn prepare_pty_open(
         None
     };
 
+    // SQLite `command_receipts` is the single owner of `command_id` idempotency in `oap-server`.
     let open_req = PtyOpenRequest {
-        command_id: Some(req.command_id),
-        workspace_id: req.workspace_id,
-        thread_id: req.thread_id.or(req.attach_thread_id),
+        command_id: None,
+        workspace_id: req.workspace_id.clone(),
+        thread_id: req
+            .thread_id
+            .clone()
+            .or_else(|| req.attach_thread_id.clone()),
         cwd,
         cols: req.cols,
         rows: req.rows,
-        shell: req.shell,
+        shell: req.shell.clone(),
     };
 
     let (opened, initial_rx) = if let Some((program, args)) = explicit_cmd {
         state
             .pty_manager
-            .open_and_subscribe_with_args(&open_req, program, &args)
+            .open_staged_and_subscribe_with_args(&open_req, program, &args)
             .map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string()))?
     } else {
         state
             .pty_manager
-            .open_and_subscribe(&open_req)
+            .open_staged_and_subscribe(&open_req)
             .map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string()))?
     };
 
+    persist_fresh_pty_open(state, &req.command_id, &opened)?;
+
+    build_fresh_pty_open_result(state, opened, initial_rx)
+}
+
+fn persist_fresh_pty_open(
+    state: &Arc<AppState>,
+    command_id: &CommandId,
+    opened: &oap_pty::PtyOpenResponse,
+) -> Result<(), RpcCallError> {
+    let now_ms = AppState::now_ms();
+    let initial_snap = state
+        .pty_manager
+        .attach_staged_and_snapshot(&opened.pty_id)
+        .ok()
+        .map(|(info, _)| info);
+    let initially_closed = initial_snap.as_ref().is_some_and(|s| s.closed);
+    let initial_exit_code = initial_snap.as_ref().and_then(|s| s.exit_code);
+    let receipt_payload = PtyOpenResult {
+        pty_id: opened.pty_id.clone(),
+        workspace_id: opened.workspace_id.clone(),
+        thread_id: opened.thread_id.clone(),
+        purpose: opened.purpose,
+        cols: opened.cols,
+        rows: opened.rows,
+        scrollback_seq: 0,
+        scrollback: Some(String::new()),
+        closed: Some(initially_closed),
+        exit_code: initial_exit_code,
+    };
+    let receipt_json = serde_json::to_string(&receipt_payload).map_err(|_| {
+        RpcCallError::new(
+            RpcErrorCode::InternalError,
+            "failed to encode pty.open command receipt",
+        )
+    })?;
+    let session_row = PersistedPtySession {
+        pty_id: opened.pty_id.clone(),
+        workspace_id: opened.workspace_id.clone(),
+        thread_id: opened.thread_id.clone(),
+        purpose: opened.purpose,
+        cols: opened.cols,
+        rows: opened.rows,
+        closed: initially_closed,
+        exit_code: initial_exit_code,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        closed_at_ms: initially_closed.then_some(now_ms),
+    };
+
+    let persist_res = if state.take_pty_open_complete_failure() {
+        Err(RpcCallError::new(
+            RpcErrorCode::InternalError,
+            "simulated pty.open SQLite completion failure",
+        ))
+    } else {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+        let res = store
+            .complete_pty_open_reservation(command_id, &receipt_json, &session_row, now_ms)
+            .map_err(|err| RpcCallError::new(RpcErrorCode::InternalError, err.to_string()));
+        if res.is_ok() {
+            // Reconcile fast-exiting child and flip `published = true` BEFORE releasing
+            // `store.lock()` so no concurrent `pty.list` / `pty.attach` can read the newly
+            // committed SQLite row while `pty_manager` still hides it as unpublished.
+            if !initially_closed
+                && let Ok((post_snap, _)) =
+                    state.pty_manager.attach_staged_and_snapshot(&opened.pty_id)
+                && post_snap.closed
+            {
+                let _ = store.mark_pty_session_closed(
+                    &opened.pty_id,
+                    None,
+                    post_snap.exit_code,
+                    AppState::now_ms(),
+                );
+            }
+            state.pty_manager.publish(&opened.pty_id);
+        }
+        res
+    };
+    if let Err(err) = persist_res {
+        // Kill, drain, wait for finalization, and scrub `closed_history` so a failed receipt
+        // commit never exposes or resurrects a phantom session (on_close is UPDATE-only, so
+        // SQLite never receives a row when `complete_pty_open_reservation` fails).
+        state.pty_manager.abort_and_forget(&opened.pty_id);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn build_fresh_pty_open_result(
+    state: &Arc<AppState>,
+    opened: oap_pty::PtyOpenResponse,
+    initial_rx: broadcast::Receiver<PtyOutputEvent>,
+) -> Result<PreparedPtyOpen, RpcCallError> {
     let is_fresh_running = opened.scrollback_seq == 0
         && opened.scrollback.is_empty()
         && state
@@ -2034,28 +2255,133 @@ fn handle_pty_open(
 }
 
 fn handle_pty_close(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCallError> {
+    let payload_sha256 = hash_canonical_rpc_payload_v2(RpcMethod::PtyClose.as_str(), &params);
     let req: PtyCloseParams = parse_params(params)?;
-    let closed = state
+    let _flight_guard = state
+        .try_acquire_pty_command_flight(&req.command_id)
+        .ok_or_else(|| {
+            RpcCallError::new(
+                RpcErrorCode::Conflict,
+                "pty.close command_id is already in flight",
+            )
+        })?;
+
+    match reserve_durable_command(state, &req.command_id, RpcMethod::PtyClose, &payload_sha256)? {
+        CommandReservationOutcome::AlreadyCompleted { response_json } => {
+            return parse_stored_json(&response_json);
+        }
+        CommandReservationOutcome::AlreadyFailed { error_json } => {
+            return Err(RpcCallError::from_stored_error(error_json));
+        }
+        CommandReservationOutcome::AlreadyInFlight { .. } => {
+            return Err(RpcCallError::new(
+                RpcErrorCode::Conflict,
+                "pty.close command_id is already in flight",
+            ));
+        }
+        CommandReservationOutcome::Reserved => {}
+    }
+
+    let closed = match state.pty_manager.close(None, &req.pty_id) {
+        Ok(closed) => closed,
+        Err(err) => {
+            let rpc_err = RpcCallError::new(err.rpc_code(), err.to_string());
+            mark_reservation_failed(state, &req.command_id, &rpc_err);
+            return Err(rpc_err);
+        }
+    };
+
+    let closed_summary = state
         .pty_manager
-        .close(Some(&req.command_id), &req.pty_id)
-        .map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string()))?;
-    to_value(&PtyCloseResult {
-        pty_id: req.pty_id,
+        .list(None)
+        .into_iter()
+        .find(|s| s.pty_id == req.pty_id);
+    let closed_dims_with_seq = closed_summary
+        .as_ref()
+        .map(|s| (s.cols, s.rows, s.resize_seq));
+    let closed_exit_code = closed_summary.and_then(|s| s.exit_code);
+
+    let result = PtyCloseResult {
+        pty_id: req.pty_id.clone(),
         closed,
-    })
+    };
+    let response_json = serde_json::to_string(&result).map_err(|_| {
+        RpcCallError::new(
+            RpcErrorCode::InternalError,
+            "failed to encode pty.close result",
+        )
+    })?;
+    let complete_res = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+        store
+            .complete_pty_close_reservation(
+                &req.command_id,
+                &req.pty_id,
+                closed_dims_with_seq,
+                closed_exit_code,
+                &response_json,
+                AppState::now_ms(),
+            )
+            .map_err(|err| RpcCallError::new(RpcErrorCode::InternalError, err.to_string()))
+    };
+    if let Err(err) = complete_res {
+        mark_reservation_failed(state, &req.command_id, &err);
+        return Err(err);
+    }
+
+    to_value(&result)
 }
 
 /// Atomically snapshots a PTY session's scrollback and live broadcast subscription for
-/// gapless WebSocket attach handoff in `ws.rs`.
+/// gapless WebSocket attach handoff in `ws.rs`, falling back to durable SQLite metadata when
+/// a closed PTY is no longer in memory (after restart or closed-history eviction).
 pub(crate) fn prepare_pty_attach(
     state: &Arc<AppState>,
     params: Value,
 ) -> Result<(Value, PtyAttachInfo, broadcast::Receiver<PtyOutputEvent>), RpcCallError> {
     let req: PtyAttachParams = parse_params(params)?;
-    let (info, live_rx) = state
-        .pty_manager
-        .attach_and_snapshot(&req.pty_id)
-        .map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string()))?;
+    let (info, live_rx) = match state.pty_manager.attach_and_snapshot(&req.pty_id) {
+        Ok(found) => found,
+        Err(PtyError::NotFound) => {
+            let persisted = {
+                let store = state.store.lock().map_err(|_| {
+                    RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned")
+                })?;
+                store.get_pty_session(&req.pty_id).map_err(|err| {
+                    RpcCallError::new(RpcErrorCode::InternalError, err.to_string())
+                })?
+            };
+            let Some(persisted) = persisted else {
+                return Err(RpcCallError::new(
+                    RpcErrorCode::NotFound,
+                    PtyError::NotFound.to_string(),
+                ));
+            };
+            // Re-check `pty_manager` after observing the committed SQLite row in case `publish()`
+            // ran between our first probe and the SQLite read.
+            if let Ok(live) = state.pty_manager.attach_and_snapshot(&req.pty_id) {
+                live
+            } else {
+                (
+                    PtyAttachInfo {
+                        pty_id: persisted.pty_id,
+                        workspace_id: persisted.workspace_id,
+                        thread_id: persisted.thread_id,
+                        purpose: persisted.purpose,
+                        scrollback: String::new(),
+                        scrollback_seq: 0,
+                        closed: true,
+                        exit_code: persisted.exit_code,
+                    },
+                    state.pty_manager.subscribe(),
+                )
+            }
+        }
+        Err(err) => return Err(RpcCallError::new(err.rpc_code(), err.to_string())),
+    };
     let wire = to_value(&PtyAttachResult {
         pty_id: info.pty_id.clone(),
         workspace_id: info.workspace_id.clone(),
@@ -2089,21 +2415,51 @@ fn handle_pty_list(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCal
     } else {
         parse_params(params)?
     };
-    let sessions: Vec<PtySummary> = state
-        .pty_manager
-        .list(req.workspace_id.as_ref())
-        .into_iter()
-        .map(|s| PtySummary {
-            pty_id: s.pty_id,
-            workspace_id: s.workspace_id,
-            thread_id: s.thread_id,
-            purpose: s.purpose,
-            cols: s.cols,
-            rows: s.rows,
-            closed: s.closed,
-            exit_code: s.exit_code,
-        })
-        .collect();
+    let persisted = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+        store
+            .list_pty_sessions(req.workspace_id.as_ref(), MAX_PERSISTED_LIST_CLOSED_PTYS)
+            .map_err(|err| RpcCallError::new(RpcErrorCode::InternalError, err.to_string()))?
+    };
+
+    let mut merged: HashMap<PtyId, PtySummary> = HashMap::new();
+    for s in persisted {
+        merged.insert(
+            s.pty_id.clone(),
+            PtySummary {
+                pty_id: s.pty_id,
+                workspace_id: s.workspace_id,
+                thread_id: s.thread_id,
+                purpose: s.purpose,
+                cols: s.cols,
+                rows: s.rows,
+                // Sessions absent from `pty_manager` cannot be live in this process; any active
+                // session is immediately overwritten below with authoritative live state.
+                closed: true,
+                exit_code: s.exit_code,
+            },
+        );
+    }
+    for s in state.pty_manager.list(req.workspace_id.as_ref()) {
+        merged.insert(
+            s.pty_id.clone(),
+            PtySummary {
+                pty_id: s.pty_id,
+                workspace_id: s.workspace_id,
+                thread_id: s.thread_id,
+                purpose: s.purpose,
+                cols: s.cols,
+                rows: s.rows,
+                closed: s.closed,
+                exit_code: s.exit_code,
+            },
+        );
+    }
+    let mut sessions: Vec<PtySummary> = merged.into_values().collect();
+    sessions.sort_by(|a, b| a.pty_id.cmp(&b.pty_id));
     to_value(&PtyListResult { sessions })
 }
 

@@ -19,6 +19,7 @@ import {
   updatePtySessionMap,
   wakeDueThreads,
   type PtySessionMap,
+  type PtySessionState,
   type ScopedDiffState,
 } from "../src/runtime/actions";
 import { OapConnection, type WebSocketLike } from "../src/runtime/connection";
@@ -2115,6 +2116,110 @@ describe("createCockpitActions P0/P1/P2 regressions", () => {
       flush();
       expect(h.actions.threadNotice("thr_1")?.kind).toBe("error");
       expect(h.actions.threadNotice("thr_1")?.text).toContain("storage unavailable");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("clears stale in-memory agent PTY bindings on reconnect when the restarted daemon reports them closed or absent", async () => {
+    const h = setupHarness();
+    try {
+      const agentPtys = new Map<string, PtySessionState>();
+      agentPtys.set("thr_1", {
+        ptyId: "pty_agent_dead_listed",
+        workspaceId: "ws_1",
+        workspaceName: "main",
+        purpose: "agent",
+        threadId: "thr_1",
+      });
+      agentPtys.set("thr_2", {
+        ptyId: "pty_agent_dead_evicted",
+        workspaceId: "ws_1",
+        workspaceName: "main",
+        purpose: "agent",
+        threadId: "thr_2",
+      });
+
+      const restoreActions = createCockpitActions({
+        store: h.store,
+        connection: h.connection,
+        drafts: h.drafts,
+        getSelectedThreadId: () => "thr_1",
+        getDiffScope: () => "turn",
+        getDiffState: () => h.getDiffState(),
+        getPtyForWorkspace: () => undefined,
+        getAgentPtyForThread: (tid) => agentPtys.get(tid),
+        listAgentPtys: () => [...agentPtys.values()],
+        onDiffState: h.setDiffState,
+        onTranscriptLoading: () => undefined,
+        onBusyGitAction: () => undefined,
+        onPtySessionChanged: () => undefined,
+        onAgentPtySessionChanged: (tid, session) => {
+          if (session) agentPtys.set(tid, session);
+          else agentPtys.delete(tid);
+        },
+        onThreadSelected: () => undefined,
+      });
+
+      restoreActions.restorePtys();
+      await flushMicrotasks();
+
+      const listRpc = h.findRpcs("pty.list").at(-1)!;
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: listRpc.id,
+        result: {
+          sessions: [
+            {
+              pty_id: "pty_agent_dead_listed",
+              workspace_id: "ws_1",
+              thread_id: "thr_1",
+              purpose: "agent",
+              cols: 80,
+              rows: 24,
+              closed: true,
+              exit_code: 0,
+            },
+          ],
+        },
+      });
+      await flushMicrotasks();
+
+      // First attach hydrates closed metadata and clears thr_1's stale agent binding.
+      const attach1 = h.findRpcs("pty.attach").at(-1)!;
+      expect(attach1.params).toEqual({ pty_id: "pty_agent_dead_listed" });
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: attach1.id,
+        result: {
+          pty_id: "pty_agent_dead_listed",
+          workspace_id: "ws_1",
+          thread_id: "thr_1",
+          purpose: "agent",
+          scrollback: "",
+          scrollback_seq: 0,
+          closed: true,
+          exit_code: 0,
+        },
+      });
+      await flushMicrotasks();
+
+      // Second attach checks thr_2's evicted agent binding; not_found clears it too.
+      const attach2 = h.findRpcs("pty.attach").at(-1)!;
+      expect(attach2.params).toEqual({ pty_id: "pty_agent_dead_evicted" });
+      h.currentSocket().emitServerFrame({
+        type: "rpc_error",
+        id: attach2.id,
+        code: "not_found",
+        message: "pty session not found",
+      });
+      await flushMicrotasks();
+      flush();
+
+      expect(agentPtys.has("thr_1")).toBe(false);
+      expect(agentPtys.has("thr_2")).toBe(false);
+      expect(h.store.state.ptyOutput["pty_agent_dead_listed"]?.closed).toBe(true);
+      expect(h.store.state.ptyOutput["pty_agent_dead_listed"]?.exitCode).toBe(0);
     } finally {
       h.cleanup();
     }

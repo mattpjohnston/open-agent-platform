@@ -192,6 +192,24 @@ CREATE TABLE IF NOT EXISTS workspace_trust_grants (
     config_digest TEXT NOT NULL,
     granted_at_ms INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS pty_sessions (
+    pty_id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    thread_id TEXT,
+    purpose TEXT NOT NULL CHECK(purpose IN ('shell', 'agent')),
+    cols INTEGER NOT NULL,
+    rows INTEGER NOT NULL,
+    resize_seq INTEGER NOT NULL DEFAULT 0,
+    closed INTEGER NOT NULL CHECK(closed IN (0, 1)),
+    exit_code INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    closed_at_ms INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_pty_sessions_workspace
+    ON pty_sessions(workspace_id, closed, updated_at_ms DESC, pty_id);
 ";
 
 /// Post-migration indexes referencing columns introduced by v2 additive migrations.
@@ -293,6 +311,11 @@ fn apply_additive_migrations(conn: &Connection) -> Result<(), rusqlite::Error> {
             "threads",
             "harness_id",
             "ALTER TABLE threads ADD COLUMN harness_id TEXT",
+        ),
+        (
+            "pty_sessions",
+            "resize_seq",
+            "ALTER TABLE pty_sessions ADD COLUMN resize_seq INTEGER NOT NULL DEFAULT 0",
         ),
     ];
 

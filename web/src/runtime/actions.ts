@@ -503,6 +503,7 @@ export interface CockpitActionDeps {
   readonly getDiffState: () => ScopedDiffState;
   readonly getPtyForWorkspace: (workspaceId: WorkspaceId) => PtySessionState | undefined;
   readonly getAgentPtyForThread?: (threadId: ThreadId) => PtySessionState | undefined;
+  readonly listAgentPtys?: () => ReadonlyArray<PtySessionState>;
   readonly onDiffState: (state: ScopedDiffState) => void;
   readonly onTranscriptLoading: (loading: boolean) => void;
   readonly onRedirectNotice?: (notice: string | null) => void;
@@ -2577,6 +2578,33 @@ export function createCockpitActions(deps: CockpitActionDeps) {
             fromServerOpen: true,
             hintedPurpose: s.purpose ?? "shell",
             hintedThreadId: s.thread_id,
+          });
+        } else if (
+          s.closed &&
+          s.purpose === "agent" &&
+          s.thread_id &&
+          deps.getAgentPtyForThread?.(s.thread_id)?.ptyId === s.pty_id &&
+          !seenPtyIds.has(s.pty_id)
+        ) {
+          seenPtyIds.add(s.pty_id);
+          attachQueue.push({
+            ptyId: s.pty_id,
+            workspaceId: s.workspace_id,
+            fromServerOpen: false,
+            hintedPurpose: "agent",
+            hintedThreadId: s.thread_id,
+          });
+        }
+      }
+      for (const boundAgent of deps.listAgentPtys?.() ?? []) {
+        if (boundAgent.threadId && !seenPtyIds.has(boundAgent.ptyId)) {
+          seenPtyIds.add(boundAgent.ptyId);
+          attachQueue.push({
+            ptyId: boundAgent.ptyId,
+            workspaceId: boundAgent.workspaceId,
+            fromServerOpen: false,
+            hintedPurpose: "agent",
+            hintedThreadId: boundAgent.threadId,
           });
         }
       }

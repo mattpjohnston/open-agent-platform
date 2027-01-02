@@ -21,7 +21,7 @@ use crate::security::{
     validate_host_header, validate_ws_origin_header, verify_bearer_token, verify_session_cookie,
 };
 use crate::state::AppState;
-use crate::ws::handle_socket;
+use crate::ws::handle_socket_with_guard;
 
 mod embedded_assets {
     include!(concat!(env!("OUT_DIR"), "/embedded_web_dist.rs"));
@@ -208,8 +208,15 @@ async fn ws_upgrade_handler(
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
 
+    // Acquire the WS task guard BEFORE checking `is_ws_shutting_down()` (Dekker barrier) so a
+    // pending upgrade can never slip past `RunningServer::shutdown`'s drain check.
+    let ws_guard = state.enter_ws_task();
+    if state.is_ws_shutting_down() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "server shutting down").into_response();
+    }
+
     ws.max_message_size(MAX_CLIENT_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state))
+        .on_upgrade(move |socket| handle_socket_with_guard(socket, state, ws_guard))
 }
 
 fn extract_bearer_header(headers: &HeaderMap) -> Option<&str> {
