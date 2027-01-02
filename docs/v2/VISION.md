@@ -26,7 +26,16 @@ Frontier models are rapidly absorbing inner-loop harness scaffolding while verif
 - **Verification-first engineering continuity.** Center review on **"what changed since I last looked?"** (`base_sha`, `last_reviewed_sha`, `candidate_sha`), deterministic test-integrity and check-coverage receipts, and typed cross-harness handoffs so work survives process crashes, device switches, and full harness replacement.
 - **Single static Rust binary and Solid 2.0 cockpit.** Avoid Electron bundles and heavy per-session JS runtimes.
 - **Stock CLI compatibility and open-weight models.** Drive unmodified `claude`, `codex`, `pi`, and ACP harnesses (`opencode`, `agy`, `copilot`, `freehand`, conditional `grok`, and custom ACP descriptors) with the operator's real local setup once trusted, without injecting hidden workflow cages into frontier models. Pure-Rust `NativeHarness` stays strictly an optional experimental side project rather than a required Stage 2 dependency.
-- **Host-owned trust and zero markup.** Apache-2.0 core, zero default telemetry, host-owned credentials and diffs, zero self-hosted compute markup, and zero BYOK markup, alongside optional hosted/team/enterprise adoption tiers.
+- **Host-owned trust and zero markup.** Apache-2.0 core, zero default telemetry, host-owned credentials and diffs, zero self-hosted compute markup, and zero BYOK markup, alongside an optional paid hosted cloud tier (`OAP Cloud`) and self-hosted enterprise governance pack.
+
+## Two deployment tiers and one phone app
+
+OAP is architected from the same Rust core, `EventSink`, `WorkspaceRuntime`, and Solid 2.0 cockpit to serve two complementary deployment modes without rewriting the platform:
+
+- **Tier 1: Local-first self-hosted (free, Apache-2.0 forever).** Run the single `oap` binary on a laptop, desktop, or always-on home/team workstation (`macOS`, `Linux`, `Windows`). Credentials, diffs, and SQLite WAL state stay strictly on operator hardware — with default-on local OS confinement (`VaultSandbox`) added in Stage 2 — with zero required account, zero self-hosted compute markup, and zero BYOK markup.
+- **Tier 2: Paid hosted cloud (`OAP Cloud`, Stage 4 `#108`).** For individuals and teams who want turnkey sign-up without operating a machine: a multi-tenant hosted control plane (PostgreSQL HA behind `EventSink`), user/org accounts, Stripe billing and usage metering, GitHub App repository integration, and isolated per-tenant cloud workspaces/sandboxes running strictly inside cloud VMs or containers.
+- **One phone and web app across both modes.** The Solid 2.0 responsive PWA — and an optional thin native App Store shell later — speaks the same OAP WebSocket RPC (tagged JSON frames) to either a self-hosted daemon (over Tailscale today, or via post-quantum E2EE `oap-pair` QR pairing in Stage 3 with zero hosted compute) or a signed-in `OAP Cloud` workspace. Stage 3 adds zero-account PWA Web Push (VAPID) for unattended self-hosted phone alerts; a future native App Store shell pairs a tiny stateless push-notification relay (opaque encrypted wake pings only — never code, prompts, diffs, or credentials) alongside direct `OAP Cloud` push.
+- **Strict sovereignty boundary.** `OAP Cloud` executes agent loops strictly inside isolated cloud sandboxes; self-hosted daemons execute strictly on operator hardware. Cloud-hosted agent loops driving self-hosted workers remain permanently refused.
 
 ## Research-backed sane defaults
 
@@ -58,7 +67,7 @@ OAP is **100% standalone** with zero hard sibling CLI dependencies. External too
 - **Passdown (optional).** OAP owns live `/handoff` snapshots and append-only session events. OAP optionally consumes Passdown read-only for durable, code-pinned repository lessons and maps.
 - **Pace (optional).** Stage 2 (`#150`) tracks native usage signals and integer `cost_usd_ticks` standalone. When `Pace` is installed and configured, OAP can read `pace status --format json` (`schema_version: 2`, `stdout` only) as an optional allowance probe without requiring `Pace` for core dispatch.
 - **Cede, Baro, Latis, and ProofRig (optional).** Strictly optional external host-admission, diagnostics, CBOM/SARIF verification, and held-out benchmark tools consumed through CLI contracts.
-- **Cloud workspaces and Gantry (open decision).** Stage 4 cloud-agent and VM isolation architecture, including whether or how it integrates with Gantry, remains open and undecided. Do not commit to `oap.runner.v2` or build a second hypervisor yet.
+- **Cloud workspace substrate and Gantry (open decision).** Stage 4 (`#108`) commits to supporting an optional paid hosted cloud tier (`OAP Cloud`) alongside self-hosted VPC enterprise, while keeping the underlying cloud VM/microVM hypervisor substrate — including whether and how it integrates with Gantry — explicitly open and undecided until Stage 3/4 design begins. Do not commit to `oap.runner.v2` or build a second hypervisor yet.
 
 ## Permanent refusals
 
