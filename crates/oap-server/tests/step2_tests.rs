@@ -3335,5 +3335,165 @@ done
     .unwrap();
     assert_eq!(inherited_thr.thread.harness_id.as_deref(), Some("freehand"));
 
+    // Idle `thread.send` with `Some(Acp), None` on a FreeHand thread that has a queued Mock
+    // item left over after an interrupt starts immediately and MUST stay pinned to FreeHand
+    // rather than switching to registry default `opencode`.
+    let mut reg3 = HarnessRegistry::with_mock_and_custom(MockHarnessConfig::default(), vec![])
+        .with_acp_search_path(bin_dir.path());
+    reg3.register_named(
+        "freehand",
+        Arc::new(AcpHarness::with_binary(
+            AcpAgentVariant::FreeHand,
+            script.to_string_lossy(),
+        )),
+    );
+    let srv3 = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(reg3),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws3, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv3.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws3).await;
+    let reg3_proj: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws3,
+            "reg3",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_fh_idle_reg").unwrap(),
+                root_path: repo.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Acp),
+                harness_id: Some("freehand".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let thr3: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws3,
+            "tc3",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_fh_idle_tc").unwrap(),
+                workspace_id: reg3_proj.default_workspace.id,
+                title: Some("Idle FreeHand with queued Mock".to_owned()),
+                harness: Some(HarnessKind::Acp),
+                harness_id: Some("freehand".to_owned()),
+                model: None,
+                interaction_mode: None,
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: Some("first turn".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let _: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws3,
+            "q_mock",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_fh_idle_q").unwrap(),
+                thread_id: thr3.thread.id.clone(),
+                prompt: "queued mock".to_owned(),
+                delivery_mode: Some(DeliveryMode::Queue),
+                review_comment_ids: None,
+                interaction_mode: None,
+                harness: Some(HarnessKind::Mock),
+                harness_id: None,
+                model: None,
+                clear_model: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let _ = rpc_call(
+        &mut ws3,
+        "int3",
+        RpcMethod::ThreadInterrupt,
+        serde_json::to_value(ThreadInterruptParams {
+            command_id: CommandId::new("cmd_fh_idle_int").unwrap(),
+            thread_id: thr3.thread.id.clone(),
+            reason: Some("cancel".to_owned()),
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let idle_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < idle_deadline {
+        let snap = srv3
+            .state()
+            .store
+            .lock()
+            .unwrap()
+            .load_domain_snapshot()
+            .unwrap();
+        if snap.active_turn_for(&thr3.thread.id).is_none()
+            && !snap.pending_checkpoints.contains(&thr3.thread.id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let snap_idle = srv3.state().store.lock().unwrap().load_snapshot().unwrap();
+    let idle_thr = snap_idle
+        .threads
+        .iter()
+        .find(|t| t.id == thr3.thread.id)
+        .expect("idle thread");
+    assert_eq!(idle_thr.harness_id.as_deref(), Some("freehand"));
+    assert_eq!(idle_thr.queue.len(), 1);
+    assert_eq!(idle_thr.queue[0].harness, Some(HarnessKind::Mock));
+
+    let _: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws3,
+            "idle_acp_send",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_fh_idle_send").unwrap(),
+                thread_id: thr3.thread.id.clone(),
+                prompt: "immediate send".to_owned(),
+                delivery_mode: Some(DeliveryMode::Steer),
+                review_comment_ids: None,
+                interaction_mode: None,
+                harness: Some(HarnessKind::Acp),
+                harness_id: None,
+                model: None,
+                clear_model: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let snap3 = srv3.state().store.lock().unwrap().load_snapshot().unwrap();
+    let persisted3 = snap3
+        .threads
+        .iter()
+        .find(|t| t.id == thr3.thread.id)
+        .expect("persisted thread");
+    assert_eq!(persisted3.harness_id.as_deref(), Some("freehand"));
+
+    srv3.shutdown().await;
     srv2.shutdown().await;
 }

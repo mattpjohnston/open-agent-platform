@@ -557,6 +557,7 @@ impl AppState {
             }
             DomainCommand::SendPrompt {
                 thread_id,
+                delivery_mode,
                 harness,
                 harness_id,
                 ..
@@ -568,24 +569,35 @@ impl AppState {
                     thread.harness_id = self.harnesses.resolve_default_acp_id();
                 }
                 if is_blank(harness_id) && *harness == Some(oap_domain::HarnessKind::Acp) {
+                    let will_enqueue = *delivery_mode == oap_domain::DeliveryMode::Queue
+                        && (snapshot.pending_checkpoints.contains(thread_id)
+                            || snapshot.active_turn_for(thread_id).is_some());
                     let prev_is_pinned_acp = snapshot.threads.get(thread_id).is_some_and(|t| {
                         let (mut eff_kind, mut eff_id) = (t.harness, t.harness_id.clone());
-                        for q in &t.queue {
-                            let next_kind = q
-                                .harness_id
-                                .as_deref()
-                                .map(oap_domain::HarnessKind::from_harness_id)
-                                .or(q.harness)
-                                .unwrap_or(eff_kind);
-                            let next_id = if let Some(hid) = q.harness_id.clone() {
-                                Some(hid)
-                            } else if q.harness.is_some_and(|h| h != eff_kind) {
-                                next_kind.canonical_id().map(str::to_owned)
-                            } else {
-                                eff_id
-                            };
-                            eff_kind = next_kind;
-                            eff_id = next_id;
+                        if will_enqueue {
+                            for q in t.queue.iter().filter(|q| {
+                                matches!(
+                                    q.state,
+                                    oap_domain::QueuedTurnState::Queued
+                                        | oap_domain::QueuedTurnState::Starting
+                                )
+                            }) {
+                                let next_kind = q
+                                    .harness_id
+                                    .as_deref()
+                                    .map(oap_domain::HarnessKind::from_harness_id)
+                                    .or(q.harness)
+                                    .unwrap_or(eff_kind);
+                                let next_id = if let Some(hid) = q.harness_id.clone() {
+                                    Some(hid)
+                                } else if q.harness.is_some_and(|h| h != eff_kind) {
+                                    next_kind.canonical_id().map(str::to_owned)
+                                } else {
+                                    eff_id
+                                };
+                                eff_kind = next_kind;
+                                eff_id = next_id;
+                            }
                         }
                         eff_kind == oap_domain::HarnessKind::Acp && eff_id.is_some()
                     });
