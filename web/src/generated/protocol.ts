@@ -1819,7 +1819,7 @@ approval: ApprovalRequest, };
 
 export type PtyOpenParams = {
 /**
- * Client idempotency key deduplicated in `PtyManager`.
+ * Client idempotency key deduplicated durably in SQLite `command_receipts`.
  */
 command_id: CommandId,
 /**
@@ -1895,7 +1895,7 @@ exit_code?: number, };
 
 export type PtyCloseParams = {
 /**
- * Client idempotency key deduplicated in `PtyManager`.
+ * Client idempotency key deduplicated durably in SQLite `command_receipts`.
  */
 command_id: CommandId,
 /**

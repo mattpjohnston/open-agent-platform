@@ -10,6 +10,6 @@ pub use hub::{
     DEFAULT_TAIL_SPILL_BYTES,
 };
 pub use manager::{
-    PTY_DIM_MAX, PTY_DIM_MIN, PtyAttachInfo, PtyError, PtyManager, PtyOpenRequest, PtyOpenResponse,
-    PtyOutputEvent, PtySessionSummary, build_pty_command,
+    PTY_DIM_MAX, PTY_DIM_MIN, PtyAttachInfo, PtyCloseCallback, PtyError, PtyManager,
+    PtyOpenRequest, PtyOpenResponse, PtyOutputEvent, PtySessionSummary, build_pty_command,
 };

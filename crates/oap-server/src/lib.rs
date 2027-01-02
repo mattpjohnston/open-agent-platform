@@ -108,6 +108,9 @@ impl RunningServer {
             let _ = handle.await;
         }
         self.state.wait_for_ws_drain().await;
+        // Re-drain PTYs and any `on_close` callbacks after all WS handlers have exited so no
+        // late `pty.open` or naturally exiting child can hold `SqliteEventStore` past shutdown.
+        self.state.pty_manager.close_all();
     }
 }
 

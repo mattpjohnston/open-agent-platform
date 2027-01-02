@@ -856,7 +856,7 @@ pub struct ApprovalResolveResult {
 /// 14. Params for `pty.open` (mutating).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct PtyOpenParams {
-    /// Client idempotency key deduplicated in `PtyManager`.
+    /// Client idempotency key deduplicated durably in SQLite `command_receipts`.
     pub command_id: CommandId,
     /// Workspace directory to bind the PTY working directory.
     pub workspace_id: WorkspaceId,
@@ -920,7 +920,7 @@ pub struct PtyOpenResult {
 /// 15. Params for `pty.close` (mutating).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct PtyCloseParams {
-    /// Client idempotency key deduplicated in `PtyManager`.
+    /// Client idempotency key deduplicated durably in SQLite `command_receipts`.
     pub command_id: CommandId,
     /// Target PTY session identifier.
     pub pty_id: PtyId,

@@ -16,10 +16,10 @@ use oap_protocol::{
 };
 use oap_pty::PtyOutputEvent;
 use oap_store::{EventSink, ReplayResult, StoreError};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::rpc::{dispatch_rpc, prepare_pty_attach, prepare_pty_open};
-use crate::state::AppState;
+use crate::state::{AppState, WsTaskGuard};
 
 const SERVER_PING_INTERVAL: Duration = Duration::from_secs(15);
 const WRITER_CMD_CHANNEL_CAPACITY: usize = 256;
@@ -42,28 +42,21 @@ enum WriterCommand {
     },
 }
 
-struct WsTaskGuard {
+/// Handles a single authenticated WebSocket connection lifecycle using a pre-acquired
+/// [`WsTaskGuard`] from the HTTP upgrade handler so pending upgrades cannot slip past shutdown.
+pub(crate) async fn handle_socket_with_guard(
+    socket: WebSocket,
     state: Arc<AppState>,
+    ws_guard: WsTaskGuard,
+) {
+    handle_socket_inner(socket, state).await;
+    drop(ws_guard);
 }
 
-impl WsTaskGuard {
-    fn new(state: &Arc<AppState>) -> Self {
-        state.inc_ws_task();
-        Self {
-            state: Arc::clone(state),
-        }
+async fn handle_socket_inner(socket: WebSocket, state: Arc<AppState>) {
+    if state.is_ws_shutting_down() {
+        return;
     }
-}
-
-impl Drop for WsTaskGuard {
-    fn drop(&mut self) {
-        self.state.dec_ws_task();
-    }
-}
-
-/// Handles a single authenticated WebSocket connection lifecycle.
-pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
-    let _ws_guard = WsTaskGuard::new(&state);
     let mut shutdown_rx = state.subscribe_ws_shutdown();
     if *shutdown_rx.borrow() {
         return;
@@ -99,6 +92,7 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<WriterCommand>(WRITER_CMD_CHANNEL_CAPACITY);
     let writer_state = Arc::clone(&state);
+    let writer_shutdown_rx = state.subscribe_ws_shutdown();
     let writer_task = tokio::spawn(run_writer_loop(
         writer_state,
         client_id,
@@ -106,6 +100,7 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
         outbound_rx,
         lagged_rx,
         cmd_rx,
+        writer_shutdown_rx,
     ));
 
     loop {
@@ -141,7 +136,31 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let _ = writer_task.await;
 }
 
+async fn wait_ws_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    while !*shutdown_rx.borrow() {
+        if shutdown_rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 async fn run_writer_loop(
+    state: Arc<AppState>,
+    client_id: u64,
+    ws_sink: futures_util::stream::SplitSink<WebSocket, Message>,
+    outbound_rx: mpsc::Receiver<Arc<str>>,
+    lagged_rx: oneshot::Receiver<()>,
+    cmd_rx: mpsc::Receiver<WriterCommand>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    tokio::select! {
+        biased;
+        () = wait_ws_shutdown(&mut shutdown_rx) => {}
+        () = run_writer_loop_inner(state, client_id, ws_sink, outbound_rx, lagged_rx, cmd_rx) => {}
+    }
+}
+
+async fn run_writer_loop_inner(
     state: Arc<AppState>,
     client_id: u64,
     mut ws_sink: futures_util::stream::SplitSink<WebSocket, Message>,
@@ -598,17 +617,29 @@ async fn handle_text_frame(
                 )
                 .await;
             }
-            if let Err(err) = state.pty_manager.resize(&pty_id, cols, rows) {
-                return send_direct_frame(
-                    cmd_tx,
-                    &ServerFrame::PtyError {
-                        pty_id,
-                        operation: PtyErrorOp::Resize,
-                        code: err.rpc_code(),
-                        message: err.to_string(),
-                    },
-                )
-                .await;
+            let resize_seq = match state.pty_manager.resize_with_seq(&pty_id, cols, rows) {
+                Ok(seq) => seq,
+                Err(err) => {
+                    return send_direct_frame(
+                        cmd_tx,
+                        &ServerFrame::PtyError {
+                            pty_id,
+                            operation: PtyErrorOp::Resize,
+                            code: err.rpc_code(),
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                }
+            };
+            if let Ok(mut store) = state.store.lock() {
+                let _ = store.update_pty_session_dimensions(
+                    &pty_id,
+                    cols,
+                    rows,
+                    resize_seq,
+                    AppState::now_ms(),
+                );
             }
             true
         }
@@ -628,28 +659,18 @@ async fn handle_rpc_frame(
 ) -> bool {
     if method == RpcMethod::HarnessList {
         // Offload cold CLI version probes off the WS reader task so `Subscribe` and other frames
-        // never stall behind `harness.list`.
+        // never stall behind `harness.list`, while tracking the task under `ws_drain` so
+        // `RunningServer::shutdown` waits until its `Arc<AppState>` is dropped.
+        let task_guard = state.enter_ws_task();
+        if state.is_ws_shutting_down() {
+            return false;
+        }
         let task_state = Arc::clone(state);
         let task_tx = cmd_tx.clone();
+        let task_shutdown_rx = state.subscribe_ws_shutdown();
         tokio::spawn(async move {
-            let reply = match task_state.list_harness_descriptors().await {
-                Ok(harnesses) => {
-                    match serde_json::to_value(oap_protocol::HarnessListResult { harnesses }) {
-                        Ok(result) => ServerFrame::RpcResult { id, result },
-                        Err(_) => ServerFrame::RpcError {
-                            id,
-                            code: RpcErrorCode::InternalError,
-                            message: "failed to encode harness.list result".to_owned(),
-                        },
-                    }
-                }
-                Err(msg) => ServerFrame::RpcError {
-                    id,
-                    code: RpcErrorCode::InternalError,
-                    message: msg.to_owned(),
-                },
-            };
-            let _ = send_direct_frame(&task_tx, &reply).await;
+            run_harness_list_rpc(task_state, task_tx, id, task_shutdown_rx).await;
+            drop(task_guard);
         });
         return true;
     }
@@ -728,6 +749,40 @@ async fn handle_rpc_frame(
         },
     };
     send_direct_frame(cmd_tx, &reply).await
+}
+
+async fn run_harness_list_rpc(
+    state: Arc<AppState>,
+    cmd_tx: mpsc::Sender<WriterCommand>,
+    id: String,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    // Cancel promptly on server shutdown so a hung CLI `--version` probe inside `spawn_blocking`
+    // (which only owns `Arc<HarnessRegistry>`, not `AppState`) can never delay `AppState` drop or
+    // SQLite lock release.
+    let res = tokio::select! {
+        biased;
+        () = wait_ws_shutdown(&mut shutdown_rx) => return,
+        res = state.list_harness_descriptors() => res,
+    };
+    let reply = match res {
+        Ok(harnesses) => {
+            match serde_json::to_value(oap_protocol::HarnessListResult { harnesses }) {
+                Ok(result) => ServerFrame::RpcResult { id, result },
+                Err(_) => ServerFrame::RpcError {
+                    id,
+                    code: RpcErrorCode::InternalError,
+                    message: "failed to encode harness.list result".to_owned(),
+                },
+            }
+        }
+        Err(msg) => ServerFrame::RpcError {
+            id,
+            code: RpcErrorCode::InternalError,
+            message: msg.to_owned(),
+        },
+    };
+    let _ = send_direct_frame(&cmd_tx, &reply).await;
 }
 
 async fn send_direct_frame(cmd_tx: &mpsc::Sender<WriterCommand>, frame: &ServerFrame) -> bool {

@@ -653,7 +653,7 @@ All mutating RPCs (**16** in the Phase 1 catalog above; **20** across the full P
 - On first execution, `oap-store` commits the `command_receipts` row (`command_id`, `method`, `payload_sha256`, `response_json`, `committed_at_ms`), decided `events`, materialized projections, and `outbox_effects` inside a single `BEGIN IMMEDIATE` transaction.
 - If the same `command_id` arrives again with the same `method` and `payload_sha256`, the server returns the stored `response_json` directly with **zero duplicate events and zero duplicate outbox effects**.
 - If the same `command_id` is reused with a different `method` or `payload_sha256`, the server returns `rpc_error` with `code: "conflict"`.
-- Ephemeral PTY mutations (`pty.open`, `pty.close`) enforce identical `command_id` deduplication in `PtyManager`'s bounded in-memory receipt cache so retries never spawn duplicate shells.
+- PTY mutations (`pty.open`, `pty.close`) enforce identical `command_id` deduplication durably in SQLite `command_receipts` alongside persisted `pty_sessions` metadata (while live terminal byte streams remain ephemeral in memory). Replaying a completed `pty.open` returns live scrollback/subscription while the PTY is still in memory, or persisted closed metadata (`closed: true`, `scrollback: ""`, `scrollback_seq: 0`, known `exit_code`) after daemon restart or closed-history eviction without spawning a duplicate PTY.
 
 ### 6.2 Method Definitions
 
@@ -948,7 +948,7 @@ Resolves a pending approval request and emits `approval.resolved` to dismiss the
   ```
 
 #### 15. `pty.open` (Mutating)
-Spawns an interactive `portable-pty` session bound to a workspace directory and subscribes this WebSocket to its `pty_output` frames.
+Spawns an interactive `portable-pty` session bound to a workspace directory (or replays a durable `command_id` receipt). When the session is active in memory, subscribes this WebSocket to its `pty_output` frames; when replayed after daemon restart or closed-history eviction, returns persisted closed metadata (`closed: true`, `scrollback: ""`, `scrollback_seq: 0`, known `exit_code`) without spawning a duplicate PTY or subscribing to live output.
 - **Params:**
   ```ts
   export interface PtyOpenParams {
@@ -958,6 +958,8 @@ Spawns an interactive `portable-pty` session bound to a workspace directory and 
     cols: number;
     rows: number;
     shell?: string;
+    attach_thread_id?: ThreadId;
+    resume_native_session?: boolean;
   }
   ```
 - **Result:**
@@ -966,14 +968,18 @@ Spawns an interactive `portable-pty` session bound to a workspace directory and 
     pty_id: PtyId;
     workspace_id: WorkspaceId;
     thread_id?: ThreadId;
+    purpose: "shell" | "agent";
     cols: number;
     rows: number;
     scrollback_seq: number;
+    scrollback?: string;
+    closed?: boolean;
+    exit_code?: number;
   }
   ```
 
 #### 16. `pty.close` (Mutating)
-Terminates a running PTY session and releases its file descriptors.
+Terminates a running PTY session, drains its output and durable close metadata in SQLite `pty_sessions`, and persists its `command_id` receipt in `command_receipts`.
 - **Params:**
   ```ts
   export interface PtyCloseParams {
@@ -990,7 +996,7 @@ Terminates a running PTY session and releases its file descriptors.
   ```
 
 #### 17. `pty.attach` (Read-only)
-Attaches the current WebSocket connection to an existing PTY session and returns its bounded UTF-8 scrollback buffer snapshot alongside `scrollback_seq` and lifecycle status.
+Attaches the current WebSocket connection to an existing PTY session and returns its bounded UTF-8 scrollback buffer snapshot alongside `scrollback_seq` and lifecycle status. When a closed PTY is no longer in memory (after daemon restart or closed-history eviction), falls back to durable SQLite `pty_sessions` metadata (`closed: true`, `scrollback: ""`, `scrollback_seq: 0`, known `exit_code`) instead of `not_found`.
 - **Params:**
   ```ts
   export interface PtyAttachParams {
@@ -1003,6 +1009,7 @@ Attaches the current WebSocket connection to an existing PTY session and returns
     pty_id: PtyId;
     workspace_id: WorkspaceId;
     thread_id?: ThreadId;
+    purpose: "shell" | "agent";
     scrollback: string;
     scrollback_seq: number;
     closed: boolean;
@@ -1011,13 +1018,14 @@ Attaches the current WebSocket connection to an existing PTY session and returns
   ```
 
 #### 18. `pty.list` (Read-only)
-Lists active and recent PTY sessions, optionally filtered by `workspace_id`.
+Lists active PTY sessions merged with bounded recent closed PTY metadata from memory and SQLite `pty_sessions`, optionally filtered by `workspace_id`.
 - **Params:**
   ```ts
   export interface PtySummary {
     pty_id: PtyId;
     workspace_id: WorkspaceId;
     thread_id?: ThreadId;
+    purpose: "shell" | "agent";
     cols: number;
     rows: number;
     closed: boolean;

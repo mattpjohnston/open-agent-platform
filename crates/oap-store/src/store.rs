@@ -8,8 +8,8 @@ use data_encoding::HEXLOWER;
 use oap_domain::{
     ApprovalDecision, ApprovalRequest, ApprovalStatus, CommandId, ContextEdit, ContextEditOp,
     Decision, DomainEvent, DomainSnapshot, EventEnvelope, EventLogId, IdError, OutboxEffect,
-    OutboxEffectPayload, OutboxLane, Project, ProjectId, Thread, ThreadId, ThreadStatus, Turn,
-    TurnCompletionStatus, TurnId, TurnLifecycleStatus, Workspace, WorkspaceId,
+    OutboxEffectPayload, OutboxLane, Project, ProjectId, PtyId, PtyPurpose, Thread, ThreadId,
+    ThreadStatus, Turn, TurnCompletionStatus, TurnId, TurnLifecycleStatus, Workspace, WorkspaceId,
 };
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -184,6 +184,34 @@ pub enum CommandReservationOutcome {
     },
 }
 
+/// Persisted metadata for an interactive PTY session so session identity, purpose, dimensions,
+/// and exit status survive daemon restarts and in-memory cache eviction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedPtySession {
+    /// Interactive PTY session identifier.
+    pub pty_id: PtyId,
+    /// Owning workspace identifier.
+    pub workspace_id: WorkspaceId,
+    /// Optional associated thread identifier.
+    pub thread_id: Option<ThreadId>,
+    /// Discriminator separating operator shells from thread-attached agent PTYs.
+    pub purpose: PtyPurpose,
+    /// Last known terminal columns.
+    pub cols: u16,
+    /// Last known terminal rows.
+    pub rows: u16,
+    /// True once the PTY has exited, been closed, or was orphaned across daemon restart.
+    pub closed: bool,
+    /// Process exit code once closed, if known.
+    pub exit_code: Option<i32>,
+    /// Creation timestamp in Unix milliseconds.
+    pub created_at_ms: u64,
+    /// Last update timestamp in Unix milliseconds.
+    pub updated_at_ms: u64,
+    /// Closure timestamp in Unix milliseconds once closed.
+    pub closed_at_ms: Option<u64>,
+}
+
 /// Summary of crash recovery performed atomically before accepting traffic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartupReconciliation {
@@ -203,6 +231,9 @@ pub struct StartupReconciliation {
     /// Abandoned `in_flight` command reservations carrying non-empty `intermediate_json`
     /// preserved as `in_flight` for explicit caller retry/reconciliation.
     pub recoverable_in_flight_commands: Vec<CommandReceiptRecord>,
+    /// Previously open `pty_sessions` rows marked `closed = 1` because OS PTY children cannot
+    /// survive daemon restarts.
+    pub closed_orphaned_pty_sessions: usize,
 }
 
 /// Direction and cursor selector for paginated thread event queries.
@@ -520,6 +551,64 @@ pub trait EventSink {
         response_json: &str,
         now_ms: u64,
     ) -> Result<(), StoreError>;
+
+    /// Atomically inserts durable PTY session metadata AND completes its `in_flight` `pty.open`
+    /// command reservation in a single `BEGIN IMMEDIATE` transaction.
+    fn complete_pty_open_reservation(
+        &mut self,
+        command_id: &CommandId,
+        response_json: &str,
+        session: &PersistedPtySession,
+        now_ms: u64,
+    ) -> Result<(), StoreError>;
+
+    /// Atomically marks an existing `pty_sessions` row closed (optionally updating dimensions only
+    /// when `closed = 0 AND resize_seq < seq`, and preserving any known `exit_code`) AND completes
+    /// its `in_flight` `pty.close` command reservation in a single `BEGIN IMMEDIATE` transaction.
+    fn complete_pty_close_reservation(
+        &mut self,
+        command_id: &CommandId,
+        pty_id: &PtyId,
+        dims_with_seq: Option<(u16, u16, u64)>,
+        exit_code: Option<i32>,
+        response_json: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError>;
+
+    /// Durably marks an already-persisted PTY session closed (`UPDATE`-only, never inserting an
+    /// orphan row for an uncommitted or rolled-back `pty.open`, and gating any dimension update by
+    /// `resize_seq` so stale dimensions can never overwrite newer ones). Returns `true` if a row
+    /// existed.
+    fn mark_pty_session_closed(
+        &mut self,
+        pty_id: &PtyId,
+        dims_with_seq: Option<(u16, u16, u64)>,
+        exit_code: Option<i32>,
+        now_ms: u64,
+    ) -> Result<bool, StoreError>;
+
+    /// Persists resized terminal dimensions for an active (`closed = 0`) PTY session, gated by a
+    /// strictly increasing per-PTY `resize_seq` so out-of-order concurrent resizes never clobber
+    /// newer dimensions.
+    fn update_pty_session_dimensions(
+        &mut self,
+        pty_id: &PtyId,
+        cols: u16,
+        rows: u16,
+        resize_seq: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError>;
+
+    /// Loads durable metadata for a single PTY session by `pty_id`.
+    fn get_pty_session(&self, pty_id: &PtyId) -> Result<Option<PersistedPtySession>, StoreError>;
+
+    /// Lists all persisted open PTY sessions plus up to `closed_limit` most-recently-updated
+    /// closed PTY sessions, optionally filtered by `workspace_id`.
+    fn list_pty_sessions(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        closed_limit: usize,
+    ) -> Result<Vec<PersistedPtySession>, StoreError>;
 
     /// Loads a turn strictly verifying it belongs to `thread_id`.
     fn get_turn_for_thread(
@@ -1226,6 +1315,14 @@ impl EventSink for SqliteEventStore {
         let failed_abandoned_commands =
             fail_abandoned_in_flight_without_intermediate_in_tx(&tx, now_ms, now_i64)?;
         let recoverable_in_flight_commands = list_in_flight_receipts_in_tx(&tx)?;
+        let closed_orphaned_pty_sessions = tx.execute(
+            "UPDATE pty_sessions
+             SET closed = 1,
+                 updated_at_ms = MAX(updated_at_ms, ?1),
+                 closed_at_ms = COALESCE(closed_at_ms, ?1)
+             WHERE closed = 0",
+            params![now_i64],
+        )?;
 
         tx.commit()?;
 
@@ -1237,6 +1334,7 @@ impl EventSink for SqliteEventStore {
             committed_events,
             failed_abandoned_commands,
             recoverable_in_flight_commands,
+            closed_orphaned_pty_sessions,
         })
     }
 
@@ -1508,6 +1606,237 @@ impl EventSink for SqliteEventStore {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    fn complete_pty_open_reservation(
+        &mut self,
+        command_id: &CommandId,
+        response_json: &str,
+        session: &PersistedPtySession,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let now_i64 = to_i64(now_ms)?;
+        let created_i64 = to_i64(session.created_at_ms)?;
+        let updated_i64 = to_i64(session.updated_at_ms)?;
+        let closed_at_i64 = session.closed_at_ms.map(to_i64).transpose()?;
+        let closed_flag = i64::from(session.closed);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO pty_sessions (
+                pty_id, workspace_id, thread_id, purpose, cols, rows, resize_seq,
+                closed, exit_code, created_at_ms, updated_at_ms, closed_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                session.pty_id.as_str(),
+                session.workspace_id.as_str(),
+                session.thread_id.as_ref().map(ThreadId::as_str),
+                pty_purpose_to_str(session.purpose),
+                i64::from(session.cols),
+                i64::from(session.rows),
+                closed_flag,
+                session.exit_code,
+                created_i64,
+                updated_i64,
+                closed_at_i64,
+            ],
+        )?;
+        let updated = tx.execute(
+            "UPDATE command_receipts
+             SET status = 'completed', response_json = ?1, updated_at_ms = ?2, committed_at_ms = ?2
+             WHERE command_id = ?3 AND status = 'in_flight'",
+            params![response_json, now_i64, command_id.as_str()],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::ReservationNotFound);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn complete_pty_close_reservation(
+        &mut self,
+        command_id: &CommandId,
+        pty_id: &PtyId,
+        dims_with_seq: Option<(u16, u16, u64)>,
+        exit_code: Option<i32>,
+        response_json: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let now_i64 = to_i64(now_ms)?;
+        let (cols_opt, rows_opt, seq_opt) = match dims_with_seq {
+            Some((c, r, s)) => (Some(i64::from(c)), Some(i64::from(r)), Some(to_i64(s)?)),
+            None => (None, None, None),
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE pty_sessions
+             SET cols = CASE WHEN closed = 0 AND ?3 IS NOT NULL AND resize_seq < ?3 THEN ?1 ELSE cols END,
+                 rows = CASE WHEN closed = 0 AND ?3 IS NOT NULL AND resize_seq < ?3 THEN ?2 ELSE rows END,
+                 resize_seq = CASE WHEN closed = 0 AND ?3 IS NOT NULL AND resize_seq < ?3 THEN ?3 ELSE resize_seq END,
+                 closed = 1,
+                 exit_code = COALESCE(?4, exit_code),
+                 updated_at_ms = MAX(updated_at_ms, ?5),
+                 closed_at_ms = COALESCE(closed_at_ms, ?5)
+             WHERE pty_id = ?6",
+            params![
+                cols_opt,
+                rows_opt,
+                seq_opt,
+                exit_code,
+                now_i64,
+                pty_id.as_str()
+            ],
+        )?;
+        let updated = tx.execute(
+            "UPDATE command_receipts
+             SET status = 'completed', response_json = ?1, updated_at_ms = ?2, committed_at_ms = ?2
+             WHERE command_id = ?3 AND status = 'in_flight'",
+            params![response_json, now_i64, command_id.as_str()],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::ReservationNotFound);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn mark_pty_session_closed(
+        &mut self,
+        pty_id: &PtyId,
+        dims_with_seq: Option<(u16, u16, u64)>,
+        exit_code: Option<i32>,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let now_i64 = to_i64(now_ms)?;
+        let (cols_opt, rows_opt, seq_opt) = match dims_with_seq {
+            Some((c, r, s)) => (Some(i64::from(c)), Some(i64::from(r)), Some(to_i64(s)?)),
+            None => (None, None, None),
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE pty_sessions
+             SET cols = CASE WHEN closed = 0 AND ?3 IS NOT NULL AND resize_seq < ?3 THEN ?1 ELSE cols END,
+                 rows = CASE WHEN closed = 0 AND ?3 IS NOT NULL AND resize_seq < ?3 THEN ?2 ELSE rows END,
+                 resize_seq = CASE WHEN closed = 0 AND ?3 IS NOT NULL AND resize_seq < ?3 THEN ?3 ELSE resize_seq END,
+                 closed = 1,
+                 exit_code = COALESCE(?4, exit_code),
+                 updated_at_ms = MAX(updated_at_ms, ?5),
+                 closed_at_ms = COALESCE(closed_at_ms, ?5)
+             WHERE pty_id = ?6",
+            params![
+                cols_opt,
+                rows_opt,
+                seq_opt,
+                exit_code,
+                now_i64,
+                pty_id.as_str(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(updated > 0)
+    }
+
+    fn update_pty_session_dimensions(
+        &mut self,
+        pty_id: &PtyId,
+        cols: u16,
+        rows: u16,
+        resize_seq: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let now_i64 = to_i64(now_ms)?;
+        let seq_i64 = to_i64(resize_seq)?;
+        self.conn.execute(
+            "UPDATE pty_sessions
+             SET cols = ?1, rows = ?2, resize_seq = ?3, updated_at_ms = MAX(updated_at_ms, ?4)
+             WHERE pty_id = ?5 AND closed = 0 AND resize_seq < ?3",
+            params![
+                i64::from(cols),
+                i64::from(rows),
+                seq_i64,
+                now_i64,
+                pty_id.as_str(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn get_pty_session(&self, pty_id: &PtyId) -> Result<Option<PersistedPtySession>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT pty_id, workspace_id, thread_id, purpose, cols, rows,
+                        closed, exit_code, created_at_ms, updated_at_ms, closed_at_ms
+                 FROM pty_sessions
+                 WHERE pty_id = ?1",
+                params![pty_id.as_str()],
+                read_persisted_pty_session_row,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    fn list_pty_sessions(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        closed_limit: usize,
+    ) -> Result<Vec<PersistedPtySession>, StoreError> {
+        let limit_i64 = i64::try_from(closed_limit).unwrap_or(i64::MAX);
+        let mut out = Vec::new();
+        if let Some(ws) = workspace_id {
+            let mut open_stmt = self.conn.prepare(
+                "SELECT pty_id, workspace_id, thread_id, purpose, cols, rows,
+                        closed, exit_code, created_at_ms, updated_at_ms, closed_at_ms
+                 FROM pty_sessions
+                 WHERE workspace_id = ?1 AND closed = 0
+                 ORDER BY pty_id ASC",
+            )?;
+            for row in open_stmt.query_map(params![ws.as_str()], read_persisted_pty_session_row)? {
+                out.push(row??);
+            }
+            let mut closed_stmt = self.conn.prepare(
+                "SELECT pty_id, workspace_id, thread_id, purpose, cols, rows,
+                        closed, exit_code, created_at_ms, updated_at_ms, closed_at_ms
+                 FROM pty_sessions
+                 WHERE workspace_id = ?1 AND closed = 1
+                 ORDER BY updated_at_ms DESC, pty_id DESC
+                 LIMIT ?2",
+            )?;
+            for row in closed_stmt.query_map(
+                params![ws.as_str(), limit_i64],
+                read_persisted_pty_session_row,
+            )? {
+                out.push(row??);
+            }
+        } else {
+            let mut open_stmt = self.conn.prepare(
+                "SELECT pty_id, workspace_id, thread_id, purpose, cols, rows,
+                        closed, exit_code, created_at_ms, updated_at_ms, closed_at_ms
+                 FROM pty_sessions
+                 WHERE closed = 0
+                 ORDER BY pty_id ASC",
+            )?;
+            for row in open_stmt.query_map([], read_persisted_pty_session_row)? {
+                out.push(row??);
+            }
+            let mut closed_stmt = self.conn.prepare(
+                "SELECT pty_id, workspace_id, thread_id, purpose, cols, rows,
+                        closed, exit_code, created_at_ms, updated_at_ms, closed_at_ms
+                 FROM pty_sessions
+                 WHERE closed = 1
+                 ORDER BY updated_at_ms DESC, pty_id DESC
+                 LIMIT ?1",
+            )?;
+            for row in closed_stmt.query_map(params![limit_i64], read_persisted_pty_session_row)? {
+                out.push(row??);
+            }
+        }
+        Ok(out)
     }
 
     fn get_turn_for_thread(
@@ -3152,4 +3481,62 @@ pub(crate) fn to_i64(value: u64) -> Result<i64, StoreError> {
 
 pub(crate) fn from_i64(value: i64) -> Result<u64, StoreError> {
     u64::try_from(value).map_err(|_| StoreError::IntegerOverflow)
+}
+
+const fn pty_purpose_to_str(purpose: PtyPurpose) -> &'static str {
+    match purpose {
+        PtyPurpose::Shell => "shell",
+        PtyPurpose::Agent => "agent",
+    }
+}
+
+fn parse_pty_purpose(raw: &str) -> Result<PtyPurpose, StoreError> {
+    match raw {
+        "shell" => Ok(PtyPurpose::Shell),
+        "agent" => Ok(PtyPurpose::Agent),
+        _ => Err(StoreError::InvalidState("invalid pty_sessions purpose")),
+    }
+}
+
+fn read_persisted_pty_session_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<PersistedPtySession, StoreError>> {
+    let pty_id_raw: String = row.get(0)?;
+    let ws_id_raw: String = row.get(1)?;
+    let thread_id_raw: Option<String> = row.get(2)?;
+    let purpose_raw: String = row.get(3)?;
+    let cols_i64: i64 = row.get(4)?;
+    let rows_i64: i64 = row.get(5)?;
+    let closed_i64: i64 = row.get(6)?;
+    let exit_code: Option<i32> = row.get(7)?;
+    let created_i64: i64 = row.get(8)?;
+    let updated_i64: i64 = row.get(9)?;
+    let closed_at_i64: Option<i64> = row.get(10)?;
+
+    let parsed = (|| -> Result<PersistedPtySession, StoreError> {
+        let pty_id = PtyId::new(pty_id_raw)?;
+        let workspace_id = WorkspaceId::new(ws_id_raw)?;
+        let thread_id = thread_id_raw.map(ThreadId::new).transpose()?;
+        let purpose = parse_pty_purpose(&purpose_raw)?;
+        let cols = u16::try_from(cols_i64).map_err(|_| StoreError::IntegerOverflow)?;
+        let rows = u16::try_from(rows_i64).map_err(|_| StoreError::IntegerOverflow)?;
+        let closed = closed_i64 != 0;
+        let created_at_ms = from_i64(created_i64)?;
+        let updated_at_ms = from_i64(updated_i64)?;
+        let closed_at_ms = closed_at_i64.map(from_i64).transpose()?;
+        Ok(PersistedPtySession {
+            pty_id,
+            workspace_id,
+            thread_id,
+            purpose,
+            cols,
+            rows,
+            closed,
+            exit_code,
+            created_at_ms,
+            updated_at_ms,
+            closed_at_ms,
+        })
+    })();
+    Ok(parsed)
 }

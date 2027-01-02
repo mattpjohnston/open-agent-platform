@@ -309,6 +309,8 @@ export function App(props: AppProps) {
     getDiffState: () => untrack(diffState),
     getPtyForWorkspace: (wsId) => untrack(ptyByWorkspace)[wsId],
     getAgentPtyForThread: (tid) => untrack(agentPtyByThread)[tid],
+    listAgentPtys: () =>
+      Object.values(untrack(agentPtyByThread)).filter((s): s is PtySessionState => s !== undefined),
     onDiffState: setDiffState,
     onTranscriptLoading: setTranscriptLoading,
     onBusyGitAction: setBusyGitAction,

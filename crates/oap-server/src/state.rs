@@ -69,12 +69,13 @@ pub struct AppState {
     pub version: String,
     /// Immutable active event log epoch ID.
     pub event_log_id: EventLogId,
+    /// Interactive `portable-pty` session manager (declared before `store` so `Drop` closes and
+    /// persists final PTY exit metadata before SQLite checkpoints and closes).
+    pub pty_manager: Arc<PtyManager>,
     /// Bundled SQLite WAL + FTS5 event sink. Never hold the guard across `.await`.
-    pub store: Mutex<SqliteEventStore>,
+    pub store: Arc<Mutex<SqliteEventStore>>,
     /// Single-encode WebSocket broadcast fan-out hub.
     pub hub: Arc<BroadcastHub>,
-    /// Interactive `portable-pty` session manager.
-    pub pty_manager: Arc<PtyManager>,
     /// Ephemeral live command stdout/stderr broadcast hub (bypasses SQLite).
     pub command_output_hub: Arc<CommandOutputHub>,
     /// Harness adapter registry (`mock`, `claude`, `codex`, `pi`, `acp`).
@@ -124,6 +125,11 @@ pub struct AppState {
     /// In-memory active-flight set preventing concurrent `git.open_pr` retries on the same
     /// `command_id` from racing a persisted `PendingPrCheckpoint` intermediate receipt.
     active_git_open_pr_commands: Mutex<HashSet<CommandId>>,
+    /// In-memory active-flight set preventing concurrent `pty.open` / `pty.close` retries on the
+    /// same `command_id` from racing durable SQLite receipt completion.
+    active_pty_commands: Mutex<HashSet<CommandId>>,
+    /// Deterministic one-shot fault injection flag for `pty.open` receipt completion rollback tests.
+    fail_next_pty_open_complete: AtomicBool,
     /// Deterministic one-shot fault injection flag for `fail_reservation` double-fault tests.
     fail_next_reservation_fail: AtomicBool,
     /// Deterministic one-shot fault injection flag for `ToolStarted`/`ToolCompleted` persistence tests.
@@ -137,12 +143,50 @@ pub struct AppState {
     /// Serialize workspace provisioning and rollback, local Git commits, checkpoint
     /// capture and file restores. Acquire before taking the store guard.
     pub(crate) workspace_provision_mu: tokio::sync::Mutex<()>,
+    /// Shutdown flag flipped atomically before notifying `ws_shutdown_tx` so pending WebSocket
+    /// upgrades fail closed even when zero active receivers exist yet.
+    ws_shutting_down: AtomicBool,
     /// Shutdown signal observed by active WebSocket session tasks so they release `Arc<AppState>`.
     ws_shutdown_tx: watch::Sender<bool>,
-    /// Active WebSocket handler task count for clean shutdown drain.
+    /// Detached active WebSocket task tracker so `WsTaskGuard` decrements strictly AFTER a socket
+    /// task drops its `Arc<AppState>` handle.
+    ws_drain: Arc<WsDrainTracker>,
+}
+
+/// Detached active WebSocket counter notified once every WebSocket handler has dropped `AppState`.
+pub(crate) struct WsDrainTracker {
     active_ws_tasks: AtomicUsize,
-    /// Notified whenever `active_ws_tasks` transitions to zero.
     ws_drained_notify: Notify,
+}
+
+impl WsDrainTracker {
+    fn new() -> Self {
+        Self {
+            active_ws_tasks: AtomicUsize::new(0),
+            ws_drained_notify: Notify::new(),
+        }
+    }
+
+    fn inc(&self) {
+        self.active_ws_tasks.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn dec(&self) {
+        if self.active_ws_tasks.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.ws_drained_notify.notify_waiters();
+        }
+    }
+}
+
+/// RAII guard tracking an active WebSocket task without holding `Arc<AppState>`.
+pub(crate) struct WsTaskGuard {
+    tracker: Arc<WsDrainTracker>,
+}
+
+impl Drop for WsTaskGuard {
+    fn drop(&mut self) {
+        self.tracker.dec();
+    }
 }
 
 impl std::fmt::Debug for AppState {
@@ -188,15 +232,31 @@ impl AppState {
         let (ws_shutdown_tx, _) = watch::channel(false);
         let session_cookie_key = generate_session_cookie_key()
             .map_err(|err| ServerError::Store(StoreError::RandomFailure(err.to_string())))?;
+        let store = Arc::new(Mutex::new(store));
+        let store_weak = Arc::downgrade(&store);
+        let pty_manager = Arc::new(PtyManager::with_on_close(Arc::new(move |summary| {
+            let Some(store_arc) = store_weak.upgrade() else {
+                return;
+            };
+            let now_ms = Self::now_ms();
+            if let Ok(mut guard) = store_arc.lock() {
+                let _ = guard.mark_pty_session_closed(
+                    &summary.pty_id,
+                    Some((summary.cols, summary.rows, summary.resize_seq)),
+                    summary.exit_code,
+                    now_ms,
+                );
+            }
+        })));
 
         Ok(Self {
             config,
             bound_addr,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             event_log_id,
-            store: Mutex::new(store),
+            pty_manager,
+            store,
             hub,
-            pty_manager: Arc::new(PtyManager::new()),
             command_output_hub: Arc::new(CommandOutputHub::default()),
             harnesses,
             harness_list_cache: Mutex::new(None),
@@ -220,15 +280,17 @@ impl AppState {
             git_open_pr_push_attempts: AtomicUsize::new(0),
             gh_binary_override: Mutex::new(None),
             active_git_open_pr_commands: Mutex::new(HashSet::new()),
+            active_pty_commands: Mutex::new(HashSet::new()),
+            fail_next_pty_open_complete: AtomicBool::new(false),
             fail_next_reservation_fail: AtomicBool::new(false),
             fail_next_tool_event_persist: AtomicBool::new(false),
             fail_next_tool_completed_persist: AtomicBool::new(false),
             reverting_workspaces: Mutex::new(HashSet::new()),
             revert_apply_barrier: Mutex::new(None),
             workspace_provision_mu: tokio::sync::Mutex::new(()),
+            ws_shutting_down: AtomicBool::new(false),
             ws_shutdown_tx,
-            active_ws_tasks: AtomicUsize::new(0),
-            ws_drained_notify: Notify::new(),
+            ws_drain: Arc::new(WsDrainTracker::new()),
         })
     }
 
@@ -244,9 +306,16 @@ impl AppState {
             return Ok(list.clone());
         }
         let harnesses = Arc::clone(&self.harnesses);
-        let descriptors = tokio::task::spawn_blocking(move || harnesses.list_descriptors())
-            .await
-            .map_err(|_| "harness probe task panicked")?;
+        // Spawn on a detached OS thread rather than Tokio's blocking pool so a hung external CLI
+        // `--version` probe can never stall Tokio runtime shutdown after `RunningServer::shutdown`.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("oap-harness-probe".to_owned())
+            .spawn(move || {
+                let _ = tx.send(harnesses.list_descriptors());
+            })
+            .map_err(|_| "failed to spawn harness probe thread")?;
+        let descriptors = rx.await.map_err(|_| "harness probe thread panicked")?;
         if let Ok(mut guard) = self.harness_list_cache.lock() {
             *guard = Some((std::time::Instant::now(), descriptors.clone()));
         }
@@ -505,6 +574,34 @@ impl AppState {
         })
     }
 
+    /// Acquires an in-memory active-flight guard for `pty.open` / `pty.close` keyed by `command_id`
+    /// so concurrent retries cannot race SQLite reservation completion or spawn duplicate PTYs.
+    pub(crate) fn try_acquire_pty_command_flight(
+        self: &Arc<Self>,
+        command_id: &CommandId,
+    ) -> Option<PtyCommandFlightGuard> {
+        let mut active = self.active_pty_commands.lock().ok()?;
+        if !active.insert(command_id.clone()) {
+            return None;
+        }
+        Some(PtyCommandFlightGuard {
+            state: Arc::clone(self),
+            command_id: command_id.clone(),
+        })
+    }
+
+    /// Arms a one-shot simulated SQLite failure inside `pty.open` completion (rollback testing).
+    pub fn inject_pty_open_complete_failure_once(&self) {
+        self.fail_next_pty_open_complete
+            .store(true, Ordering::Release);
+    }
+
+    /// Consumes the one-shot `pty.open` completion fault flag.
+    pub(crate) fn take_pty_open_complete_failure(&self) -> bool {
+        self.fail_next_pty_open_complete
+            .swap(false, Ordering::AcqRel)
+    }
+
     /// Arms a one-shot simulated SQLite failure inside `fail_reservation` (double-fault testing).
     pub fn inject_reservation_fail_failure_once(&self) {
         self.fail_next_reservation_fail
@@ -544,30 +641,38 @@ impl AppState {
         self.ws_shutdown_tx.subscribe()
     }
 
-    /// Increments the active WebSocket task count.
-    pub(crate) fn inc_ws_task(&self) {
-        self.active_ws_tasks.fetch_add(1, Ordering::AcqRel);
+    /// Returns `true` once graceful WebSocket shutdown has been signaled.
+    pub(crate) fn is_ws_shutting_down(&self) -> bool {
+        self.ws_shutting_down.load(Ordering::SeqCst)
     }
 
-    /// Decrements the active WebSocket task count and wakes shutdown waiters once zero.
-    pub(crate) fn dec_ws_task(&self) {
-        if self.active_ws_tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.ws_drained_notify.notify_waiters();
+    /// Registers an active WebSocket or detached WS RPC task and returns a detached guard that
+    /// holds NO `Arc<AppState>` so `wait_for_ws_drain` only wakes after `AppState` is dropped.
+    pub(crate) fn enter_ws_task(&self) -> WsTaskGuard {
+        self.ws_drain.inc();
+        WsTaskGuard {
+            tracker: Arc::clone(&self.ws_drain),
         }
     }
 
     /// Signals all WebSocket tasks to close and drains registered broadcast subscribers.
+    ///
+    /// Uses `send_replace(true)` alongside an atomic `SeqCst` flag so subscribers created after
+    /// shutdown begins (even when zero receivers existed at signal time) observe `true`.
     pub(crate) fn signal_ws_shutdown(&self) {
-        let _ = self.ws_shutdown_tx.send(true);
+        self.ws_shutting_down.store(true, Ordering::SeqCst);
+        let _ = self.ws_shutdown_tx.send_replace(true);
         self.hub.close_all();
     }
 
-    /// Waits (bounded) for all active WebSocket tasks to drop their `Arc<AppState>` handles.
+    /// Waits (bounded) for tracked WebSocket and detached WS RPC tasks to drop their
+    /// `Arc<AppState>` handles so normal shutdown releases SQLite's exclusive lock cleanly without
+    /// letting an unrelated wedged RPC handler stall `RunningServer::shutdown` indefinitely.
     pub(crate) async fn wait_for_ws_drain(&self) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        while self.active_ws_tasks.load(Ordering::Acquire) > 0 {
-            let notified = self.ws_drained_notify.notified();
-            if self.active_ws_tasks.load(Ordering::Acquire) == 0 {
+        while self.ws_drain.active_ws_tasks.load(Ordering::SeqCst) > 0 {
+            let notified = self.ws_drain.ws_drained_notify.notified();
+            if self.ws_drain.active_ws_tasks.load(Ordering::SeqCst) == 0 {
                 break;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -967,16 +1072,28 @@ fn load_snapshot_for_command(
     }
 }
 
-/// Computes canonical SHA-256 hex digest of `(method, canonical_json_params)`.
+/// Computes legacy canonical SHA-256 hex digest of `(method, params)` preserved for pre-existing
+/// durable command receipts across upgrades (`git.open_pr`, `thread.revert`, etc.).
 pub fn hash_rpc_payload(method: &str, params: &serde_json::Value) -> String {
     let mut hasher = Sha256::new();
     hasher.update(method.as_bytes());
     hasher.update(b"\0");
-    write_canonical_json(&mut hasher, params);
+    write_canonical_json_legacy(&mut hasher, params);
     HEXLOWER.encode(&hasher.finalize())
 }
 
-fn write_canonical_json(hasher: &mut Sha256, value: &serde_json::Value) {
+/// Computes unambiguous RFC 8259 canonical SHA-256 hex digest of `(method, params)` with properly
+/// escaped string contents and quoted sorted object keys (used for durable PTY receipts where no
+/// legacy rows exist).
+pub fn hash_canonical_rpc_payload_v2(method: &str, params: &serde_json::Value) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(method.as_bytes());
+    hasher.update(b"\0");
+    write_canonical_json_v2(&mut hasher, params);
+    HEXLOWER.encode(&hasher.finalize())
+}
+
+fn write_canonical_json_legacy(hasher: &mut Sha256, value: &serde_json::Value) {
     match value {
         serde_json::Value::Null => hasher.update(b"null"),
         serde_json::Value::Bool(b) => {
@@ -998,7 +1115,7 @@ fn write_canonical_json(hasher: &mut Sha256, value: &serde_json::Value) {
                 if idx > 0 {
                     hasher.update(b",");
                 }
-                write_canonical_json(hasher, item);
+                write_canonical_json_legacy(hasher, item);
             }
             hasher.update(b"]");
         }
@@ -1013,11 +1130,58 @@ fn write_canonical_json(hasher: &mut Sha256, value: &serde_json::Value) {
                 hasher.update(key.as_bytes());
                 hasher.update(b":");
                 if let Some(v) = map.get(key) {
-                    write_canonical_json(hasher, v);
+                    write_canonical_json_legacy(hasher, v);
                 }
             }
             hasher.update(b"}");
         }
+    }
+}
+
+fn write_canonical_json_v2(hasher: &mut Sha256, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Null => hasher.update(b"null"),
+        serde_json::Value::Bool(b) => {
+            hasher.update(if *b {
+                b"true".as_slice()
+            } else {
+                b"false".as_slice()
+            });
+        }
+        serde_json::Value::Number(n) => hasher.update(n.to_string().as_bytes()),
+        serde_json::Value::String(s) => write_canonical_json_string(hasher, s),
+        serde_json::Value::Array(arr) => {
+            hasher.update(b"[");
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b",");
+                }
+                write_canonical_json_v2(hasher, item);
+            }
+            hasher.update(b"]");
+        }
+        serde_json::Value::Object(map) => {
+            hasher.update(b"{");
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for (idx, key) in keys.into_iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b",");
+                }
+                write_canonical_json_string(hasher, key);
+                hasher.update(b":");
+                if let Some(v) = map.get(key) {
+                    write_canonical_json_v2(hasher, v);
+                }
+            }
+            hasher.update(b"}");
+        }
+    }
+}
+
+fn write_canonical_json_string(hasher: &mut Sha256, s: &str) {
+    if let Ok(escaped) = serde_json::to_string(s) {
+        hasher.update(escaped.as_bytes());
     }
 }
 
@@ -1059,5 +1223,50 @@ impl Drop for GitOpenPrFlightGuard {
         if let Ok(mut guard) = self.state.active_git_open_pr_commands.lock() {
             guard.remove(&self.command_id);
         }
+    }
+}
+
+/// RAII guard removing a `command_id` from `AppState::active_pty_commands` when a `pty.open` or
+/// `pty.close` call finishes or unwinds.
+pub(crate) struct PtyCommandFlightGuard {
+    state: Arc<AppState>,
+    command_id: CommandId,
+}
+
+impl Drop for PtyCommandFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.active_pty_commands.lock() {
+            guard.remove(&self.command_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod canonical_hash_tests {
+    use super::hash_canonical_rpc_payload_v2;
+    use serde_json::json;
+
+    #[test]
+    fn canonical_json_hash_escapes_strings_and_quotes_object_keys_unambiguously() {
+        let a = json!({ "a": "1,b:2" });
+        let b = json!({ "a": "1", "b": "2" });
+        assert_ne!(
+            hash_canonical_rpc_payload_v2("pty.open", &a),
+            hash_canonical_rpc_payload_v2("pty.open", &b)
+        );
+
+        let c = json!({ "a": "x\",\"b\":\"y" });
+        let d = json!({ "a": "x", "b": "y" });
+        assert_ne!(
+            hash_canonical_rpc_payload_v2("pty.open", &c),
+            hash_canonical_rpc_payload_v2("pty.open", &d)
+        );
+
+        let key_order_1 = json!({ "b": 2, "a": 1 });
+        let key_order_2 = json!({ "a": 1, "b": 2 });
+        assert_eq!(
+            hash_canonical_rpc_payload_v2("pty.open", &key_order_1),
+            hash_canonical_rpc_payload_v2("pty.open", &key_order_2)
+        );
     }
 }
