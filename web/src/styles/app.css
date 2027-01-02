@@ -2,9 +2,9 @@
 
 @layer reset {
   @font-face {
-    font-family: "Instrument Sans";
+    font-family: "Geist";
     src: url("/fonts/sans.woff2") format("woff2");
-    font-weight: 400 700;
+    font-weight: 100 900;
     font-style: normal;
     font-display: swap;
   }
@@ -47,7 +47,7 @@
 @layer tokens {
   :root {
     color-scheme: light dark;
-    --font-sans: "Instrument Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    --font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, sans-serif;
     --font-mono: "Paper Mono", ui-monospace, SFMono-Regular, monospace;
 
     /* Clean semantic ground + flat 1px hairlines */
