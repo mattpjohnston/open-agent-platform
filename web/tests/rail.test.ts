@@ -200,10 +200,33 @@ describe("railModel offline/reconnecting, archived exclusion, approval receding 
     ]);
 
     const seenFail = model.sortedViews.find((v) => v.thread.id === "thr_seen_fail")!;
-    expect(seenFail.rowStatus).toBe("ready");
+    expect(seenFail.rowStatus).toBe("failed");
     expect(seenFail.isSeenFailure).toBe(true);
+    expect(seenFail.receded).toBe(true);
     expect(seenFail.statusLabel).toBe("Failed");
-    expect(statusBadgeClass(seenFail.rowStatus)).toBe("badge");
+    expect(statusBadgeClass(seenFail.rowStatus, seenFail.isSeenFailure)).toBe("badge");
+    expect(statusBadgeClass("failed", false)).toBe("badge badge-danger");
     expect(model.attentionThreads).toHaveLength(0);
+
+    // Unseen failures stay in Needs Attention, high contrast, with danger badge.
+    const unseenModel = buildRailModel(
+      [PROJECT],
+      [WORKSPACE],
+      [
+        makeThread("thr_unseen_fail", "Unseen failure", {
+          status: "failed",
+          has_unseen_failure: true,
+          updated_at_ms: 6000,
+        }),
+      ],
+      [],
+      null,
+      "connected",
+    );
+    const unseenFail = unseenModel.sortedViews[0]!;
+    expect(unseenFail.rowStatus).toBe("failed");
+    expect(unseenFail.isSeenFailure).toBe(false);
+    expect(unseenFail.receded).toBe(false);
+    expect(unseenModel.attentionThreads.map((v) => v.thread.id)).toEqual(["thr_unseen_fail"]);
   });
 });

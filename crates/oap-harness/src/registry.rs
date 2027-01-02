@@ -476,7 +476,8 @@ impl HarnessRegistry {
         }
         if kind == HarnessKind::Acp {
             for (id, _, variant) in BUILTIN_ACP_VARIANTS {
-                let probe = probe_binary(HarnessKind::Acp, variant.binary(), kind.capabilities());
+                let probe =
+                    probe_binary(HarnessKind::Acp, variant.binary(), variant.capabilities());
                 if probe.available
                     && let Some(adapter) = self.by_id.get(id)
                 {
@@ -531,7 +532,7 @@ impl HarnessRegistry {
                 display_name,
                 HarnessKind::Acp,
                 variant.binary(),
-                acp_caps,
+                variant.capabilities(),
             ));
         }
         for cfg in &self.custom_configs {

@@ -2360,7 +2360,6 @@ impl Orchestrator {
             updated.has_unseen_completion = false;
             updated.has_unseen_failure = false;
             updated.woke = false;
-            updated.status = ThreadStatus::resolve_row_status(updated.status, false);
         }
         if let Some(mode) = args.interaction_mode {
             check_interaction_mode_support(updated.harness, mode)?;

@@ -983,7 +983,13 @@ async fn m6_workspace_create_rollback_retains_autostash_and_owner_exec_mode_drop
                         *resolution_for_hook.lock().unwrap() = Some(res_file);
                     }
                     "ident" => {
-                        fs::write(&readme, "key=$Id: precious manual notes $\n").unwrap();
+                        // Use a 40-byte payload matching the checked-out `$Id: <40-hex> $` byte
+                        // length so `git status --porcelain` stays empty across Git 2.54..=2.98.
+                        fs::write(
+                            &readme,
+                            "key=$Id: precious manual notes inside ident field $\n",
+                        )
+                        .unwrap();
                     }
                     "symlink_ident" | "symlink_ident_reftable" => {
                         fs::write(wt_path.join("link"), "docs/$Id: manual notes $").unwrap();
@@ -1012,7 +1018,15 @@ async fn m6_workspace_create_rollback_retains_autostash_and_owner_exec_mode_drop
                     }
                     _ => unreachable!(),
                 }
-                assert_eq!(git(wt_path, &["status", "--porcelain"]), "");
+                if matches!(label, "symlink_ident" | "symlink_ident_reftable") {
+                    // Under `core.symlinks=false`, Git checks out the raw 9-byte `docs/$Id$` blob
+                    // without smudge expansion. Editing to a 24-byte `$Id: ... $` makes `git diff`
+                    // empty on all Git versions (2.54..=2.98) via `ident` clean filtering, while
+                    // `git status --porcelain` only hides the size change on Git >= 2.98.
+                    assert_eq!(git(wt_path, &["diff"]), "");
+                } else {
+                    assert_eq!(git(wt_path, &["status", "--porcelain"]), "");
+                }
             }));
 
         let branch_name = format!("feat/r5-{label}");
@@ -1067,7 +1081,7 @@ async fn m6_workspace_create_rollback_retains_autostash_and_owner_exec_mode_drop
             "ident" => {
                 assert_eq!(
                     fs::read_to_string(wt_path.join("README.md")).unwrap(),
-                    "key=$Id: precious manual notes $\n"
+                    "key=$Id: precious manual notes inside ident field $\n"
                 );
             }
             "symlink_ident" | "symlink_ident_reftable" => {

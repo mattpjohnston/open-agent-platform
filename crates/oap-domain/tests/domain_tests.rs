@@ -170,14 +170,14 @@ fn thread_status_13_state_precedence_and_seen_failure_settling() {
         ThreadStatus::Input
     );
 
-    // Seen-failure settling.
+    // Seen-failure attention separation preserves honest `Failed` execution status.
     assert_eq!(
         ThreadStatus::resolve_row_status(ThreadStatus::Failed, true),
         ThreadStatus::Failed
     );
     assert_eq!(
         ThreadStatus::resolve_row_status(ThreadStatus::Failed, false),
-        ThreadStatus::Ready
+        ThreadStatus::Failed
     );
 }
 
@@ -188,6 +188,7 @@ fn should_recede_row_and_section_precedence_match_spec() {
         ThreadStatus::Working,
         ThreadStatus::Waiting,
         ThreadStatus::Ready,
+        ThreadStatus::Failed,
         ThreadStatus::Approval,
     ] {
         assert!(ThreadStatus::should_recede_row(status, false, false, false));
@@ -196,7 +197,6 @@ fn should_recede_row_and_section_precedence_match_spec() {
         assert!(!ThreadStatus::should_recede_row(status, false, false, true));
     }
     for non_receding in [
-        ThreadStatus::Failed,
         ThreadStatus::Limited,
         ThreadStatus::Input,
         ThreadStatus::Action,
@@ -671,7 +671,8 @@ fn seen_failure_settling_and_cancel_lane_interrupt_flow() {
     assert!(thr.has_unseen_failure);
     assert!(!thr.should_recede_row(false));
 
-    // Visiting thread triggers seen-failure settling -> Ready and recedes when unselected.
+    // Visiting thread clears unseen-failure attention without erasing `Failed` execution status;
+    // the row visually recedes when unselected.
     let visit = DomainCommand::SetTriage {
         command_id: cid("cmd_visit_1"),
         thread_id: tid("thr_flow"),
@@ -689,8 +690,10 @@ fn seen_failure_settling_and_cancel_lane_interrupt_flow() {
     state.apply_decision(&visit, &dec);
     let thr = state.threads.get(&tid("thr_flow")).unwrap();
     assert!(!thr.has_unseen_failure);
-    assert_eq!(thr.status, ThreadStatus::Ready);
+    assert_eq!(thr.status, ThreadStatus::Failed);
+    assert_eq!(thr.resolved_row_status(), ThreadStatus::Failed);
     assert!(thr.should_recede_row(false));
+    assert!(!thr.should_recede_row(true));
 }
 
 #[test]

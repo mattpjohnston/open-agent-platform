@@ -6749,9 +6749,12 @@ fn cleanup_and_removal_handle_reftable_sparse_checkout_ident_squash_and_checkout
         )
         .unwrap();
         let id = wt_identity(&wt);
+        // Use a 40-byte payload matching the checked-out `$Id: <40-hex> $` byte length so
+        // `git status --porcelain` stays empty across Git 2.54..=2.98 while differing from the
+        // pinned `cat-file --filters` checkout.
         fs::write(
             wt.path.join("README.md"),
-            "key=$Id: precious manual notes $\n",
+            "key=$Id: precious manual notes inside ident field $\n",
         )
         .unwrap();
         assert_eq!(git(&wt.path, &["status", "--porcelain"]), "");
@@ -6770,7 +6773,7 @@ fn cleanup_and_removal_handle_reftable_sparse_checkout_ident_squash_and_checkout
         }
         assert_eq!(
             fs::read_to_string(wt.path.join("README.md")).unwrap(),
-            "key=$Id: precious manual notes $\n"
+            "key=$Id: precious manual notes inside ident field $\n"
         );
     }
 
@@ -7321,7 +7324,9 @@ fn cleanup_and_removal_handle_r7_symlink_ident_pipes_partial_checkout_and_privat
         .unwrap();
         let id = wt_identity(&dirty_wt);
         fs::write(dirty_wt.path.join("link"), "docs/$Id: manual notes $").unwrap();
-        assert_eq!(git(&dirty_wt.path, &["status", "--porcelain"]), "");
+        // `git diff` is empty across Git 2.54..=2.98 via `ident` clean filtering (`status
+        // --porcelain` only hides the 9->24 byte size change on Git >= 2.98).
+        assert_eq!(git(&dirty_wt.path, &["diff"]), "");
         assert!(matches!(
             remove_worktree(repo.path(), &dirty_wt.path, false),
             Err(WorktreeError::DirtyWorktree)
