@@ -4,7 +4,7 @@ OAP exposes the same run state, worker status, event positions, evidence, and pe
 
 ## Visual bar and typography
 
-- Use proportional sans text for explanations, controls, and status prose, and `Paper Mono` as the reference face for timestamps, identifiers, commands, logs, and diffs.
+- Use bundled `Geist` (`Geist Sans`) proportional text for explanations, controls, and status prose, and `Paper Mono` as the reference face for timestamps, identifiers, commands, logs, and diffs.
 - Preserve literal spacing, punctuation, and exact copyability in commands, logs, diffs, and receipts. Test optional duospacing on short activity summaries only.
 - Keep routine streaming activity neutral and quiet. Reserve exception colours strictly for failures, blocked gates, stale connections, or canary/redaction aborts, always paired with explicit text labels.
 

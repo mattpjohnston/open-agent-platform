@@ -58,7 +58,7 @@ func TestEmbeddedUIServesCockpitAssetsPWAManifestAndStrictCSP(t *testing.T) {
 		}
 	}
 
-	// Self-hosted Paper Mono & Instrument Sans WOFF2 fonts and licenses are served from 'self'.
+	// Self-hosted Paper Mono & Geist Sans WOFF2 fonts and licenses are served from 'self'.
 	for _, fontPath := range []string{"/assets/paper.woff2", "/assets/sans.woff2"} {
 		fontReq := httptest.NewRequestWithContext(context.Background(), http.MethodGet, fontPath, nil)
 		fontRec := httptest.NewRecorder()
