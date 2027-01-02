@@ -35,7 +35,9 @@ fn doctor_json_reports_version_git_sqlite_pq_and_harnesses() {
     assert!(json["version"].as_str().is_some_and(|v| !v.is_empty()));
     assert_eq!(json["git"]["available"], true);
     assert_eq!(json["sqlite"]["ok"], true);
+    assert_eq!(json["sqlite"]["read_only_probe"], false);
     assert_eq!(json["sqlite"]["foreign_keys"], true);
+    assert_eq!(json["sqlite"]["synchronous"], "full");
     assert!(json["pq_pairing"]["ok"].is_null());
     assert_eq!(json["pq_pairing"]["enabled"], false);
     assert_eq!(json["pq_pairing"]["status"], "skipped_deferred_stage3");
@@ -50,6 +52,79 @@ fn doctor_json_reports_version_git_sqlite_pq_and_harnesses() {
     for expected in ["claude", "codex", "opencode", "agy", "pi", "copilot"] {
         assert!(names.contains(&expected), "missing probe for {expected}");
     }
+}
+
+#[test]
+fn doctor_json_read_only_db_probe_reports_mode_without_claiming_writer_synchronous() {
+    use oap_store::SqliteEventStore;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("existing.db");
+    let store = SqliteEventStore::open_exclusive(&db_path).unwrap();
+    assert_eq!(store.pragmas().unwrap().synchronous, "full");
+    drop(store);
+
+    let out = Command::new(oap_bin())
+        .args(["doctor", "--json", "--db", db_path.to_str().unwrap()])
+        .output()
+        .expect("oap doctor --db should execute");
+    assert!(
+        out.status.success(),
+        "oap doctor --db failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let json: Value = serde_json::from_slice(&out.stdout).expect("valid JSON output");
+    assert_eq!(json["sqlite"]["ok"], true);
+    assert_eq!(json["sqlite"]["read_only_probe"], true);
+    assert_eq!(json["sqlite"]["journal_mode"], "wal");
+    assert!(
+        json["sqlite"]["synchronous"].is_null(),
+        "read-only probe must not claim live writer synchronous mode: {json}"
+    );
+
+    // An invalid existing file must preserve `read_only_probe: true` in both JSON and human output.
+    let invalid_db = tmp.path().join("not_sqlite.db");
+    fs::write(&invalid_db, b"definitely not a sqlite database").unwrap();
+
+    let bad_json_out = Command::new(oap_bin())
+        .args(["doctor", "--json", "--db", invalid_db.to_str().unwrap()])
+        .output()
+        .expect("oap doctor --json on invalid existing db should execute");
+    assert!(
+        bad_json_out.status.success(),
+        "oap doctor --json on invalid db failed: {}",
+        String::from_utf8_lossy(&bad_json_out.stderr)
+    );
+    let bad_json: Value = serde_json::from_slice(&bad_json_out.stdout).expect("valid JSON output");
+    assert_eq!(bad_json["ok"], false);
+    assert_eq!(bad_json["sqlite"]["ok"], false);
+    assert_eq!(bad_json["sqlite"]["read_only_probe"], true);
+    assert!(bad_json["sqlite"]["synchronous"].is_null());
+    assert!(
+        bad_json["sqlite"]["error"]
+            .as_str()
+            .is_some_and(|e| !e.is_empty())
+    );
+
+    let bad_human_out = Command::new(oap_bin())
+        .args(["doctor", "--db", invalid_db.to_str().unwrap()])
+        .output()
+        .expect("oap doctor on invalid existing db should execute");
+    assert!(
+        bad_human_out.status.success(),
+        "oap doctor human on invalid db failed: {}",
+        String::from_utf8_lossy(&bad_human_out.stderr)
+    );
+    let bad_human = String::from_utf8_lossy(&bad_human_out.stdout);
+    assert!(
+        bad_human.contains("probe=read_only"),
+        "expected probe=read_only in human output, got:\n{bad_human}"
+    );
+    assert!(
+        !bad_human.contains("probe=initialized"),
+        "failed read-only probe must not claim probe=initialized:\n{bad_human}"
+    );
 }
 
 #[test]

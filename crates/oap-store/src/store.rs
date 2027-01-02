@@ -582,7 +582,23 @@ pub struct SqliteEventStore {
     pub(crate) conn: Connection,
     event_log_id: EventLogId,
     max_replay_gap: u64,
+    is_writable_file: bool,
     lock_guard: Option<ExclusiveLockGuard>,
+}
+
+impl Drop for SqliteEventStore {
+    fn drop(&mut self) {
+        if self.is_writable_file {
+            // Best-effort WAL truncation on clean close while any exclusive lock is still held:
+            // zeroing `busy_timeout` avoids waiting on busy locks held by a concurrent read-only
+            // inspector, while uncontested checkpoint copying and sync execute synchronously before
+            // the connection closes and the lock releases.
+            let _ = self.conn.execute_batch("PRAGMA busy_timeout = 0;");
+            let _ = self
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
+        }
+    }
 }
 
 impl std::fmt::Debug for SqliteEventStore {
@@ -643,7 +659,7 @@ impl SqliteEventStore {
         let canonical = resolve_db_path(path.as_ref())?;
         precreate_db_file(&canonical)?;
         let conn = Connection::open(&canonical)?;
-        let store = Self::from_connection(conn, config, None)?;
+        let store = Self::from_connection(conn, config, true, None)?;
         tighten_db_sidecar_permissions(&canonical)?;
         Ok(store)
     }
@@ -668,7 +684,7 @@ impl SqliteEventStore {
         let lock_guard = acquire_exclusive_lock(&canonical)?;
         precreate_db_file(&canonical)?;
         let conn = Connection::open(&canonical)?;
-        let store = Self::from_connection(conn, config, Some(lock_guard))?;
+        let store = Self::from_connection(conn, config, true, Some(lock_guard))?;
         tighten_db_sidecar_permissions(&canonical)?;
         Ok(store)
     }
@@ -703,6 +719,7 @@ impl SqliteEventStore {
             conn,
             event_log_id,
             max_replay_gap: config.max_replay_gap,
+            is_writable_file: false,
             lock_guard: None,
         })
     }
@@ -715,12 +732,13 @@ impl SqliteEventStore {
     /// Opens an ephemeral in-memory SQLite database with explicit [`StoreConfig`].
     pub fn open_in_memory_with_config(config: StoreConfig) -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        Self::from_connection(conn, config, None)
+        Self::from_connection(conn, config, false, None)
     }
 
     fn from_connection(
         mut conn: Connection,
         config: StoreConfig,
+        is_writable_file: bool,
         lock_guard: Option<ExclusiveLockGuard>,
     ) -> Result<Self, StoreError> {
         initialize_connection(&conn)?;
@@ -729,6 +747,7 @@ impl SqliteEventStore {
             conn,
             event_log_id,
             max_replay_gap: config.max_replay_gap,
+            is_writable_file,
             lock_guard,
         })
     }

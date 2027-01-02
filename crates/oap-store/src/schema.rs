@@ -18,6 +18,11 @@ pub struct StorePragmas {
     pub journal_mode: String,
     /// Whether `PRAGMA foreign_keys` is enabled (`true`).
     pub foreign_keys: bool,
+    /// Active `PRAGMA synchronous` durability mode (`"off"`, `"normal"`, `"full"`, `"extra"`).
+    pub synchronous: String,
+    /// Whether `PRAGMA fullfsync` is enabled (`true` on macOS initialized connections for
+    /// `F_FULLFSYNC` drive-cache flushes).
+    pub fullfsync: bool,
     /// Configured `PRAGMA busy_timeout` in milliseconds (`5000`).
     pub busy_timeout_ms: i64,
 }
@@ -200,16 +205,24 @@ CREATE INDEX IF NOT EXISTS idx_events_command_id
     WHERE command_id IS NOT NULL;
 ";
 
-/// Applies mandatory SQLite pragmas (`WAL`, `foreign_keys = ON`, `synchronous = NORMAL`,
-/// `busy_timeout = 5000`), creates base tables idempotently, applies additive v1->v2 column
-/// migrations, and finally installs post-migration indexes.
+/// Applies mandatory SQLite pragmas (`WAL`, `foreign_keys = ON`, `synchronous = FULL`,
+/// `fullfsync = ON` on macOS, `busy_timeout = 5000`), creates base tables idempotently, applies
+/// additive v1->v2 column migrations, and finally installs post-migration indexes.
+///
+/// Uses `synchronous = FULL` (plus `fullfsync = ON` on macOS to request `F_FULLFSYNC` drive-cache
+/// flushes) rather than `NORMAL` so externally consequential command receipts, outbox effects, and
+/// trust grants request full OS/storage sync on commit instead of only surviving application
+/// crashes. Actual power-loss survival still depends on the OS and storage hardware honoring sync
+/// barriers.
 pub(crate) fn initialize_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA foreign_keys = ON;
-         PRAGMA synchronous = NORMAL;
+         PRAGMA synchronous = FULL;
          PRAGMA busy_timeout = 5000;",
     )?;
+    #[cfg(target_os = "macos")]
+    conn.execute_batch("PRAGMA fullfsync = ON;")?;
     conn.execute_batch(BASE_TABLES_SQL)?;
     apply_additive_migrations(conn)?;
     conn.execute_batch(POST_MIGRATION_INDEXES_SQL)?;
@@ -459,10 +472,21 @@ fn tighten_file_mode_0600(_path: &Path) -> Result<(), StoreError> {
 pub(crate) fn read_pragmas(conn: &Connection) -> Result<StorePragmas, rusqlite::Error> {
     let journal_mode: String = conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
     let foreign_keys_int: i64 = conn.query_row("PRAGMA foreign_keys;", [], |row| row.get(0))?;
+    let synchronous_int: i64 = conn.query_row("PRAGMA synchronous;", [], |row| row.get(0))?;
+    let fullfsync_int: i64 = conn.query_row("PRAGMA fullfsync;", [], |row| row.get(0))?;
     let busy_timeout_ms: i64 = conn.query_row("PRAGMA busy_timeout;", [], |row| row.get(0))?;
+    let synchronous = match synchronous_int {
+        0 => "off".to_owned(),
+        1 => "normal".to_owned(),
+        2 => "full".to_owned(),
+        3 => "extra".to_owned(),
+        other => other.to_string(),
+    };
     Ok(StorePragmas {
         journal_mode: journal_mode.to_ascii_lowercase(),
         foreign_keys: foreign_keys_int == 1,
+        synchronous,
+        fullfsync: fullfsync_int == 1,
         busy_timeout_ms,
     })
 }
