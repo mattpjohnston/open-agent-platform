@@ -217,4 +217,15 @@ describe("stylesheet layout contracts", () => {
       declarationsFor(THREAD, ".workflow-chips", "@media (vertical-viewport-segments: 2)"),
     ).toContain("flex-wrap: nowrap;");
   });
+
+  it("bundles self-hosted Geist Sans and Paper Mono without Instrument Sans", () => {
+    const rawApp = readFileSync(join(STYLES_DIR, "app.css"), "utf8");
+    expect(rawApp).toContain('font-family: "Geist";');
+    expect(rawApp).toContain("font-weight: 100 900;");
+    expect(rawApp).toContain('font-family: "Paper Mono";');
+    expect(rawApp).toContain(
+      '--font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, sans-serif;',
+    );
+    expect(rawApp).not.toContain("Instrument Sans");
+  });
 });
