@@ -1,6 +1,7 @@
 # OAP v2 deterministic outer loops and idle-fallback verification spike
 
-- **Status:** Adopted architecture and UX spec (decisions approved; `docs/v2/{ROADMAP,VISION,ARCHITECTURE}.md` and GitHub issues `#150`, `#157`, `#151`, `#158`, `#108` updated; Stage 1 `#148` untouched)
+- **Status:** Partially superseded historical architecture spike (2026-12-31). The core rigid 5-stage `Loop` / `WorkItem` / `Attempt` / `WorkspaceLease` engine in Sections 1–4 (`loops.yaml`, cross-platform resource monitoring, Quick review configuration, retired `oap loop` CLI, and Section 5 Decision #1) — and the intermediate generalized Watcher/Claim daemon proposal — are **superseded** by Stage 3 `#158`'s single deduplicated external run-request trigger (`oap run-request`) paired with conditional expected-OID Git pushes and zero-token `git merge-tree` replay in user scripts (see [VISION.md](VISION.md), [ROADMAP.md](ROADMAP.md), and [ARCHITECTURE.md](ARCHITECTURE.md)).
+- **Surviving invariants retained in Stage 2/3 (`#150`, `#151`, `#157`, `#158`):** persisted `Interactive > Background` priority preemption, optional fresh-context teardown (`native_session_id = None`), default local-branch-only publication with permanent refusal of auto-merge, double-enforced positive-only recursive `**` `sensitive_path_globs` (rejecting `!` negation), `OutcomeUncertain` crash recovery + dual-key fencing (`#149`), deferral-vs-failure separation, 3-layer `ExecutionAccess::ReadOnly` enforcement, mandatory independent-family review, optional `Cede` exit-75 receipt disambiguation and `Pace` stdout-only `monthly`-before-`weekly` parsing, single SQLite WAL store, Z3 formal proofs (`formal/smt/background_policy.smt2`), foreground `Esc` isolation, and instant global/per-project pause kill switches. Stage 1 (`#148`) remains untouched.
 - **Related specs:** [VISION.md](VISION.md), [ROADMAP.md](ROADMAP.md), [ARCHITECTURE.md](ARCHITECTURE.md), [SECURITY.md](SECURITY.md), [PROTOCOL.md](PROTOCOL.md)
 - **Reference patterns:**
   - Deterministic outer loop with fresh context per iteration (`x.com/mitchellh/status/2136156145714950246`): a deterministic controller selects one bounded unit of work, runs one fresh-context attempt in an isolated worktree, verifies against deterministic gates, writes an immutable receipt, and tears down the context before the next iteration.
@@ -464,22 +465,24 @@ All commands support bounded output, `--json`, and unambiguous exit codes: `0` (
 
 ---
 
-## 5. Adopted design decisions
+## 5. Historical design decisions (partially superseded)
 
-| # | Decision | Options | Adopted decision |
+> **Supersession note:** Sections 1–4 implementation designs (`Loop` / `WorkItem` / `Attempt` / `WorkspaceLease`, `loops.yaml`, cross-platform resource monitoring, Quick review configuration, retired `oap loop` CLI), Decision #1, the `IdleFallback` scheduling class in Decision #2, and the `oap loop tick --once` CLI subcommand in Decision #6 are **superseded** by `#158`'s single deduplicated external run-request trigger (`oap run-request`) and `#151`'s persisted `Interactive > Background` priority. Decisions #3–#5 (default `"cancel"` preemption, default `"local_branch_only"` publication with permanent refusal of auto-merge, fail-closed handling when configured `Pace` is stale/unknown), the in-daemon `wake()` scheduling invariant from Decision #6, and all Section 4 security invariants **survive**.
+
+| # | Decision | Options | Historical decision (superseded status) |
 | --- | --- | --- | --- |
-| 1 | Entity naming | `Loop` + `Attempt` vs `Bot` / `Chore` | **`Loop` + `WorkItem` + `Attempt` + `WorkspaceLease`.** Unifies `#151` scheduled/queued bots and avoids colliding with `PriorityClass::Chore`. |
-| 2 | `PriorityClass` timing | Wait for `#108` (Stage 4) vs pull into `#151` (Stage 3) | **Pull into `#151` (Stage 3)** as `Interactive > Background > IdleFallback` before `PriorityClass` enters SQLite or `PROTOCOL.md`. |
-| 3 | Preempting `IdleFallback` on `Interactive` start | `"cancel"` vs `"deprioritize"` | **Default `"cancel"`** (`cede cancel` / `SIGTERM` on idempotent fuzz/bench sweeps) to reclaim CPU and RAM immediately; keep `"deprioritize"` configurable. |
+| 1 | Entity naming | `Loop` + `Attempt` vs `Bot` / `Chore` | **Superseded by `#158` (deduplicated `oap run-request` + ordinary `Thread` execution).** |
+| 2 | `PriorityClass` timing | Wait for `#108` (Stage 4) vs pull into `#151` (Stage 3) | **Partially superseded:** persisted `Interactive > Background` survives in `#151`; `IdleFallback` cut. |
+| 3 | Preempting background work on `Interactive` start | `"cancel"` vs `"deprioritize"` | **Default `"cancel"`** (`cede cancel` / `SIGTERM` on idempotent sweeps) to reclaim CPU and RAM immediately. |
 | 4 | Default Tier 3 `publish_mode` | `"local_branch_only"` vs `"draft_pr"` | **Default `"local_branch_only"`** with explicit per-repo opt-in `"draft_pr"` in base-branch `oap.yaml`; auto-merge permanently refused. |
 | 5 | Default `Pace` stale/unknown policy | `"defer"` vs `"allow"` | **Default `"defer"`** for consumer subscription pools on State 2 (stale) or State 3 (unknown); allow BYOK/local models gated by `cost_usd_ticks`. |
-| 6 | Primary scheduler trigger | In-daemon `oap-server` `wake()` vs external systemd timer | **In-daemon `wake()` as primary** (zero idle workers, zero extra setup); keep `oap loop tick --once` for debugging, CI, and optional external timers. |
+| 6 | Primary scheduler trigger | In-daemon `oap-server` `wake()` vs external systemd timer | **In-daemon `wake()` survives** (zero idle workers, zero extra setup); historical `oap loop tick --once` CLI is superseded by external `oap run-request` in `#158`. |
 
 ---
 
-## 6. Applied roadmap, vision, and architecture edits
+## 6. Historical roadmap, vision, and architecture edits (superseded)
 
-The doc edits below are applied to `docs/v2/ROADMAP.md`, `docs/v2/VISION.md`, and `docs/v2/ARCHITECTURE.md`, and tracked in GitHub issues `#150`, `#157`, `#151`, `#158` (milestone `#13`, Project `#2`), and `#108`.
+> **Historical record:** The inline diffs below record the original 2026-12-31 spike proposal prior to the Stage 2/3 primitives alignment. Canonical current specs live in [VISION.md](VISION.md), [ROADMAP.md](ROADMAP.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [DESIGN.md](DESIGN.md).
 
 ### Summary by horizon
 
