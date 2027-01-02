@@ -63,18 +63,20 @@ func TestControlServerServesEmbeddedUI(t *testing.T) {
 		}
 	}
 
-	fontReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/assets/paper.woff2", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fontResp, err := ts.Client().Do(fontReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fontBytes, _ := io.ReadAll(fontResp.Body)
-	_ = fontResp.Body.Close()
-	if fontResp.StatusCode != http.StatusOK || fontResp.Header.Get("Content-Type") != "font/woff2" || !bytes.HasPrefix(fontBytes, []byte("wOF2")) {
-		t.Fatalf("expected embedded Paper Mono WOFF2, got status=%d ct=%q len=%d", fontResp.StatusCode, fontResp.Header.Get("Content-Type"), len(fontBytes))
+	for _, fontPath := range []string{"/assets/paper.woff2", "/assets/sans.woff2"} {
+		fontReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+fontPath, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fontResp, err := ts.Client().Do(fontReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fontBytes, _ := io.ReadAll(fontResp.Body)
+		_ = fontResp.Body.Close()
+		if fontResp.StatusCode != http.StatusOK || fontResp.Header.Get("Content-Type") != "font/woff2" || !bytes.HasPrefix(fontBytes, []byte("wOF2")) {
+			t.Fatalf("expected embedded WOFF2 for %s, got status=%d ct=%q len=%d", fontPath, fontResp.StatusCode, fontResp.Header.Get("Content-Type"), len(fontBytes))
+		}
 	}
 
 	for _, tc := range []struct {
@@ -90,10 +92,11 @@ func TestControlServerServesEmbeddedUI(t *testing.T) {
 		{path: "/manifest.webmanifest", wantCT: "application/manifest+json", needle: "Open Agent Platform Cockpit"},
 		{path: "/sw.js", wantCT: "application/javascript", needle: "oap-cockpit-shell"},
 		{path: "/assets/cockpit.css", wantCT: "text/css", needle: "@font-face"},
-		{path: "/assets/cockpit.css", wantCT: "text/css", needle: "Instrument Sans"},
+		{path: "/assets/cockpit.css", wantCT: "text/css", needle: "Geist"},
 		{path: "/assets/cockpit.css", wantCT: "text/css", needle: "Paper Mono"},
 		{path: "/assets/OFL.txt", wantCT: "text/plain", needle: "SIL OPEN FONT LICENSE"},
 		{path: "/assets/sans-license.txt", wantCT: "text/plain", needle: "SIL OPEN FONT LICENSE"},
+		{path: "/assets/sans-license.txt", wantCT: "text/plain", needle: "The Geist Project Authors"},
 		{path: "/assets/icon.svg", wantCT: "image/svg+xml", needle: "<svg"},
 		{path: "/assets/cockpit.js", wantCT: "application/javascript", needle: "/api/v1/sessions"},
 		{path: "/assets/cockpit.js", wantCT: "application/javascript", needle: "/api/v1/auth/me"},

@@ -20,7 +20,7 @@ This roadmap tracks Open Agent Platform (`oap`) from its shipped M1–M13 govern
 | M10 PQ Pairing | `#116` (closes `#106`) | Pure-stdlib `internal/pairclient` speaking `oap-net-pair` (`pair-transport` strict `X25519MLKEM768`), `oap pair`, zero-port `oap worker invite`/`join`, scope-isolated `PairBridge`, `#fragment`/`pair-wasm` PWA hook, Z3 `pairing_boundary`, live PQ E2E |
 | M10 Native Harness | `#117` (closes `#105`) | Pure-Go Host-Brain / Sandbox-Hands `--harness native` (`frontier`/`assisted` profiles), static `oap-execd` + deferred `oap-mcp`, Z3 `native_agent`, offline ProofRig `PR-01..03` scorer plugin, 6-arm head-to-head `oap bench` |
 | M11 Role Routing | `#118` (closes `#97`) | Pure-Go `internal/routing` ordered role table, read-only `pace status --format json`, SQLite v9 atomic `routing_claims`, cross-family enforcement, Craft uncapped Z3 proofs, `/api/v1/routing/status` & `/api/v1/system/status` |
-| M10 Solid 2.0 Cockpit | `#119` (closes `#107`) | Unified `/api/v1/sessions` Session Tree + SQLite v10 + volatile `ephemeralSecretSink`, embedded Solid 2.0 + Vite 8 + native CSS cockpit (`13.98 ms` median cold start, 18 Z3 modules / 88 `unsat`), self-hosted Paper Mono + Instrument Sans, mobile PWA, isolated thin Tauri 2 shell (`apps/desktop/`), 8/8 real Playwright Chromium E2E |
+| M10 Solid 2.0 Cockpit | `#119` (closes `#107`) | Unified `/api/v1/sessions` Session Tree + SQLite v10 + volatile `ephemeralSecretSink`, embedded Solid 2.0 + Vite 8 + native CSS cockpit (`13.98 ms` median cold start, 18 Z3 modules / 88 `unsat`), self-hosted Paper Mono + proportional sans (later migrated to Geist Sans), mobile PWA, isolated thin Tauri 2 shell (`apps/desktop/`), 8/8 real Playwright Chromium E2E |
 
 ## Active sequence (`v0.7.0` through `v1.0.0`)
 
