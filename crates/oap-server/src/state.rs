@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -112,6 +113,17 @@ pub struct AppState {
     fail_next_subscribe_load: AtomicBool,
     /// Deterministic one-shot fault injection flag for `git.commit` intermediate checkpoint tests.
     fail_next_git_commit_intermediate: AtomicBool,
+    /// Deterministic one-shot fault injection flag for `git.open_pr` intermediate checkpoint tests.
+    fail_next_git_open_pr_intermediate: AtomicBool,
+    /// Deterministic one-shot fault injection flag for `git.open_pr` final SQLite receipt commit tests.
+    fail_next_git_open_pr_finalize: AtomicBool,
+    /// Observed count of `git.open_pr` push phase invocations (strictly for regression tests).
+    git_open_pr_push_attempts: AtomicUsize,
+    /// Optional explicit `gh` binary override strictly for isolated tests without mutating `PATH`.
+    gh_binary_override: Mutex<Option<PathBuf>>,
+    /// In-memory active-flight set preventing concurrent `git.open_pr` retries on the same
+    /// `command_id` from racing a persisted `PendingPrCheckpoint` intermediate receipt.
+    active_git_open_pr_commands: Mutex<HashSet<CommandId>>,
     /// Deterministic one-shot fault injection flag for `fail_reservation` double-fault tests.
     fail_next_reservation_fail: AtomicBool,
     /// Deterministic one-shot fault injection flag for `ToolStarted`/`ToolCompleted` persistence tests.
@@ -203,6 +215,11 @@ impl AppState {
             fail_next_workspace_ownership_check: AtomicBool::new(false),
             fail_next_subscribe_load: AtomicBool::new(false),
             fail_next_git_commit_intermediate: AtomicBool::new(false),
+            fail_next_git_open_pr_intermediate: AtomicBool::new(false),
+            fail_next_git_open_pr_finalize: AtomicBool::new(false),
+            git_open_pr_push_attempts: AtomicUsize::new(0),
+            gh_binary_override: Mutex::new(None),
+            active_git_open_pr_commands: Mutex::new(HashSet::new()),
             fail_next_reservation_fail: AtomicBool::new(false),
             fail_next_tool_event_persist: AtomicBool::new(false),
             fail_next_tool_completed_persist: AtomicBool::new(false),
@@ -423,6 +440,69 @@ impl AppState {
     pub(crate) fn take_git_commit_intermediate_failure(&self) -> bool {
         self.fail_next_git_commit_intermediate
             .swap(false, Ordering::AcqRel)
+    }
+
+    /// Arms a one-shot simulated SQLite failure when persisting `git.open_pr` `intermediate_json`.
+    pub fn inject_git_open_pr_intermediate_failure_once(&self) {
+        self.fail_next_git_open_pr_intermediate
+            .store(true, Ordering::Release);
+    }
+
+    /// Consumes the one-shot `git.open_pr` intermediate persistence fault flag.
+    pub(crate) fn take_git_open_pr_intermediate_failure(&self) -> bool {
+        self.fail_next_git_open_pr_intermediate
+            .swap(false, Ordering::AcqRel)
+    }
+
+    /// Arms a one-shot simulated SQLite failure when finalizing `git.open_pr` after PR creation.
+    pub fn inject_git_open_pr_finalize_failure_once(&self) {
+        self.fail_next_git_open_pr_finalize
+            .store(true, Ordering::Release);
+    }
+
+    /// Consumes the one-shot `git.open_pr` finalization fault flag.
+    pub(crate) fn take_git_open_pr_finalize_failure(&self) -> bool {
+        self.fail_next_git_open_pr_finalize
+            .swap(false, Ordering::AcqRel)
+    }
+
+    /// Records a `git.open_pr` push-phase invocation.
+    pub(crate) fn record_git_open_pr_push_attempt(&self) {
+        self.git_open_pr_push_attempts
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Returns the number of `git.open_pr` push-phase invocations observed by this server instance.
+    pub fn git_open_pr_push_attempts(&self) -> usize {
+        self.git_open_pr_push_attempts.load(Ordering::Acquire)
+    }
+
+    /// Overrides the `gh` executable path for isolated tests without mutating process `PATH`.
+    pub fn set_gh_binary_override_for_tests(&self, path: Option<PathBuf>) {
+        if let Ok(mut guard) = self.gh_binary_override.lock() {
+            *guard = path;
+        }
+    }
+
+    /// Returns any configured test-only `gh` binary override.
+    pub(crate) fn gh_binary_override(&self) -> Option<PathBuf> {
+        self.gh_binary_override.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Acquires an in-memory active-flight guard for `git.open_pr` keyed by `command_id` so two
+    /// concurrent retries cannot race a persisted `PendingPrPush` intermediate receipt.
+    pub(crate) fn try_acquire_git_open_pr_flight(
+        self: &Arc<Self>,
+        command_id: &CommandId,
+    ) -> Option<GitOpenPrFlightGuard> {
+        let mut active = self.active_git_open_pr_commands.lock().ok()?;
+        if !active.insert(command_id.clone()) {
+            return None;
+        }
+        Some(GitOpenPrFlightGuard {
+            state: Arc::clone(self),
+            command_id: command_id.clone(),
+        })
     }
 
     /// Arms a one-shot simulated SQLite failure inside `fail_reservation` (double-fault testing).
@@ -963,6 +1043,21 @@ impl Drop for WorkspaceRevertGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.state.reverting_workspaces.lock() {
             guard.remove(&self.workspace_id);
+        }
+    }
+}
+
+/// RAII guard removing a `command_id` from `AppState::active_git_open_pr_commands` when a
+/// `git.open_pr` call finishes or unwinds.
+pub(crate) struct GitOpenPrFlightGuard {
+    state: Arc<AppState>,
+    command_id: CommandId,
+}
+
+impl Drop for GitOpenPrFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.active_git_open_pr_commands.lock() {
+            guard.remove(&self.command_id);
         }
     }
 }

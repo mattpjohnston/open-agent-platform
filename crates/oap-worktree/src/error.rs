@@ -90,6 +90,31 @@ pub enum WorktreeError {
     /// Pull request tool (`gh`) or Git remote is unavailable/unconfigured.
     #[error("pull request creation unavailable: {0}")]
     PrUnavailable(&'static str),
+    /// Remote branch push succeeded, but subsequent pull request creation failed.
+    #[error(
+        "branch '{branch}' ({pushed_sha}) was pushed to 'origin', but pull request creation failed: {source}"
+    )]
+    PrCreationFailedAfterPush {
+        /// Branch name that was pushed to `origin`.
+        branch: String,
+        /// Exact commit SHA pushed to `origin`.
+        pushed_sha: String,
+        /// Underlying pull request creation error.
+        #[source]
+        source: Box<Self>,
+    },
+    /// A matching pull request for the pinned commit already exists in a terminal (`CLOSED`/`MERGED`) state.
+    #[error(
+        "pull request #{pr_number} ({pr_url}) for this commit is already {state}; refusing to create a duplicate PR"
+    )]
+    PrAlreadyFinalizedOnRemote {
+        /// Existing pull request number on the remote forge.
+        pr_number: u32,
+        /// Existing pull request URL on the remote forge.
+        pr_url: String,
+        /// Observed terminal remote PR state (`CLOSED` or `MERGED`).
+        state: String,
+    },
     /// Underlying Git command exited with a non-zero status.
     #[error("git {command} failed: {detail}")]
     GitCommandFailed {
@@ -120,10 +145,15 @@ impl WorktreeError {
             | Self::NothingToCommit
             | Self::DiffDrifted
             | Self::BranchDrifted
-            | Self::RestackTreeMismatch => RpcErrorCode::Conflict,
+            | Self::RestackTreeMismatch
+            | Self::PrAlreadyFinalizedOnRemote { .. } => RpcErrorCode::Conflict,
             Self::WorktreeNotFound | Self::CheckpointNotFound | Self::PrUnavailable(_) => {
                 RpcErrorCode::NotFound
             }
+            Self::PrCreationFailedAfterPush { source, .. } => match source.rpc_code() {
+                RpcErrorCode::NotFound => RpcErrorCode::InternalError,
+                code => code,
+            },
             Self::GitCommandFailed { .. } | Self::Io(_) => RpcErrorCode::InternalError,
         }
     }

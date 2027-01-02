@@ -55,9 +55,11 @@ use oap_worktree::{
     OpenPrOptions, OpenPrResult, PreparedRestack, RestackGroup, RestackOptions,
     RollbackBranchState, WorkspaceRuntime, WorkspaceSpec, WorktreeError, WorktreeHead,
     WorktreeIdentity, apply_prepared_restack, apply_restack_recovery_cas, checkpoint_ref_name,
-    commit_local_changes, current_branch, current_head, extract_diff, list_restack_commits,
-    open_pull_request, prepare_validated_restack_plan, push_commit_sha, rollback_worktree_checked,
-    scan_outgoing_push_bytes, scan_workspace_candidate_bytes, validate_restack_plan,
+    commit_local_changes, create_pull_request_on_remote_with_gh, current_branch, current_head,
+    extract_diff, list_restack_commits, preflight_pull_request_with_gh,
+    prepare_validated_restack_plan, push_commit_sha, remote_branch_matches_pinned_sha,
+    rollback_worktree_checked, scan_outgoing_push_bytes, scan_workspace_candidate_bytes,
+    validate_restack_plan,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -2595,29 +2597,8 @@ async fn scan_open_pr_for_canaries(
     req: &GitOpenPrParams,
     workspace_path: &Path,
 ) -> Result<(String, String, Option<String>), RpcCallError> {
+    scan_pr_text_metadata_for_canaries(state, req, &[])?;
     let canaries = state.all_active_canaries();
-    let base_branch_canary = req.base_branch.as_deref().is_some_and(|b| {
-        state
-            .secret_backstop
-            .scan_bytes_for_canary(b.as_bytes(), &canaries)
-            .is_some()
-    });
-    if state
-        .secret_backstop
-        .scan_bytes_for_canary(req.title.as_bytes(), &canaries)
-        .is_some()
-        || state
-            .secret_backstop
-            .scan_bytes_for_canary(req.body.as_bytes(), &canaries)
-            .is_some()
-        || base_branch_canary
-    {
-        return Err(emit_canary_blocked_rpc_error(
-            state,
-            req.thread_id.clone(),
-            "candidate pull request blocked by canary guard",
-        ));
-    }
 
     let path_clone = workspace_path.to_path_buf();
     let state_clone = Arc::clone(state);
@@ -2840,11 +2821,112 @@ fn finalize_git_commit_receipt(
     to_value(&wire_res)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+enum PendingPrCheckpoint {
+    /// Push intent persisted BEFORE invoking `git push`. On restart/retry, checks remote ref via
+    /// `git ls-remote` first: if already at `pushed_sha`, skips push and advances directly to
+    /// `ReadyToCreate`; otherwise re-scans and executes the push.
+    PushPlanned {
+        branch: String,
+        pushed_sha: String,
+        base_branch: String,
+        remote_url_sha256: String,
+    },
+    /// Branch preflight (and optional push) confirmed; ready to reconcile or create the remote PR.
+    ReadyToCreate {
+        branch: String,
+        pushed_sha: String,
+        base_branch: String,
+        remote_url_sha256: String,
+        pushed: bool,
+        create_attempted: bool,
+    },
+    /// Remote PR was created and returned `(pr_number, pr_url)`, awaiting final SQLite commit.
+    PrCreated {
+        branch: String,
+        pushed_sha: String,
+        base_branch: String,
+        pr_number: u32,
+        pr_url: String,
+        draft: bool,
+    },
+}
+
+struct PlannedPrPush {
+    branch: String,
+    pushed_sha: String,
+    base_branch: String,
+    remote_url_sha256: String,
+}
+
+struct ReadyPrExecution {
+    branch: String,
+    pushed_sha: String,
+    base_branch: String,
+    remote_url_sha256: String,
+    pushed: bool,
+    reconcile_existing: bool,
+}
+
+fn scan_pr_text_metadata_for_canaries(
+    state: &Arc<AppState>,
+    req: &GitOpenPrParams,
+    extra_branches: &[&str],
+) -> Result<(), RpcCallError> {
+    let canaries = state.all_active_canaries();
+    let base_branch_canary = req.base_branch.as_deref().is_some_and(|b| {
+        state
+            .secret_backstop
+            .scan_bytes_for_canary(b.as_bytes(), &canaries)
+            .is_some()
+    });
+    let extra_branch_canary = extra_branches.iter().any(|b| {
+        state
+            .secret_backstop
+            .scan_bytes_for_canary(b.as_bytes(), &canaries)
+            .is_some()
+    });
+    if state
+        .secret_backstop
+        .scan_bytes_for_canary(req.title.as_bytes(), &canaries)
+        .is_some()
+        || state
+            .secret_backstop
+            .scan_bytes_for_canary(req.body.as_bytes(), &canaries)
+            .is_some()
+        || base_branch_canary
+        || extra_branch_canary
+    {
+        return Err(emit_canary_blocked_rpc_error(
+            state,
+            req.thread_id.clone(),
+            "candidate pull request blocked by canary guard",
+        ));
+    }
+    Ok(())
+}
+
+/// Durably reserves `command_id` under an active-flight guard BEFORE pushing or creating a pull
+/// request, persists a [`PendingPrCheckpoint`] before `gh pr create` (for both `push_first=true`
+/// and `push_first=false`), verifies local and remote branch tips plus remote repo digest on
+/// resume, reconciles existing open PRs via `gh pr list` after any attempted creation, and
+/// preserves `PrCreated` if final SQLite commit fails so retrying the exact `command_id` never
+/// double-pushes or loses a created PR.
 async fn handle_git_open_pr(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCallError> {
     let payload_sha256 = hash_rpc_payload(RpcMethod::GitOpenPr.as_str(), &params);
     let req: GitOpenPrParams = parse_params(params)?;
 
-    match reserve_durable_command(
+    // Acquire per-command active-flight guard BEFORE reading SQLite so two concurrent retries can
+    // never observe a stale `PendingPrCheckpoint` and race `gh pr create`.
+    let Some(_flight_guard) = state.try_acquire_git_open_pr_flight(&req.command_id) else {
+        return Err(RpcCallError::new(
+            RpcErrorCode::Conflict,
+            "git.open_pr command_id is already in flight",
+        ));
+    };
+
+    let resumed_checkpoint = match reserve_durable_command(
         state,
         &req.command_id,
         RpcMethod::GitOpenPr,
@@ -2856,68 +2938,617 @@ async fn handle_git_open_pr(state: &Arc<AppState>, params: Value) -> Result<Valu
         CommandReservationOutcome::AlreadyFailed { error_json } => {
             return Err(RpcCallError::from_stored_error(error_json));
         }
-        CommandReservationOutcome::AlreadyInFlight { .. } => {
-            return Err(RpcCallError::new(
-                RpcErrorCode::Conflict,
-                "git.open_pr command_id is already in flight",
-            ));
+        CommandReservationOutcome::AlreadyInFlight { intermediate_json } => {
+            if let Some(raw) = intermediate_json
+                && let Ok(pending) = serde_json::from_str::<PendingPrCheckpoint>(&raw)
+            {
+                Some(pending)
+            } else {
+                return Err(RpcCallError::new(
+                    RpcErrorCode::Conflict,
+                    "git.open_pr command_id is already in flight",
+                ));
+            }
         }
-        CommandReservationOutcome::Reserved => {}
+        CommandReservationOutcome::Reserved => None,
+    };
+
+    if let Some(PendingPrCheckpoint::PrCreated {
+        branch,
+        pushed_sha,
+        base_branch,
+        pr_number,
+        pr_url,
+        draft,
+    }) = resumed_checkpoint
+    {
+        return finalize_git_open_pr_with_recovery(
+            state,
+            &req.command_id,
+            req.workspace_id,
+            req.thread_id,
+            payload_sha256,
+            pushed_sha,
+            &OpenPrResult {
+                branch,
+                base_branch,
+                pr_number,
+                pr_url,
+                draft,
+            },
+        );
     }
 
+    let gh_override = state.gh_binary_override();
+    let (workspace_path, opts, ready_state) =
+        prepare_open_pr_execution(state, &req, resumed_checkpoint, gh_override.clone()).await?;
+
+    let opened = execute_remote_pr_create(
+        state,
+        &req.command_id,
+        &req.workspace_id,
+        &workspace_path,
+        &opts,
+        &ready_state,
+        gh_override,
+    )
+    .await?;
+
+    finalize_git_open_pr_with_recovery(
+        state,
+        &req.command_id,
+        req.workspace_id,
+        req.thread_id,
+        payload_sha256,
+        ready_state.pushed_sha,
+        &opened,
+    )
+}
+
+async fn lookup_open_pr_workspace(
+    state: &Arc<AppState>,
+    req: &GitOpenPrParams,
+    is_resumed: bool,
+) -> Result<std::path::PathBuf, RpcCallError> {
+    let _ws_guard = state.workspace_provision_mu.lock().await;
     if state.is_workspace_reverting(&req.workspace_id) {
         let err = RpcCallError::new(RpcErrorCode::Conflict, "workspace revert in progress");
-        mark_reservation_failed(state, &req.command_id, &err);
+        if !is_resumed {
+            mark_reservation_failed(state, &req.command_id, &err);
+        }
         return Err(err);
     }
-
-    let workspace_path = match lookup_workspace_path(state, &req.workspace_id) {
-        Ok(p) => p,
+    match lookup_workspace_path(state, &req.workspace_id) {
+        Ok(p) => Ok(p),
         Err(err) => {
-            mark_reservation_failed(state, &req.command_id, &err);
-            return Err(err);
+            if !is_resumed {
+                mark_reservation_failed(state, &req.command_id, &err);
+            }
+            Err(err)
         }
-    };
+    }
+}
+
+fn build_resumed_pr_opts(
+    req: &GitOpenPrParams,
+    branch: &str,
+    pushed_sha: &str,
+    base_branch: &str,
+) -> OpenPrOptions {
+    OpenPrOptions {
+        title: req.title.clone(),
+        body: req.body.clone(),
+        base_branch: Some(base_branch.to_owned()),
+        draft: req.draft.unwrap_or(false),
+        push_first: false,
+        pinned_sha: pushed_sha.to_owned(),
+        pinned_branch: branch.to_owned(),
+        pinned_push_url: None,
+    }
+}
+
+async fn prepare_open_pr_execution(
+    state: &Arc<AppState>,
+    req: &GitOpenPrParams,
+    resumed_checkpoint: Option<PendingPrCheckpoint>,
+    gh_override: Option<std::path::PathBuf>,
+) -> Result<(std::path::PathBuf, OpenPrOptions, ReadyPrExecution), RpcCallError> {
+    let workspace_path = lookup_open_pr_workspace(state, req, resumed_checkpoint.is_some()).await?;
+
+    if let Some(PendingPrCheckpoint::ReadyToCreate {
+        branch,
+        pushed_sha,
+        base_branch,
+        remote_url_sha256,
+        pushed,
+        create_attempted,
+    }) = resumed_checkpoint
+    {
+        scan_pr_text_metadata_for_canaries(state, req, &[branch.as_str(), base_branch.as_str()])?;
+        let opts = build_resumed_pr_opts(req, &branch, &pushed_sha, &base_branch);
+        return Ok((
+            workspace_path,
+            opts,
+            ReadyPrExecution {
+                branch,
+                pushed_sha,
+                base_branch,
+                remote_url_sha256,
+                pushed,
+                reconcile_existing: create_attempted,
+            },
+        ));
+    }
+
+    if let Some(PendingPrCheckpoint::PushPlanned {
+        branch,
+        pushed_sha,
+        base_branch,
+        remote_url_sha256,
+    }) = resumed_checkpoint
+    {
+        let planned = PlannedPrPush {
+            branch,
+            pushed_sha,
+            base_branch,
+            remote_url_sha256,
+        };
+        return resume_planned_pr_push(state, req, workspace_path, planned, gh_override).await;
+    }
+
     let (scanned_head_sha, scanned_branch, scanned_push_url) =
-        match scan_open_pr_for_canaries(state, &req, &workspace_path).await {
+        match scan_open_pr_for_canaries(state, req, &workspace_path).await {
             Ok(scanned) => scanned,
             Err(err) => {
                 mark_reservation_failed(state, &req.command_id, &err);
                 return Err(err);
             }
         };
+    if let Err(err) = revalidate_local_pr_workspace(
+        state,
+        &req.workspace_id,
+        &workspace_path,
+        &scanned_branch,
+        &scanned_head_sha,
+    )
+    .await
+    {
+        mark_reservation_failed(state, &req.command_id, &err);
+        return Err(err);
+    }
+
     let opts = OpenPrOptions {
-        title: req.title,
-        body: req.body,
-        base_branch: req.base_branch,
+        title: req.title.clone(),
+        body: req.body.clone(),
+        base_branch: req.base_branch.clone(),
         draft: req.draft.unwrap_or(false),
         push_first: req.push_first.unwrap_or(true),
         pinned_sha: scanned_head_sha,
         pinned_branch: scanned_branch,
         pinned_push_url: scanned_push_url,
     };
+    let prepared =
+        execute_pr_preflight_and_push(state, &req.command_id, &workspace_path, &opts, gh_override)
+            .await?;
+    Ok((
+        workspace_path,
+        opts,
+        ReadyPrExecution {
+            branch: prepared.branch,
+            pushed_sha: prepared.pushed_sha,
+            base_branch: prepared.base_branch,
+            remote_url_sha256: prepared.remote_url_sha256,
+            pushed: prepared.pushed,
+            reconcile_existing: false,
+        },
+    ))
+}
 
-    let opened_res = tokio::task::spawn_blocking(move || open_pull_request(&workspace_path, &opts))
-        .await
-        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "git open_pr task failed"))
-        .and_then(|r| r.map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string())));
+async fn execute_resumed_planned_push(
+    state: &Arc<AppState>,
+    req: &GitOpenPrParams,
+    workspace_path: &Path,
+    planned: &PlannedPrPush,
+    gh_override: Option<std::path::PathBuf>,
+) -> Result<(), RpcCallError> {
+    let scanned_push_url = scan_outgoing_push_for_canaries(
+        state,
+        workspace_path,
+        "origin",
+        &planned.pushed_sha,
+        &planned.branch,
+        req.thread_id.clone(),
+        "candidate pull request blocked by canary guard",
+    )
+    .await?;
+    if sha256_hex(scanned_push_url.as_bytes()) != planned.remote_url_sha256 {
+        return Err(RpcCallError::new(
+            RpcErrorCode::Forbidden,
+            "unsafe repository git config: remote push URL changed after outgoing scan",
+        ));
+    }
+    revalidate_local_pr_workspace(
+        state,
+        &req.workspace_id,
+        workspace_path,
+        &planned.branch,
+        &planned.pushed_sha,
+    )
+    .await?;
+    let opts_for_pre = OpenPrOptions {
+        title: req.title.clone(),
+        body: req.body.clone(),
+        base_branch: Some(planned.base_branch.clone()),
+        draft: req.draft.unwrap_or(false),
+        push_first: true,
+        pinned_sha: planned.pushed_sha.clone(),
+        pinned_branch: planned.branch.clone(),
+        pinned_push_url: Some(scanned_push_url.clone()),
+    };
+    let path_pre = workspace_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        preflight_pull_request_with_gh(&path_pre, &opts_for_pre, gh_override.as_deref())
+    })
+    .await
+    .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "git open_pr preflight failed"))?
+    .map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string()))?;
 
-    let opened = match opened_res {
-        Ok(o) => o,
+    state.record_git_open_pr_push_attempt();
+    let path_push = workspace_path.to_path_buf();
+    let sha_push = planned.pushed_sha.clone();
+    let branch_push = planned.branch.clone();
+    tokio::task::spawn_blocking(move || {
+        push_commit_sha(
+            &path_push,
+            "origin",
+            &sha_push,
+            &branch_push,
+            Some(&scanned_push_url),
+        )
+    })
+    .await
+    .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "git push task failed"))?
+    .map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string()))?;
+    Ok(())
+}
+
+async fn resume_planned_pr_push(
+    state: &Arc<AppState>,
+    req: &GitOpenPrParams,
+    workspace_path: std::path::PathBuf,
+    planned: PlannedPrPush,
+    gh_override: Option<std::path::PathBuf>,
+) -> Result<(std::path::PathBuf, OpenPrOptions, ReadyPrExecution), RpcCallError> {
+    scan_pr_text_metadata_for_canaries(
+        state,
+        req,
+        &[planned.branch.as_str(), planned.base_branch.as_str()],
+    )?;
+    let path_for_check = workspace_path.clone();
+    let branch_for_check = planned.branch.clone();
+    let sha_for_check = planned.pushed_sha.clone();
+    let digest_for_check = planned.remote_url_sha256.clone();
+    let already_pushed = tokio::task::spawn_blocking(move || {
+        remote_branch_matches_pinned_sha(
+            &path_for_check,
+            &branch_for_check,
+            &sha_for_check,
+            Some(&digest_for_check),
+        )
+    })
+    .await
+    .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "git ls-remote task failed"))?
+    .map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string()))?;
+
+    if !already_pushed {
+        execute_resumed_planned_push(state, req, &workspace_path, &planned, gh_override).await?;
+    }
+
+    let ready_cp = PendingPrCheckpoint::ReadyToCreate {
+        branch: planned.branch.clone(),
+        pushed_sha: planned.pushed_sha.clone(),
+        base_branch: planned.base_branch.clone(),
+        remote_url_sha256: planned.remote_url_sha256.clone(),
+        pushed: true,
+        create_attempted: false,
+    };
+    persist_reservation_intermediate(state, &req.command_id, &ready_cp)?;
+
+    let opts = OpenPrOptions {
+        title: req.title.clone(),
+        body: req.body.clone(),
+        base_branch: Some(planned.base_branch.clone()),
+        draft: req.draft.unwrap_or(false),
+        push_first: false,
+        pinned_sha: planned.pushed_sha.clone(),
+        pinned_branch: planned.branch.clone(),
+        pinned_push_url: None,
+    };
+    Ok((
+        workspace_path,
+        opts,
+        ReadyPrExecution {
+            branch: planned.branch,
+            pushed_sha: planned.pushed_sha,
+            base_branch: planned.base_branch,
+            remote_url_sha256: planned.remote_url_sha256,
+            pushed: true,
+            reconcile_existing: false,
+        },
+    ))
+}
+
+async fn revalidate_local_pr_workspace(
+    state: &Arc<AppState>,
+    workspace_id: &WorkspaceId,
+    workspace_path: &Path,
+    expected_branch: &str,
+    expected_sha: &str,
+) -> Result<(), RpcCallError> {
+    let _ws_guard = state.workspace_provision_mu.lock().await;
+    if state.is_workspace_reverting(workspace_id) {
+        return Err(RpcCallError::new(
+            RpcErrorCode::Conflict,
+            "workspace revert in progress",
+        ));
+    }
+    let path = workspace_path.to_path_buf();
+    let exp_branch = expected_branch.to_owned();
+    let exp_sha = expected_sha.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<(), WorktreeError> {
+        let live_branch = current_branch(&path)?.ok_or(WorktreeError::BranchDrifted)?;
+        if live_branch != exp_branch {
+            return Err(WorktreeError::BranchDrifted);
+        }
+        let live_head = current_head(&path)?.ok_or(WorktreeError::BranchDrifted)?;
+        if !live_head.eq_ignore_ascii_case(&exp_sha) {
+            return Err(WorktreeError::BranchDrifted);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "workspace validation failed"))?
+    .map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string()))
+}
+
+async fn execute_remote_pr_create(
+    state: &Arc<AppState>,
+    command_id: &CommandId,
+    workspace_id: &WorkspaceId,
+    workspace_path: &Path,
+    opts: &OpenPrOptions,
+    ready: &ReadyPrExecution,
+    gh_override: Option<std::path::PathBuf>,
+) -> Result<OpenPrResult, RpcCallError> {
+    revalidate_local_pr_workspace(
+        state,
+        workspace_id,
+        workspace_path,
+        &ready.branch,
+        &ready.pushed_sha,
+    )
+    .await?;
+
+    if !ready.reconcile_existing {
+        let attempting = PendingPrCheckpoint::ReadyToCreate {
+            branch: ready.branch.clone(),
+            pushed_sha: ready.pushed_sha.clone(),
+            base_branch: ready.base_branch.clone(),
+            remote_url_sha256: ready.remote_url_sha256.clone(),
+            pushed: ready.pushed,
+            create_attempted: true,
+        };
+        if let Err(inter_err) = persist_reservation_intermediate(state, command_id, &attempting) {
+            if ready.pushed {
+                return Err(RpcCallError::new(
+                    RpcErrorCode::InternalError,
+                    format!(
+                        "branch '{}' ({}) was pushed to 'origin' but failed to update PR attempt checkpoint: {}",
+                        ready.branch, ready.pushed_sha, inter_err.message
+                    ),
+                ));
+            }
+            mark_reservation_failed(state, command_id, &inter_err);
+            return Err(inter_err);
+        }
+    }
+
+    let path_for_create = workspace_path.to_path_buf();
+    let opts_for_create = opts.clone();
+    let base_for_create = ready.base_branch.clone();
+    let digest_for_create = ready.remote_url_sha256.clone();
+    let reconcile_existing = ready.reconcile_existing;
+    tokio::task::spawn_blocking(move || {
+        create_pull_request_on_remote_with_gh(
+            &path_for_create,
+            &opts_for_create,
+            &base_for_create,
+            Some(digest_for_create.as_str()),
+            reconcile_existing,
+            gh_override.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "git open_pr task failed"))
+    .and_then(|r| {
+        r.map_err(|err| {
+            if matches!(err, WorktreeError::PrAlreadyFinalizedOnRemote { .. }) {
+                return RpcCallError::new(err.rpc_code(), err.to_string());
+            }
+            if ready.pushed {
+                let wrapped = WorktreeError::PrCreationFailedAfterPush {
+                    branch: ready.branch.clone(),
+                    pushed_sha: ready.pushed_sha.clone(),
+                    source: Box::new(err),
+                };
+                RpcCallError::new(
+                    wrapped.rpc_code(),
+                    format!(
+                        "{wrapped}; retry with the same command_id to resume PR creation without re-pushing"
+                    ),
+                )
+            } else {
+                RpcCallError::new(err.rpc_code(), err.to_string())
+            }
+        })
+    })
+}
+
+async fn execute_pr_preflight_and_push(
+    state: &Arc<AppState>,
+    command_id: &CommandId,
+    workspace_path: &Path,
+    opts: &OpenPrOptions,
+    gh_override: Option<std::path::PathBuf>,
+) -> Result<oap_worktree::PreparedPrPush, RpcCallError> {
+    let path_for_pre = workspace_path.to_path_buf();
+    let opts_for_pre = opts.clone();
+    let pre_res = tokio::task::spawn_blocking(move || {
+        preflight_pull_request_with_gh(&path_for_pre, &opts_for_pre, gh_override.as_deref())
+    })
+    .await
+    .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "git open_pr preflight failed"))
+    .and_then(|r| r.map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string())));
+
+    let mut prepared = match pre_res {
+        Ok(p) => p,
         Err(err) => {
-            mark_reservation_failed(state, &req.command_id, &err);
+            mark_reservation_failed(state, command_id, &err);
             return Err(err);
         }
     };
 
-    finalize_git_open_pr_receipt(
-        state,
-        req.command_id,
-        req.workspace_id,
-        req.thread_id,
-        payload_sha256,
-        opened,
-    )
+    // Persist push intent BEFORE invoking `git push` so a crash mid-push or right after push
+    // leaves a durable `PushPlanned` checkpoint (never `abandoned_before_external_commit`).
+    let initial_cp = if opts.push_first {
+        PendingPrCheckpoint::PushPlanned {
+            branch: prepared.branch.clone(),
+            pushed_sha: prepared.pushed_sha.clone(),
+            base_branch: prepared.base_branch.clone(),
+            remote_url_sha256: prepared.remote_url_sha256.clone(),
+        }
+    } else {
+        PendingPrCheckpoint::ReadyToCreate {
+            branch: prepared.branch.clone(),
+            pushed_sha: prepared.pushed_sha.clone(),
+            base_branch: prepared.base_branch.clone(),
+            remote_url_sha256: prepared.remote_url_sha256.clone(),
+            pushed: false,
+            create_attempted: false,
+        }
+    };
+    let pre_persist_res = if state.take_git_open_pr_intermediate_failure() {
+        Err(RpcCallError::new(
+            RpcErrorCode::InternalError,
+            "simulated git.open_pr intermediate persistence failure",
+        ))
+    } else {
+        persist_reservation_intermediate(state, command_id, &initial_cp)
+    };
+    if let Err(inter_err) = pre_persist_res {
+        // No remote push has occurred yet: fail cleanly without leaving an orphaned remote effect.
+        mark_reservation_failed(state, command_id, &inter_err);
+        return Err(inter_err);
+    }
+
+    if opts.push_first {
+        let pinned_url = opts.pinned_push_url.clone().ok_or_else(|| {
+            RpcCallError::new(RpcErrorCode::InvalidParams, "missing pinned push URL")
+        })?;
+        state.record_git_open_pr_push_attempt();
+        let path_push = workspace_path.to_path_buf();
+        let sha_push = prepared.pushed_sha.clone();
+        let branch_push = prepared.branch.clone();
+        let push_res = tokio::task::spawn_blocking(move || {
+            push_commit_sha(
+                &path_push,
+                "origin",
+                &sha_push,
+                &branch_push,
+                Some(&pinned_url),
+            )
+        })
+        .await
+        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "git open_pr push task failed"))
+        .and_then(|r| r.map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string())));
+
+        // Keep `PushPlanned` in_flight on push failure so retry checks `ls-remote` in case the push
+        // landed before an ambiguous transport error.
+        push_res?;
+        prepared.pushed = true;
+
+        let ready_cp = PendingPrCheckpoint::ReadyToCreate {
+            branch: prepared.branch.clone(),
+            pushed_sha: prepared.pushed_sha.clone(),
+            base_branch: prepared.base_branch.clone(),
+            remote_url_sha256: prepared.remote_url_sha256.clone(),
+            pushed: true,
+            create_attempted: false,
+        };
+        if let Err(inter_err) = persist_reservation_intermediate(state, command_id, &ready_cp) {
+            // `PushPlanned` is already durably persisted in SQLite, so retrying the same
+            // `command_id` will detect via `ls-remote` that `pushed_sha` landed without re-pushing.
+            return Err(RpcCallError::new(
+                RpcErrorCode::InternalError,
+                format!(
+                    "branch '{}' ({}) was pushed to 'origin' but failed to advance PR recovery checkpoint: {}; retry with the same command_id to resume without re-pushing",
+                    prepared.branch, prepared.pushed_sha, inter_err.message
+                ),
+            ));
+        }
+    }
+
+    Ok(prepared)
+}
+
+fn finalize_git_open_pr_with_recovery(
+    state: &Arc<AppState>,
+    command_id: &CommandId,
+    workspace_id: WorkspaceId,
+    thread_id: Option<ThreadId>,
+    payload_sha256: String,
+    pushed_sha: String,
+    opened: &OpenPrResult,
+) -> Result<Value, RpcCallError> {
+    let finalize_res = if state.take_git_open_pr_finalize_failure() {
+        Err(RpcCallError::new(
+            RpcErrorCode::InternalError,
+            "simulated git.open_pr final SQLite commit failure",
+        ))
+    } else {
+        finalize_git_open_pr_receipt(
+            state,
+            command_id.clone(),
+            workspace_id,
+            thread_id,
+            payload_sha256,
+            opened.clone(),
+        )
+    };
+    if let Err(fin_err) = finalize_res {
+        let created = PendingPrCheckpoint::PrCreated {
+            branch: opened.branch.clone(),
+            pushed_sha,
+            base_branch: opened.base_branch.clone(),
+            pr_number: opened.pr_number,
+            pr_url: opened.pr_url.clone(),
+            draft: opened.draft,
+        };
+        if let Err(cp_err) = persist_reservation_intermediate(state, command_id, &created) {
+            eprintln!(
+                "oap-server git.open_pr finalization recovery required: command_id={} pr_number={} pr_url={} finalize_err={} checkpoint_err={}",
+                command_id, opened.pr_number, opened.pr_url, fin_err.message, cp_err.message
+            );
+        }
+        return Err(RpcCallError::new(
+            RpcErrorCode::InternalError,
+            format!(
+                "pull request #{} ({}) was created on branch '{}' but failed to commit receipt: {}; retry with the same command_id to finalize without recreating the PR",
+                opened.pr_number, opened.pr_url, opened.branch, fin_err.message
+            ),
+        ));
+    }
+    finalize_res
 }
 
 fn finalize_git_open_pr_receipt(
